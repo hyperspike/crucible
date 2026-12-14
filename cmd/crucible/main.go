@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
 	"hyperspike.io/crucible/pkg/provider"
+	"hyperspike.io/crucible/pkg/provider/digitalocean"
 
 	"hyperspike.io/crucible/pkg/bootstrap"
 	"hyperspike.io/crucible/pkg/seed"
@@ -41,7 +42,8 @@ Usage:
   crucible seed --payload <file|-> [flags]                    run a seed (inside a seed instance or function)
                                                              (on AWS Lambda, serve the function's invocations;
                                                              in a Cloud Run or Container Apps job, read
-                                                             $CRUCIBLE_SEED_PAYLOAD)
+                                                             $CRUCIBLE_SEED_PAYLOAD; in a DigitalOcean seed
+                                                             Droplet, --droplet reads its user data)
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -173,7 +175,11 @@ func runSeed(ctx context.Context, args []string) error {
 	agent := fs.String("agent", "/etc/crucible/agent.yaml", "argocd-agent install manifests")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
 	tokenFile := fs.String("cluster-token-file", "",
-		"file holding the new cluster's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean)")
+		"file holding the new cluster's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean); "+
+			"a payload from a hub carries it instead")
+	droplet := fs.Bool("droplet", false,
+		"run as a DigitalOcean seed Droplet: read the token and payload from the Droplet's user data, "+
+			"and tag the Droplet with the outcome")
 	_ = fs.Parse(args)
 
 	token, err := readToken(*tokenFile)
@@ -193,6 +199,9 @@ func runSeed(ctx context.Context, args []string) error {
 		Log:          log,
 		Installer:    &seed.KubeInstaller{Operator: op, Agent: ag},
 		ClusterToken: token,
+	}
+	if *droplet {
+		return (&digitalocean.SeedDroplet{}).Run(ctx, opts)
 	}
 	if onLambda() {
 		serveLambda(ctx, opts)
@@ -221,6 +230,9 @@ func runSeed(ctx context.Context, args []string) error {
 	}
 	p, bundle, err := seed.UnmarshalPayload(raw)
 	if err != nil {
+		return err
+	}
+	if opts, err = p.RunOptions(opts); err != nil {
 		return err
 	}
 	_, err = seed.Run(ctx, bundle, p.Cluster, opts)

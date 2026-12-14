@@ -143,6 +143,20 @@ func (r *SeedReconciler) payload(ctx context.Context, s *v1alpha1.Seed) (seed.Pa
 	if plan.Cluster.Spec.Role != v1alpha1.RoleWorkload {
 		return p, fmt.Errorf("cluster %s has role %s: a Seed bootstraps Workload clusters; bootstrap a hub with the crucible CLI", plan.Cluster.Name, plan.Cluster.Spec.Role)
 	}
+	// Checked here, before anything is launched, as the seed would check
+	// it before creating anything.
+	takesToken := plan.ProviderConfig.Spec.Credentials.Source == v1alpha1.CredentialsSecret
+	switch ref := s.Spec.ClusterToken; {
+	case takesToken && ref == nil:
+		return p, fmt.Errorf("providerConfig %s takes its credentials from a Secret, so spec.clusterToken must name the new cluster's own API token",
+			plan.ProviderConfig.Name)
+	case !takesToken && ref != nil:
+		return p, fmt.Errorf("spec.clusterToken is set, but providerConfig %s doesn't take its credentials from a Secret", plan.ProviderConfig.Name)
+	case ref != nil:
+		if p.ClusterToken, err = r.Providers.SecretKey(ctx, s.Namespace, ref.Name, ref.Key); err != nil {
+			return p, fmt.Errorf("spec.clusterToken: %w", err)
+		}
+	}
 	return p, nil
 }
 

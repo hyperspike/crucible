@@ -53,7 +53,10 @@ func (l *LocalLauncher) Launch(ctx context.Context, s *v1alpha1.Seed, p Payload)
 	}
 	run := &localRun{done: make(chan struct{})}
 	l.runs[id(s)] = run
-	opts := l.Options
+	opts, err := p.RunOptions(l.Options)
+	if err != nil {
+		return "", err
+	}
 	if opts.Log.GetSink() == nil {
 		opts.Log = logr.Discard()
 	}

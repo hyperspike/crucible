@@ -1,0 +1,21 @@
+# The seed Droplet's one job: run the seed in the Droplet's user data, then
+# tag the Droplet with the outcome for the hub. Install it, enabled, in the
+# DigitalOcean seed image; see docs/digitalocean.md#the-seed-droplet.
+#
+# A Droplet without user data, such as the one the image is built on, has
+# nothing to do, and the unit exits at once.
+[Unit]
+Description=crucible seed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/crucible seed --droplet \
+  --operator /etc/crucible/install.yaml --agent /etc/crucible/agent.yaml
+# A seed that fails tags its Droplet failed and stays down: the hub
+# reports it, and you delete the Seed to retry.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

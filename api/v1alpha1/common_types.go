@@ -84,6 +84,19 @@ type SecretKeyReference struct {
 	Key string `json:"key"`
 }
 
+// LocalSecretKeyReference names one key of a Secret in the same
+// namespace.
+type LocalSecretKeyReference struct {
+	// name of the Secret.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+	// key in the Secret's data.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Key string `json:"key"`
+}
+
 // ManagedSpec is the part of the spec every cloud-backed kind shares.
 type ManagedSpec struct {
 	// providerConfigRef names the ProviderConfig whose cloud and

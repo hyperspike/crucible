@@ -67,4 +67,4 @@ SDK's interfaces (or a local emulator), covering adoption by tag and every
 | AWS | yes | yes | yes | yes | Function (Lambda) |
 | GCP | yes | yes | yes | yes | Function (Cloud Run job) |
 | Azure | yes | yes | yes | yes | Function (Container Apps job) |
-| DigitalOcean | yes | yes | yes | n/a | not yet |
+| DigitalOcean | yes | yes | yes | n/a | Instance (Droplet) |

@@ -53,14 +53,23 @@ func (p *Providers) Credentials(ctx context.Context, cfg *v1alpha1.ProviderConfi
 	if ref == nil {
 		return creds, fmt.Errorf("providerConfig %s: credentials.secretRef is required for source Secret", cfg.Name)
 	}
-	s := &corev1.Secret{}
-	if err := p.Reader.Get(ctx, types.NamespacedName{Namespace: ref.Namespace, Name: ref.Name}, s); err != nil {
-		return creds, fmt.Errorf("providerConfig %s: credentials Secret: %w", cfg.Name, err)
+	tok, err := p.SecretKey(ctx, ref.Namespace, ref.Name, ref.Key)
+	if err != nil {
+		return creds, fmt.Errorf("providerConfig %s: credentials %w", cfg.Name, err)
 	}
-	tok, ok := s.Data[ref.Key]
-	if !ok || len(tok) == 0 {
-		return creds, fmt.Errorf("providerConfig %s: Secret %s/%s has no key %q", cfg.Name, ref.Namespace, ref.Name, ref.Key)
-	}
-	creds.Token = string(tok)
+	creds.Token = tok
 	return creds, nil
+}
+
+// SecretKey reads one key of a Secret, which must not be empty.
+func (p *Providers) SecretKey(ctx context.Context, namespace, name, key string) (string, error) {
+	s := &corev1.Secret{}
+	if err := p.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, s); err != nil {
+		return "", fmt.Errorf("secret %s/%s: %w", namespace, name, err)
+	}
+	v, ok := s.Data[key]
+	if !ok || len(v) == 0 {
+		return "", fmt.Errorf("secret %s/%s has no key %q", namespace, name, key)
+	}
+	return string(v), nil
 }

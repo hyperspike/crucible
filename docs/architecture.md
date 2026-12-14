@@ -140,6 +140,10 @@ Done:
 - The Azure seed job: the seed image runs as a Container Apps job, which the
   hub starts once per seed with the payload in its environment. See
   [Azure](azure.md#the-seed-job).
+- The DigitalOcean seed Droplet: the hub creates a Droplet from the seed
+  image with the payload and the cluster's own token in its user data, and
+  deletes it once the seed has succeeded. See
+  [DigitalOcean](digitalocean.md#the-seed-droplet).
 
 Next:
 
@@ -147,8 +151,6 @@ Next:
   CoreDNS and the EKS Pod Identity agent before crucible-operator, which
   can't get credentials until the agent runs.
 - [ ] The AWS seed AMI, for `method: Instance`.
-- [ ] The DigitalOcean seed: a Droplet from the seed image, and a way for
-  the hub's Seed to hand it the cluster's token.
 - [ ] `crucible account init`: installing the seed function and its role in a
   workload account, and the hub's invoke-only role.
 - [ ] Packaging crucible-operator's and argocd-agent's manifests into the seed

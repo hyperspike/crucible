@@ -16,6 +16,23 @@ import (
 type Payload struct {
 	Cluster   string `json:"cluster"`
 	Manifests string `json:"manifests"`
+	// ClusterToken is the new cluster's own API token, from the Seed's
+	// spec.clusterToken, for a ProviderConfig that takes its credentials
+	// from a Secret (DigitalOcean). See Options.ClusterToken.
+	ClusterToken string `json:"clusterToken,omitempty"`
+}
+
+// RunOptions is opts with the payload's cluster token. A token given both
+// ways must be the same token.
+func (p Payload) RunOptions(opts Options) (Options, error) {
+	switch {
+	case p.ClusterToken == "":
+	case opts.ClusterToken == "":
+		opts.ClusterToken = p.ClusterToken
+	case opts.ClusterToken != p.ClusterToken:
+		return opts, fmt.Errorf("the payload and the seed's options carry different cluster tokens")
+	}
+	return opts, nil
 }
 
 // PayloadEnv is the environment variable a seed job reads its payload

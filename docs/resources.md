@@ -57,6 +57,7 @@ On a hub only. Asks the hub to bootstrap one workload cluster; see
 | `providerConfigRef` | The account to launch the seed in. Its credentials should only be able to launch the seed. |
 | `method` | `Function` (default) or `Instance` |
 | `function` / `image` | The seed function's name or ARN, or the seed image |
+| `clusterToken` | A key of a Secret, in the Seed's namespace, holding the new cluster's own API token. Required when the cluster's ProviderConfig reads its token from a Secret (DigitalOcean), refused otherwise. |
 | `manifests` | A ConfigMap holding the workload cluster's own resources |
 | `cluster` | Which Cluster in `manifests` to bootstrap. It must have `role: Workload`. |
 

@@ -1,0 +1,49 @@
+# Applied on the hub. The hub's crucible-operator launches a Droplet from
+# the seed image, which creates prod-nyc3 with prod-nyc3's manifests and
+# is deleted once the cluster has joined.
+#
+# DigitalOcean has no workload identity, so the hub needs two tokens in
+# Secrets, neither of them in git:
+#
+#   - prod-nyc3-seed's, which launches the seed Droplet and which the seed
+#     then creates the cluster with. Its scopes cover the whole team.
+#   - prod-nyc3's own (clusterToken below), a custom-scoped token
+#     (Kubernetes and VPC) that the seed writes into the new cluster for
+#     its crucible-operator, so it can be revoked on its own.
+#
+#   kubectl -n crucible-system create secret generic digitalocean-seed-token \
+#     --from-file=token=seed-token
+#   kubectl -n crucible-system create secret generic prod-nyc3-token \
+#     --from-file=token=prod-nyc3-token
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-nyc3-seed
+spec:
+  provider: DigitalOcean
+  region: nyc3
+  credentials:
+    source: Secret
+    secretRef:
+      namespace: crucible-system
+      name: digitalocean-seed-token
+      key: token
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Seed
+metadata:
+  name: prod-nyc3
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-nyc3-seed
+  method: Instance
+  # The seed image's ID: a custom image or a snapshot in the team, in the
+  # ProviderConfig's region. See docs/digitalocean.md#the-seed-droplet.
+  image: "123456789"
+  clusterToken:
+    name: prod-nyc3-token
+    key: token
+  manifests:
+    name: prod-nyc3-manifests
+  cluster: prod-nyc3

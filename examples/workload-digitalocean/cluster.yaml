@@ -1,0 +1,67 @@
+# A workload cluster's own resources. They live in the hub's infra repo
+# under clusters/prod-nyc3/, and reach the workload cluster two ways:
+#
+#   - once, inside the Seed's payload (kustomization.yaml packs this file
+#     into the ConfigMap the Seed names), so the seed can create them;
+#   - from then on, through argocd-agent, so the workload cluster's own
+#     crucible-operator reconciles them.
+#
+# The hub never applies these to itself.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-nyc3
+spec:
+  provider: DigitalOcean
+  region: nyc3
+  credentials:
+    # The seed ignores this and uses the token the hub launched it with.
+    # It writes the cluster's own token, from the Seed's clusterToken,
+    # here for the cluster's crucible-operator.
+    source: Secret
+    secretRef:
+      namespace: crucible-system
+      name: digitalocean-token
+      key: token
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: prod-nyc3
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-nyc3
+  cidr: 10.110.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: prod-nyc3
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-nyc3
+  role: Workload
+  version: "1.37"
+  networkRef:
+    name: prod-nyc3
+  hub:
+    principal: agent.hub.example.com:8443
+    mode: Autonomous
+---
+# There are no Identities on DigitalOcean: crucible-operator runs with the
+# token above.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-nyc3
+  clusterRef:
+    name: prod-nyc3
+  instanceType: s-4vcpu-8gb
+  minSize: 2
+  maxSize: 4
