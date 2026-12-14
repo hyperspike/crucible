@@ -5,8 +5,29 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// AWSIdentity is the IAM side of an Identity on AWS.
+// AWSBuiltinPolicy names a policy crucible writes for a well-known
+// component, scoped to the Identity's cluster.
+// +kubebuilder:validation:Enum=Karpenter
+type AWSBuiltinPolicy string
+
+const (
+	// AWSPolicyKarpenter is Karpenter's controller policy: launching and
+	// terminating nodes tagged for the cluster, managing their instance
+	// profiles, passing the cluster's Karpenter node role, and reading the
+	// interruption queue.
+	AWSPolicyKarpenter AWSBuiltinPolicy = "Karpenter"
+)
+
+// AWSIdentity is the IAM side of an Identity on AWS. crucible creates an
+// IAM role that only EKS Pod Identity can assume, and associates it with
+// the ServiceAccount.
 type AWSIdentity struct {
+	// builtinPolicies are policies crucible writes and keeps current,
+	// scoped to this Identity's cluster.
+	// +listType=set
+	// +optional
+	BuiltinPolicies []AWSBuiltinPolicy `json:"builtinPolicies,omitempty"`
+
 	// policyARNs are managed policies attached to the role.
 	// +listType=set
 	// +optional

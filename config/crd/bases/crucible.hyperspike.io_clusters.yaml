@@ -56,6 +56,28 @@ spec:
           spec:
             description: spec defines the desired state of Cluster
             properties:
+              aws:
+                description: aws settings, for a Cluster on AWS.
+                properties:
+                  karpenter:
+                    description: |-
+                      karpenter, when set, creates what Karpenter needs from AWS: the IAM
+                      role its nodes run as (with an EKS access entry, so they can join),
+                      the SQS interruption queue and the EventBridge rules that feed it,
+                      and karpenter.sh/discovery tags on the cluster's private subnets and
+                      security group. Karpenter's own permissions come from an Identity
+                      with the Karpenter built-in policy.
+                    properties:
+                      interruptionQueue:
+                        default: true
+                        description: |-
+                          interruptionQueue creates an SQS queue that EventBridge feeds with
+                          spot interruptions, rebalance recommendations, scheduled maintenance
+                          and instance state changes, so Karpenter can drain a node before it
+                          goes away.
+                        type: boolean
+                    type: object
+                type: object
               deletionPolicy:
                 default: Orphan
                 description: |-
@@ -141,6 +163,26 @@ spec:
           status:
             description: status defines the observed state of Cluster
             properties:
+              aws:
+                description: aws is what the EKS cluster's add-ons need to know about
+                  it.
+                properties:
+                  clusterSecurityGroupID:
+                    description: |-
+                      clusterSecurityGroupID is the security group EKS made for the
+                      cluster. Karpenter's EC2NodeClass selects it.
+                    type: string
+                  interruptionQueue:
+                    description: |-
+                      interruptionQueue is the name of Karpenter's SQS interruption queue:
+                      the chart's settings.interruptionQueue.
+                    type: string
+                  karpenterNodeRole:
+                    description: |-
+                      karpenterNodeRole is the name of the IAM role Karpenter's nodes run
+                      as: the EC2NodeClass's spec.role.
+                    type: string
+                type: object
               conditions:
                 description: 'conditions: Ready and Synced.'
                 items:

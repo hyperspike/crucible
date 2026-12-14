@@ -82,6 +82,64 @@ type ClusterSpec struct {
 	// hub is how a Workload cluster reaches its hub.
 	// +optional
 	Hub *HubReference `json:"hub,omitempty"`
+
+	// aws settings, for a Cluster on AWS.
+	// +optional
+	AWS *AWSCluster `json:"aws,omitempty"`
+}
+
+// AWSCluster holds EKS-specific settings.
+//
+// crucible creates EKS clusters without EKS add-ons: the default
+// vpc-cni, kube-proxy and CoreDNS are not installed, and no add-on is
+// ever created. The cluster's CNI, DNS and the EKS Pod Identity agent are
+// installed as ordinary manifests, so they are owned from git like
+// everything else.
+type AWSCluster struct {
+	// karpenter, when set, creates what Karpenter needs from AWS: the IAM
+	// role its nodes run as (with an EKS access entry, so they can join),
+	// the SQS interruption queue and the EventBridge rules that feed it,
+	// and karpenter.sh/discovery tags on the cluster's private subnets and
+	// security group. Karpenter's own permissions come from an Identity
+	// with the Karpenter built-in policy.
+	// +optional
+	Karpenter *AWSKarpenter `json:"karpenter,omitempty"`
+}
+
+// AWSKarpenter configures the AWS resources Karpenter uses.
+type AWSKarpenter struct {
+	// interruptionQueue creates an SQS queue that EventBridge feeds with
+	// spot interruptions, rebalance recommendations, scheduled maintenance
+	// and instance state changes, so Karpenter can drain a node before it
+	// goes away.
+	// +kubebuilder:default=true
+	// +optional
+	InterruptionQueue *bool `json:"interruptionQueue,omitempty"`
+}
+
+// InterruptionQueueEnabled reports whether the interruption queue is
+// wanted. It defaults to true when the field is unset.
+func (k *AWSKarpenter) InterruptionQueueEnabled() bool {
+	return k != nil && (k.InterruptionQueue == nil || *k.InterruptionQueue)
+}
+
+// AWSClusterStatus is what an EKS cluster's add-ons need to know about
+// it.
+type AWSClusterStatus struct {
+	// clusterSecurityGroupID is the security group EKS made for the
+	// cluster. Karpenter's EC2NodeClass selects it.
+	// +optional
+	ClusterSecurityGroupID string `json:"clusterSecurityGroupID,omitempty"`
+
+	// karpenterNodeRole is the name of the IAM role Karpenter's nodes run
+	// as: the EC2NodeClass's spec.role.
+	// +optional
+	KarpenterNodeRole string `json:"karpenterNodeRole,omitempty"`
+
+	// interruptionQueue is the name of Karpenter's SQS interruption queue:
+	// the chart's settings.interruptionQueue.
+	// +optional
+	InterruptionQueue string `json:"interruptionQueue,omitempty"`
 }
 
 // ClusterStatus defines the observed state of Cluster.
@@ -96,6 +154,10 @@ type ClusterStatus struct {
 	// release included.
 	// +optional
 	Version string `json:"version,omitempty"`
+
+	// aws is what the EKS cluster's add-ons need to know about it.
+	// +optional
+	AWS *AWSClusterStatus `json:"aws,omitempty"`
 }
 
 // +kubebuilder:object:root=true

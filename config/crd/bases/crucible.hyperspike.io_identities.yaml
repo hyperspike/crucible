@@ -58,6 +58,19 @@ spec:
               aws:
                 description: aws permissions, for an AWS Cluster.
                 properties:
+                  builtinPolicies:
+                    description: |-
+                      builtinPolicies are policies crucible writes and keeps current,
+                      scoped to this Identity's cluster.
+                    items:
+                      description: |-
+                        AWSBuiltinPolicy names a policy crucible writes for a well-known
+                        component, scoped to the Identity's cluster.
+                      enum:
+                      - Karpenter
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
                   inlinePolicy:
                     description: inlinePolicy is an IAM policy document attached to
                       the role.
