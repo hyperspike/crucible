@@ -151,6 +151,8 @@ Next:
   relied on.
 - **Teardown.** How a workload cluster is destroyed: a `Seed` with a destroy
   action, or a CLI command run with the account's credentials.
-- **Kine.** Self-managed control planes backed by kine (pivot#209, section 4)
-  would be a provider whose "Cluster" is VMs plus k3s. The managed path comes
+- **Self-managed clusters and kine.** Clusters on machines no cloud runs a
+  control plane for (Hetzner, bare metal), optionally backed by kine
+  (pivot#209, section 4), will use a kubeadm-based distribution of crucible's
+  own. See [Self-managed clusters](self-managed.md). The managed path comes
   first.
