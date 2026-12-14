@@ -1,0 +1,88 @@
+# A workload cluster's own resources. They live in the hub's infra repo
+# under clusters/prod-usc1/, and reach the workload cluster two ways:
+#
+#   - once, inside the Seed's payload (kustomization.yaml packs this file
+#     into the ConfigMap the Seed names), so the seed can create them;
+#   - from then on, through argocd-agent, so the workload cluster's own
+#     crucible-operator reconciles them.
+#
+# The hub never applies these to itself. The cluster has a project of its
+# own: Workload Identity principals are shared by every cluster in a
+# project.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-usc1
+spec:
+  provider: GCP
+  region: us-central1
+  gcp:
+    project: example-prod
+  credentials:
+    # The seed ignores this and uses its job's service account; once the
+    # cluster manages itself, crucible-operator uses Workload Identity
+    # Federation for GKE.
+    source: WorkloadIdentity
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: prod-usc1
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-usc1
+  cidr: 10.20.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: prod-usc1
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-usc1
+  role: Workload
+  version: "1.37"
+  networkRef:
+    name: prod-usc1
+  hub:
+    principal: agent.hub.example.com:8443
+    mode: Autonomous
+---
+# A regional pool starts with the same number of nodes in each of the
+# cluster's zones (three here), so maxSize must be at least three.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-usc1
+  clusterRef:
+    name: prod-usc1
+  instanceType: e2-standard-4
+  minSize: 3
+  maxSize: 6
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-usc1
+  clusterRef:
+    name: prod-usc1
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  gcp:
+    roles:
+      - roles/container.admin
+      - roles/compute.networkAdmin
+      - roles/iam.serviceAccountAdmin
+      - roles/iam.serviceAccountUser
+      - roles/resourcemanager.projectIamAdmin

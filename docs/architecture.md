@@ -56,7 +56,9 @@ seed closes that gap:
   account** ahead of time. The hub's ProviderConfig for that account can
   `lambda:InvokeFunction` on it and nothing else. The function's own role
   holds the rights to create the cluster, and its code is fixed, so the most a
-  compromised hub can do is ask for a cluster that matches a spec.
+  compromised hub can do is ask for a cluster that matches a spec. On GCP
+  the same is a **Cloud Run job** in the workload project, which the hub
+  can run, with its payload as an override, and watch, and nothing else.
 - The alternative is an **instance from the crucible seed AMI**, which runs
   `crucible seed` and terminates. Launching an instance with a role needs
   `iam:PassRole`, which gives the hub that role's power, so prefer the
@@ -127,6 +129,9 @@ Done:
 - The AWS seed function: the seed image serves Lambda invocations, and the
   hub invokes it until the seed is done, past Lambda's 15-minute limit. See
   [AWS](aws.md#the-seed-function).
+- The GCP seed job: the seed image runs as a Cloud Run job, which the hub
+  runs once per seed with the payload as an override. See
+  [Google Cloud](gcp.md#the-seed-job).
 
 Next:
 
@@ -134,7 +139,6 @@ Next:
   CoreDNS and the EKS Pod Identity agent before crucible-operator, which
   can't get credentials until the agent runs.
 - [ ] The AWS seed AMI, for `method: Instance`.
-- [ ] The GCP seed: a Cloud Run job around `seed.Run`, and the seed image.
 - [ ] The Azure seed: a Container Apps job around `seed.Run`, and the seed
   image.
 - [ ] The DigitalOcean seed: a Droplet from the seed image, and a way for

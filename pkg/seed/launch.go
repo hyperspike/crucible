@@ -18,6 +18,11 @@ type Payload struct {
 	Manifests string `json:"manifests"`
 }
 
+// PayloadEnv is the environment variable a seed job reads its payload
+// from, when the cloud runs jobs with environment overrides rather than
+// invoking a function with an event (a Cloud Run job, on GCP).
+const PayloadEnv = "CRUCIBLE_SEED_PAYLOAD"
+
 // Marshal encodes the payload.
 func (p Payload) Marshal() ([]byte, error) { return json.Marshal(p) }
 

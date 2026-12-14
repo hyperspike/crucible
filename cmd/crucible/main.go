@@ -39,7 +39,8 @@ const usage = `crucible bootstraps clusters that then manage themselves.
 Usage:
   crucible bootstrap -f <file|dir> --cluster <name> [flags]   create a hub from outside
   crucible seed --payload <file|-> [flags]                    run a seed (inside a seed instance or function)
-                                                             (on AWS Lambda, serve the function's invocations)
+                                                             (on AWS Lambda, serve the function's invocations;
+                                                             in a Cloud Run job, read $CRUCIBLE_SEED_PAYLOAD)
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -165,7 +166,8 @@ func orDefault(v, def string) string {
 func runSeed(ctx context.Context, args []string) error {
 	log := logr.FromContextOrDiscard(ctx)
 	fs := flag.NewFlagSet("seed", flag.ExitOnError)
-	payloadPath := fs.String("payload", "-", "seed payload (JSON), or - for stdin")
+	payloadPath := fs.String("payload", "-",
+		"seed payload (JSON), or - for stdin; $"+seed.PayloadEnv+", when set, is read instead of stdin")
 	operator := fs.String("operator", "/etc/crucible/install.yaml", "crucible-operator install manifests")
 	agent := fs.String("agent", "/etc/crucible/agent.yaml", "argocd-agent install manifests")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
@@ -196,9 +198,20 @@ func runSeed(ctx context.Context, args []string) error {
 		return nil
 	}
 	var raw []byte
-	if *payloadPath == "-" {
+	// A seed job (a Cloud Run job on GCP) gets its payload in the
+	// environment; --payload, given explicitly, still wins.
+	env, fromEnv := os.LookupEnv(seed.PayloadEnv)
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "payload" {
+			fromEnv = false
+		}
+	})
+	switch {
+	case fromEnv:
+		raw = []byte(env)
+	case *payloadPath == "-":
 		raw, err = io.ReadAll(os.Stdin)
-	} else {
+	default:
 		raw, err = os.ReadFile(*payloadPath)
 	}
 	if err != nil {
