@@ -2,7 +2,6 @@ package seed
 
 import (
 	"context"
-	"fmt"
 	"sync"
 
 	"github.com/go-logr/logr"
@@ -72,7 +71,7 @@ func (l *LocalLauncher) Poll(_ context.Context, s *v1alpha1.Seed) (LaunchState, 
 	run, ok := l.runs[id(s)]
 	l.mu.Unlock()
 	if !ok {
-		return "", "", fmt.Errorf("seed %s was never launched here", s.Name)
+		return LaunchLost, "", nil
 	}
 	select {
 	case <-run.done:

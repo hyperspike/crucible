@@ -62,18 +62,7 @@ func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 
 	switch s.Status.Phase {
 	case "", v1alpha1.SeedPending:
-		payload, err := r.payload(ctx, s)
-		if err != nil {
-			s.Status.Phase = v1alpha1.SeedPending
-			return r.finish(ctx, s, metav1.ConditionFalse, "InvalidManifests", err.Error())
-		}
-		launchID, err := launcher.Launch(ctx, s, payload)
-		if err != nil {
-			s.Status.Phase = v1alpha1.SeedPending
-			return r.finish(ctx, s, metav1.ConditionFalse, "LaunchFailed", err.Error())
-		}
-		s.Status.Phase, s.Status.LaunchID = v1alpha1.SeedLaunched, launchID
-		return r.finish(ctx, s, metav1.ConditionFalse, "Launched", "seed is running in the workload account")
+		return r.launch(ctx, s, launcher, "seed is running in the workload account")
 
 	case v1alpha1.SeedLaunched:
 		state, msg, err := launcher.Poll(ctx, s)
@@ -81,6 +70,11 @@ func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			return r.finish(ctx, s, metav1.ConditionFalse, "PollFailed", err.Error())
 		}
 		switch state {
+		case seed.LaunchLost:
+			// The launcher forgot the seed, as after this operator
+			// restarted. Launching again is safe: the seed adopts what
+			// the first launch made.
+			return r.launch(ctx, s, launcher, "seed relaunched: the hub lost track of the earlier launch")
 		case seed.LaunchFailed:
 			s.Status.Phase = v1alpha1.SeedFailed
 			return r.finish(ctx, s, metav1.ConditionFalse, "SeedFailed", msg)
@@ -100,6 +94,24 @@ func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return r.finish(ctx, s, metav1.ConditionTrue, ReasonAvailable, "")
 	}
 	return ctrl.Result{}, fmt.Errorf("unknown phase %q", s.Status.Phase)
+}
+
+// launch builds the payload and launches the seed. A Seed that fails to
+// launch stays Pending, or Launched if it was relaunching, and is retried.
+func (r *SeedReconciler) launch(ctx context.Context, s *v1alpha1.Seed, launcher seed.Launcher, msg string) (ctrl.Result, error) {
+	if s.Status.Phase == "" {
+		s.Status.Phase = v1alpha1.SeedPending
+	}
+	payload, err := r.payload(ctx, s)
+	if err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, "InvalidManifests", err.Error())
+	}
+	launchID, err := launcher.Launch(ctx, s, payload)
+	if err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, "LaunchFailed", err.Error())
+	}
+	s.Status.Phase, s.Status.LaunchID = v1alpha1.SeedLaunched, launchID
+	return r.finish(ctx, s, metav1.ConditionFalse, "Launched", msg)
 }
 
 // payload builds the seed's payload from the manifests ConfigMap: every

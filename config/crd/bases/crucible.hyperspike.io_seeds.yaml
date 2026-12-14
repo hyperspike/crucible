@@ -179,8 +179,8 @@ spec:
                 x-kubernetes-list-type: map
               launchID:
                 description: |-
-                  launchID identifies the running seed: a function invocation's
-                  request ID or an instance ID.
+                  launchID identifies the running seed: the seed function's ARN on
+                  AWS, or an instance ID.
                 type: string
               observedGeneration:
                 description: observedGeneration is the generation of the spec last

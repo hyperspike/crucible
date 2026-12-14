@@ -89,8 +89,8 @@ type SeedStatus struct {
 	// +optional
 	Phase SeedPhase `json:"phase,omitempty"`
 
-	// launchID identifies the running seed: a function invocation's
-	// request ID or an instance ID.
+	// launchID identifies the running seed: the seed function's ARN on
+	// AWS, or an instance ID.
 	// +optional
 	LaunchID string `json:"launchID,omitempty"`
 

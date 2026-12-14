@@ -44,7 +44,20 @@ const (
 	LaunchRunning   LaunchState = "Running"
 	LaunchSucceeded LaunchState = "Succeeded"
 	LaunchFailed    LaunchState = "Failed"
+	// LaunchLost means the launcher has no record of the seed, usually
+	// because the hub's operator restarted while it ran. The hub launches
+	// it again, which is safe because Run is idempotent.
+	LaunchLost LaunchState = "Lost"
 )
+
+// FunctionResult is what a seed function returns to the hub when it
+// doesn't fail. A function's run is bounded (15 minutes on Lambda), which
+// can be shorter than a managed control plane takes to create, so a run
+// that runs out of time stops early with Done false. The hub then invokes
+// the function again, and the next run adopts what this one made.
+type FunctionResult struct {
+	Done bool `json:"done"`
+}
 
 // Launcher starts seeds in one cloud account, from the hub. Its
 // credentials only need to invoke the seed function (or launch the seed
@@ -53,7 +66,9 @@ type Launcher interface {
 	// Launch starts the seed and returns an ID to poll it by. Launching
 	// twice is safe, because Run is idempotent.
 	Launch(ctx context.Context, s *v1alpha1.Seed, p Payload) (string, error)
-	// Poll reports the seed's state, and a message when it failed.
+	// Poll reports the seed's state, and a message when it failed. A
+	// launcher that keeps its state in memory returns LaunchLost for a
+	// seed it doesn't know, rather than an error.
 	Poll(ctx context.Context, s *v1alpha1.Seed) (LaunchState, string, error)
 	// Cleanup removes whatever the launch left behind, such as the seed
 	// instance.

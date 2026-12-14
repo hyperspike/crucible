@@ -39,6 +39,7 @@ const usage = `crucible bootstraps clusters that then manage themselves.
 Usage:
   crucible bootstrap -f <file|dir> --cluster <name> [flags]   create a hub from outside
   crucible seed --payload <file|-> [flags]                    run a seed (inside a seed instance or function)
+                                                             (on AWS Lambda, serve the function's invocations)
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -176,6 +177,24 @@ func runSeed(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	op, err := os.ReadFile(*operator)
+	if err != nil {
+		return err
+	}
+	ag, err := os.ReadFile(*agent)
+	if err != nil {
+		return err
+	}
+	opts := seed.Options{
+		Timeout:      *timeout,
+		Log:          log,
+		Installer:    &seed.KubeInstaller{Operator: op, Agent: ag},
+		ClusterToken: token,
+	}
+	if onLambda() {
+		serveLambda(ctx, opts)
+		return nil
+	}
 	var raw []byte
 	if *payloadPath == "-" {
 		raw, err = io.ReadAll(os.Stdin)
@@ -189,20 +208,7 @@ func runSeed(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	op, err := os.ReadFile(*operator)
-	if err != nil {
-		return err
-	}
-	ag, err := os.ReadFile(*agent)
-	if err != nil {
-		return err
-	}
-	_, err = seed.Run(ctx, bundle, p.Cluster, seed.Options{
-		Timeout:      *timeout,
-		Log:          log,
-		Installer:    &seed.KubeInstaller{Operator: op, Agent: ag},
-		ClusterToken: token,
-	})
+	_, err = seed.Run(ctx, bundle, p.Cluster, opts)
 	return err
 }
 
