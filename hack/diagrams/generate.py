@@ -70,6 +70,7 @@ ICON = {
     "deploy": _k8s("deploy"),
     "user": _k8s("user"),
     "cm": _k8s("cm"),
+    "node": _k8s("node"),
     "lambda": _aws("lambda", "#ED7100"),
     "ec2": _aws("ec2", "#ED7100"),
     "eks": _aws("eks", "#ED7100"),
@@ -310,7 +311,124 @@ def resources():
     return d
 
 
-DIAGRAMS = [architecture, hub_bootstrap, workload_bootstrap, resources]
+def self_managed_boot():
+    d = Diagram("self-managed-boot", "A self-managed node's image and boot")
+
+    # The disk, on the left: A/B slots for the UKI and the root, one
+    # persistent partition.
+    d.group("node disk", 20, 20, 400, 470, GIT)
+    esp = d.group("EFI system partition", 40, 60, 360, 130, GIT)
+    d.box("<b>UKI A</b> (booted)<br>kernel, initramfs,<br>cmdline, verity hash", 55, 100,
+          160, 75, CR)
+    d.box("<b>UKI B</b> (new)<br>signed for<br>Secure Boot", 225, 100, 160, 75, CR)
+    roots = d.group("root partitions", 40, 210, 360, 110, GIT)
+    d.box("<b>root A</b><br>read-only, dm-verity", 55, 245, 160, 60, CR)
+    root_b = d.box("<b>root B</b><br>read-only, dm-verity", 225, 245, 160, 60, CR)
+    sysupdate = d.box("<b>systemd-sysupdate</b><br>writes the inactive slot", 40, 340, 360, 55,
+                      SEED)
+    d.box("<b>/var</b> (persistent)<br>kubelet, containerd and etcd state", 40, 415, 360, 60,
+          WORKLOAD)
+
+    # The boot, on the right, top to bottom.
+    s1 = d.box("<b>firmware</b><br>Secure Boot checks the UKI's signature", 500, 40, 360, 55,
+               EXTERNAL)
+    s2 = d.box("<b>systemd-boot</b><br>newest entry with boot tries left", 500, 125, 360, 55,
+               HUB)
+    s3 = d.box("<b>initramfs</b><br>checks the root against the UKI's hash", 500, 210, 360, 55,
+               HUB)
+    s4 = d.box("<b>switch_root</b><br>into the read-only root", 500, 295, 360, 55, HUB)
+    s5 = d.box("<b>node agent</b><br>kubelet Ready → marks the boot good", 500, 380, 360, 55,
+               WORKLOAD, icons=["controller"])
+
+    d.edge(s1, s2, exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(s2, s3, exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(s3, s4, exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(s4, s5, exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(s2, esp, "boots a UKI", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
+    d.edge(s4, roots, "mounts", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
+    d.edge(sysupdate, root_b, "writes B", exit=(0.75, 0), entry=(0.5, 1))
+    d.edge(s5, s2, "never Ready: the tries run out<br>and the previous slot boots",
+           style=DASHED + "strokeColor=#b85450;fontColor=#b85450;", exit=(1, 0.5),
+           entry=(1, 0.5), points=[(920, 407), (920, 152)])
+    d.note("The OS is one signed file and a read-only root; only /var persists. An upgrade "
+           "writes the inactive slot, and a boot that never reaches Ready rolls itself back "
+           "with no one logging in.", 20, 505, 900, 40)
+    return d
+
+
+def self_managed_bootstrap():
+    d = Diagram("self-managed-bootstrap", "Bootstrapping a self-managed cluster")
+    d.group("cloud account or bare metal", 20, 20, 1000, 525, ACCOUNT)
+    seed = d.box("<b>seed</b> runs crucible seed: creates the machines, each with its "
+                 "machine config as user-data", 40, 60, 960, 60, SEED, icons=["ec2"])
+    d.group("self-managed cluster", 40, 160, 960, 365, WORKLOAD)
+    cp1 = d.box("<b>control plane 1</b><br>kubeadm init", 60, 210, 280, 75, WORKLOAD,
+                icons=["node"])
+    cp2 = d.box("<b>control planes 2, 3</b><br>kubeadm join --control-plane", 60, 335, 280, 60,
+                WORKLOAD, icons=["node"])
+    workers = d.box("<b>workers</b><br>kubeadm join", 60, 435, 280, 60, WORKLOAD,
+                    icons=["node"])
+    store = d.box("<b>datastore</b><br>stacked etcd, external etcd<br>or kine", 420, 210, 220,
+                  75, CLOUD)
+    op = d.box("<b>crucible-operator</b><br>owns its machines, tokens<br>and upgrades", 680,
+               300, 300, 75, WORKLOAD, icons=["controller"])
+    d.box("<b>argocd-agent</b>", 680, 435, 300, 60, WORKLOAD, icons=["deploy"])
+
+    d.edge(seed, cp1, "1. machine + config", exit=(0.1667, 1), entry=(0.5, 0), label_at=-0.6)
+    d.edge(cp1, store, "2. init", exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(cp2, cp1, "3. join (token + CA hash)", exit=(0.5, 0), entry=(0.5, 1))
+    d.edge(workers, cp2, "join", exit=(0.5, 0), entry=(0.5, 1))
+    d.edge(seed, op, "4. installs operator + agent,<br>applies the cluster's CRs",
+           exit=(0.8229, 1), entry=(0.5, 0))
+    d.edge(op, workers, "5. issues tokens,<br>scales, upgrades", style=DASHED, exit=(0, 0.5),
+           entry=(1, 0.5), points=[(660, 337), (660, 465)], label_at=0.5)
+    d.note("Bootstrap tokens expire. After the handoff the cluster's own operator issues fresh "
+           "ones per NodePool, so nothing long-lived stays in user-data, and no other cluster "
+           "can change this one's machines.", 20, 560, 1000, 40)
+    return d
+
+
+def self_managed_upgrade():
+    d = Diagram("self-managed-upgrade", "Rolling out a new node image")
+    n1 = d.box("<b>crucible-operator</b><br>picks the next node", 20, 20, 300, 70, WORKLOAD,
+               icons=["controller"])
+    n2 = d.box("<b>cordon and drain</b><br>always: no reboot keeps<br>containers running", 360,
+               20, 300, 70, WORKLOAD)
+    n3 = d.box("<b>control plane only</b>: etcd healthy<br>with quorum without this member<br>"
+               "(skipped for kine)", 700, 20, 300, 70, HUB)
+
+    rep = d.group("Replace (default on clouds)", 20, 140, 560, 190, GIT)
+    d.box("create a machine from the new image and config", 40, 185, 520, 55, CLOUD)
+    r2 = d.box("wait for it to be Ready, then delete the old one", 40, 260, 520, 55, CLOUD)
+    inp = d.group("InPlace (bare metal, dedicated)", 630, 140, 440, 190, GIT)
+    d.box("<b>node agent</b>: systemd-sysupdate<br>writes the inactive slot", 650, 185, 400,
+          55, SEED, icons=["controller"])
+    i2 = d.box("<b>kexec</b> (new kernel) · <b>soft-reboot</b><br>(userspace only) · "
+               "<b>full reboot</b>", 650, 260, 400, 55, SEED)
+
+    n4 = d.box("<b>kubelet Ready</b><br>agent marks the boot good", 360, 380, 320, 60, WORKLOAD)
+    n5 = d.box("<b>uncordon</b><br>then the next node", 760, 380, 310, 60, WORKLOAD)
+    fail = d.box("<b>stop the rollout</b><br>condition on the NodePool<br>or Cluster", 20, 380,
+                 220, 60, "fillColor=#f8cecc;strokeColor=#b85450;")
+
+    d.edge(n1, n2, exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(n2, n3, exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(n3, rep, "strategy: Replace", exit=(0.2, 1), entry=(0.5, 0),
+           points=[(760, 115), (300, 115)])
+    d.edge(n3, inp, "InPlace", exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(r2, n4, exit=(0.5, 1), entry=(0.25, 0))
+    d.edge(i2, n4, exit=(0.5, 1), entry=(0.75, 0))
+    d.edge(n4, n5, exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(n4, fail, "never Ready", style=DASHED + "strokeColor=#b85450;fontColor=#b85450;",
+           exit=(0, 0.5), entry=(1, 0.5))
+    d.note("The cluster's own operator drives every rollout, one node at a time (maxUnavailable "
+           "for workers). An in-place boot that fails also rolls the node back to its previous "
+           "slot (see the boot diagram).", 20, 460, 1050, 40)
+    return d
+
+
+DIAGRAMS = [architecture, hub_bootstrap, workload_bootstrap, resources, self_managed_boot,
+            self_managed_bootstrap, self_managed_upgrade]
 
 
 def drawio_binary():
