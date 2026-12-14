@@ -50,8 +50,8 @@ another cluster's cloud resources.
 - `cmd/main.go` — crucible-operator. `cmd/crucible/` — the CLI: `bootstrap`
   (a hub, from outside) and `seed` (the entrypoint of a seed instance or
   function).
-- `examples/` — `hub-<cloud>/`, `workload-aws/` and `workload-gcp/` (the
-  Seed side and the cluster's own resources), `fake/`. Tests parse them, so
+- `examples/` — `hub-<cloud>/`, `workload-<cloud>/` (the Seed side and the
+  cluster's own resources, for AWS, GCP and Azure), `fake/`. Tests parse them, so
   keep them valid.
 - `docs/` — user documentation, indexed from `docs/README.md`. Diagrams are
   draw.io, never Mermaid: change `hack/diagrams/generate.py` and run `make

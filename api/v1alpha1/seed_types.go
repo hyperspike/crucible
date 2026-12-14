@@ -57,9 +57,10 @@ type SeedSpec struct {
 	Method SeedMethod `json:"method,omitempty"`
 
 	// function is the seed function, for method Function: a Lambda
-	// function's name or ARN on AWS, or a Cloud Run job's name or full
-	// name (projects/<project>/locations/<region>/jobs/<job>) on GCP. A
-	// name alone is in the ProviderConfig's region.
+	// function's name or ARN on AWS, a Cloud Run job's name or full name
+	// (projects/<project>/locations/<region>/jobs/<job>) on GCP, or a
+	// Container Apps job's name or resource ID on Azure. A name alone is
+	// in the ProviderConfig's region, or on Azure its resource group.
 	// +optional
 	Function string `json:"function,omitempty"`
 
@@ -93,8 +94,8 @@ type SeedStatus struct {
 	Phase SeedPhase `json:"phase,omitempty"`
 
 	// launchID identifies the running seed: the seed function's ARN on
-	// AWS, the Cloud Run job execution's full name on GCP, or an instance
-	// ID.
+	// AWS, the Cloud Run job execution's full name on GCP, the Container
+	// Apps job execution's resource ID on Azure, or an instance ID.
 	// +optional
 	LaunchID string `json:"launchID,omitempty"`
 

@@ -1,0 +1,32 @@
+# Applied on the hub. The hub's crucible-operator starts the seed job in
+# the workload subscription with prod-eus2's manifests. The hub's
+# ProviderConfig for that subscription uses the hub's own identity, which
+# may start that job and nothing else.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-eus2-seed
+spec:
+  provider: Azure
+  region: eastus2
+  azure:
+    subscriptionID: 00000000-0000-0000-0000-000000000002
+    tenantID: 00000000-0000-0000-0000-0000000000aa
+    # Where a job named without its resource group is.
+    resourceGroup: crucible-seed
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Seed
+metadata:
+  name: prod-eus2
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-eus2-seed
+  method: Function
+  # A Container Apps job: its name in the ProviderConfig's resource group,
+  # or /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>.
+  function: crucible-seed
+  manifests:
+    name: prod-eus2-manifests
+  cluster: prod-eus2

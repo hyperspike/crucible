@@ -11,7 +11,8 @@ argocd-agent. The hub never holds credentials that can change it.
 
 [`examples/workload-aws/`](../examples/workload-aws/) is one workload
 cluster, as it would sit in `infra/clusters/prod-use1/`
-([`examples/workload-gcp/`](../examples/workload-gcp/) is the same on GKE):
+([`examples/workload-gcp/`](../examples/workload-gcp/) is the same on GKE,
+[`examples/workload-azure/`](../examples/workload-azure/) on AKS):
 
 - `cluster.yaml` is the **workload cluster's own resources**: its
   ProviderConfig, Network, Cluster (`role: Workload`, with `hub.principal`),
@@ -48,7 +49,7 @@ crucible-operator carries it out.
 | Phase | Meaning |
 | --- | --- |
 | `Pending` | Not launched yet. The Ready condition says why, for example `InvalidManifests`. |
-| `Launched` | The seed is running in the workload account. If the hub's crucible-operator restarts meanwhile, it picks the seed up again: on GCP it polls the same job execution; on AWS it invokes the function again, and the new run adopts what the old one made. |
+| `Launched` | The seed is running in the workload account. If the hub's crucible-operator restarts meanwhile, it picks the seed up again: on GCP and Azure it polls the same job execution; on AWS it invokes the function again, and the new run adopts what the old one made. |
 | `Joined` | The seed finished: the cluster exists and its agent connected. The hub is cleaning up. |
 | `Complete` | Done. The Seed is kept as a record. |
 | `Failed` | The seed reported an error; the message is in the Ready condition. |
@@ -64,9 +65,9 @@ run made.
 | `Function` | Lambda | Cloud Run job | Container Apps job | none |
 | `Instance` | EC2 from the seed AMI | Compute Engine from the seed image | VM from the seed image | Droplet from the seed image |
 
-Only `Function` on AWS and Google Cloud is written so far; see
-[AWS](aws.md#the-seed-function) and
-[Google Cloud](gcp.md#the-seed-job) for installing it. Prefer `Function`: the
+Only `Function` on AWS, Google Cloud and Azure is written so far; see
+[AWS](aws.md#the-seed-function), [Google Cloud](gcp.md#the-seed-job) and
+[Azure](azure.md#the-seed-job) for installing it. Prefer `Function`: the
 hub only needs permission to invoke it. See
 [Architecture](architecture.md#why-seeds).
 
