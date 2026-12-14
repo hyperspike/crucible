@@ -1,0 +1,517 @@
+package gcp
+
+import (
+	"context"
+	"os"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/go-logr/logr"
+	crm "google.golang.org/api/cloudresourcemanager/v3"
+	"google.golang.org/api/compute/v1"
+	"google.golang.org/api/container/v1"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/pkg/provider"
+	"hyperspike.io/crucible/pkg/seed"
+)
+
+const (
+	testNamespace = "crucible-system"
+	testNetwork   = "main"
+	testCluster   = "prod"
+	testPool      = "system"
+	v137, v138    = "1.37", "1.38"
+	dottedName    = "prod.use1"
+	roleDNSAdmin  = "roles/dns.admin"
+)
+
+// ensureReady calls Ensure until the resource is Ready, as the seed and
+// the reconciler do.
+func ensureReady[T v1alpha1.Managed](t *testing.T, c provider.ExternalClient[T], obj T) provider.Observation {
+	t.Helper()
+	for range 10 {
+		obs, err := provider.Ensure(context.Background(), c, obj)
+		if err != nil {
+			t.Fatalf("ensure: %v", err)
+		}
+		if obs.Ready {
+			return obs
+		}
+	}
+	t.Fatal("not Ready after 10 rounds")
+	return provider.Observation{}
+}
+
+// deleteAll calls Delete until Observe finds nothing, as the reconciler's
+// finalizer does.
+func deleteAll[T v1alpha1.Managed](t *testing.T, c provider.ExternalClient[T], obj T) {
+	t.Helper()
+	ctx := context.Background()
+	for range 10 {
+		obs, err := c.Observe(ctx, obj)
+		if err != nil {
+			t.Fatalf("observe: %v", err)
+		}
+		if !obs.Exists {
+			return
+		}
+		if err := c.Delete(ctx, obj); err != nil {
+			t.Fatalf("delete: %v", err)
+		}
+	}
+	t.Fatal("still exists after 10 deletes")
+}
+
+func network() *v1alpha1.Network {
+	return &v1alpha1.Network{
+		Name: testNetwork, Namespace: testNamespace,
+		Spec: v1alpha1.NetworkSpec{CIDR: "10.20.0.0/16"},
+	}
+}
+
+func cluster() *v1alpha1.Cluster {
+	return &v1alpha1.Cluster{
+		Name: testCluster, Namespace: testNamespace,
+		Spec: v1alpha1.ClusterSpec{
+			Role: v1alpha1.RoleHub, Version: v137,
+			NetworkRef:     v1alpha1.LocalReference{Name: testNetwork},
+			EndpointAccess: v1alpha1.EndpointPublic,
+		},
+	}
+}
+
+func nodePool() *v1alpha1.NodePool {
+	return &v1alpha1.NodePool{
+		Name: testPool, Namespace: testNamespace,
+		Spec: v1alpha1.NodePoolSpec{
+			ClusterRef:   v1alpha1.LocalReference{Name: testCluster},
+			InstanceType: "e2-standard-4", MinSize: 2, MaxSize: 3,
+		},
+	}
+}
+
+func identity() *v1alpha1.Identity {
+	return &v1alpha1.Identity{
+		Name: "external-dns", Namespace: testNamespace,
+		Spec: v1alpha1.IdentitySpec{
+			ClusterRef:     v1alpha1.LocalReference{Name: testCluster},
+			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "kube-system", Name: "external-dns"},
+			GCP:            &v1alpha1.GCPIdentity{Roles: []string{roleDNSAdmin}},
+		},
+	}
+}
+
+func readyNetwork(t *testing.T, f *fakeGCP) {
+	t.Helper()
+	ensureReady(t, f.provider().Networks(), network())
+}
+
+func readyCluster(t *testing.T, f *fakeGCP) *v1alpha1.Cluster {
+	t.Helper()
+	readyNetwork(t, f)
+	cl := cluster()
+	ensureReady(t, f.provider().Clusters(), cl)
+	return cl
+}
+
+func TestNetworkLifecycle(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	n := network()
+	seedNets := f.provider().Networks()
+
+	obs := ensureReady(t, seedNets, n)
+	if obs.ExternalID != "projects/proj/global/networks/main" {
+		t.Errorf("external ID %q", obs.ExternalID)
+	}
+	if len(f.compute.networks) != 1 || len(f.compute.subnets) != 1 || len(f.compute.routers) != 1 {
+		t.Fatalf("made %d networks, %d subnets, %d routers", len(f.compute.networks), len(f.compute.subnets), len(f.compute.routers))
+	}
+	s := f.compute.subnets[testRegion+"/main"]
+	if s.IpCidrRange != "10.20.0.0/20" || secondary(s, podsRange) != "10.20.128.0/17" ||
+		secondary(s, servicesRange) != "10.20.16.0/20" || !s.PrivateIpGoogleAccess {
+		t.Errorf("subnet %+v", s)
+	}
+	if !slices.Equal(n.Status.SubnetIDs, []string{"projects/proj/regions/us-central1/subnetworks/main"}) {
+		t.Errorf("subnet IDs %v", n.Status.SubnetIDs)
+	}
+	if r := f.compute.routers[testRegion+"/main-nat"]; r == nil || !hasNAT(r) {
+		t.Error("no Cloud NAT")
+	}
+
+	calls := f.compute.calls
+	if obs := ensureReady(t, seedNets, n); f.compute.calls != calls || !obs.UpToDate {
+		t.Errorf("a second Ensure changed things (%d calls)", f.compute.calls-calls)
+	}
+
+	// The cluster's own operator starts with no status and adopts it.
+	if obs, err := f.provider().Networks().Observe(ctx, network()); err != nil || !obs.Ready || obs.ExternalID != n.Status.ExternalID {
+		t.Fatalf("adoption: %+v, %v", obs, err)
+	}
+
+	// Someone drops the NAT and adds one of their own; crucible puts its
+	// own back and leaves theirs.
+	r := f.compute.routers[testRegion+"/main-nat"]
+	r.Nats = []*compute.RouterNat{{Name: "theirs"}}
+	f.compute.subnets[testRegion+"/main"].PrivateIpGoogleAccess = false
+	if obs, _ := seedNets.Observe(ctx, n); obs.UpToDate {
+		t.Fatal("a missing NAT went unnoticed")
+	}
+	ensureReady(t, seedNets, n)
+	if len(r.Nats) != 2 || !f.compute.subnets[testRegion+"/main"].PrivateIpGoogleAccess {
+		t.Errorf("NATs %v, Private Google Access %v", r.Nats, f.compute.subnets[testRegion+"/main"].PrivateIpGoogleAccess)
+	}
+
+	changed := network()
+	changed.Spec.CIDR = "10.30.0.0/16"
+	if _, err := provider.Ensure(ctx, seedNets, changed); err == nil || !strings.Contains(err.Error(), "can't change") {
+		t.Errorf("changing the CIDR: %v", err)
+	}
+
+	deleteAll(t, seedNets, n)
+	if len(f.compute.networks)+len(f.compute.subnets)+len(f.compute.routers) != 0 {
+		t.Errorf("left %d networks, %d subnets, %d routers", len(f.compute.networks), len(f.compute.subnets), len(f.compute.routers))
+	}
+}
+
+func TestNetworkRefusesWhatItDidNotMake(t *testing.T) {
+	f := newFakeGCP()
+	f.compute.networks[testNetwork] = &compute.Network{Name: testNetwork, Description: "the team's network"}
+	_, err := provider.Ensure(context.Background(), f.provider().Networks(), network())
+	if err == nil || !strings.Contains(err.Error(), "will not adopt") {
+		t.Errorf("ensure: %v", err)
+	}
+	if len(f.compute.subnets) != 0 {
+		t.Error("a subnet was added to someone else's network")
+	}
+}
+
+func TestClusterLifecycle(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	readyNetwork(t, f)
+	cl := cluster()
+	clusters := f.provider().Clusters()
+	obs := ensureReady(t, clusters, cl)
+
+	c := f.gke.created
+	switch {
+	case c.ReleaseChannel == nil || c.ReleaseChannel.Channel != "UNSPECIFIED":
+		t.Error("cluster is in a release channel")
+	case c.NetworkConfig == nil || !c.NetworkConfig.DefaultEnablePrivateNodes || c.NetworkConfig.DatapathProvider != "ADVANCED_DATAPATH":
+		t.Errorf("network config %+v", c.NetworkConfig)
+	case c.Network != testNetwork || c.Subnetwork != testNetwork || c.IpAllocationPolicy.ClusterSecondaryRangeName != podsRange:
+		t.Errorf("network %s, subnet %s, IP policy %+v", c.Network, c.Subnetwork, c.IpAllocationPolicy)
+	case c.WorkloadIdentityConfig == nil || c.WorkloadIdentityConfig.WorkloadPool != "proj.svc.id.goog":
+		t.Error("Workload Identity off")
+	case c.InitialClusterVersion != v137:
+		t.Errorf("version %s", c.InitialClusterVersion)
+	}
+	gke := f.gke.clusters["projects/proj/locations/us-central1/clusters/prod"]
+	if len(gke.NodePools) != 0 {
+		t.Errorf("bootstrap node pool still there: %v", gke.NodePools)
+	}
+	if obs.ExternalID != "projects/proj/locations/us-central1/clusters/prod" || cl.Status.Endpoint != "https://203.0.113.10" ||
+		!strings.HasPrefix(cl.Status.Version, "1.37.") {
+		t.Errorf("observation %+v, status %+v", obs, cl.Status)
+	}
+	const sa = "crucible-prod-nodes@proj.iam.gserviceaccount.com"
+	if cl.Status.GCP == nil || cl.Status.GCP.NodeServiceAccount != sa || cl.Status.GCP.WorkloadPool != "proj.svc.id.goog" {
+		t.Errorf("GCP status %+v", cl.Status.GCP)
+	}
+	if got := f.crm.rolesOf("serviceAccount:" + sa); !slices.Equal(got, nodeRoles) {
+		t.Errorf("node service account roles %v", got)
+	}
+
+	// Adopted by a fresh operator.
+	if obs, err := f.provider().Clusters().Observe(ctx, cluster()); err != nil || !obs.Ready {
+		t.Fatalf("adoption: %+v, %v", obs, err)
+	}
+
+	// Someone makes the nodes Editor; crucible takes it away, and loses a
+	// race with another policy write on the way.
+	f.crm.grant("roles/editor", "serviceAccount:"+sa, nil)
+	f.crm.races = 1
+	ensureReady(t, clusters, cl)
+	if got := f.crm.rolesOf("serviceAccount:" + sa); !slices.Equal(got, nodeRoles) {
+		t.Errorf("node service account roles %v", got)
+	}
+
+	// Upgrade, and make the endpoint private.
+	cl.Spec.Version = v138
+	cl.Spec.EndpointAccess = v1alpha1.EndpointPrivate
+	ensureReady(t, clusters, cl)
+	if !strings.HasPrefix(gke.CurrentMasterVersion, "1.38.") || publicEndpoint(gke) {
+		t.Errorf("version %s, public endpoint %v", gke.CurrentMasterVersion, publicEndpoint(gke))
+	}
+
+	// GKE can't go back.
+	cl.Spec.Version = v137
+	if _, err := provider.Ensure(ctx, clusters, cl); err == nil || !strings.Contains(err.Error(), "downgraded") {
+		t.Errorf("downgrade: %v", err)
+	}
+	cl.Spec.Version = v138
+
+	deleteAll(t, clusters, cl)
+	if len(f.gke.clusters) != 0 || len(f.iam.accounts) != 0 || len(f.crm.rolesOf("serviceAccount:"+sa)) != 0 {
+		t.Errorf("left %d clusters, %d service accounts, roles %v",
+			len(f.gke.clusters), len(f.iam.accounts), f.crm.rolesOf("serviceAccount:"+sa))
+	}
+}
+
+func TestClusterRefusesWhatItDidNotMake(t *testing.T) {
+	ctx := context.Background()
+	t.Run("cluster", func(t *testing.T) {
+		f := newFakeGCP()
+		f.gke.clusters["projects/proj/locations/us-central1/clusters/prod"] = &container.Cluster{
+			Name: testCluster, Status: statusRunning, ResourceLabels: map[string]string{"team": "data"},
+		}
+		_, err := f.provider().Clusters().Observe(ctx, cluster())
+		if err == nil || !strings.Contains(err.Error(), "will not adopt") {
+			t.Errorf("observe: %v", err)
+		}
+	})
+	t.Run("network", func(t *testing.T) {
+		f := newFakeGCP()
+		f.compute.networks[testNetwork] = &compute.Network{Name: testNetwork}
+		f.compute.subnets[testRegion+"/main"] = &compute.Subnetwork{Name: testNetwork, Network: testNetwork}
+		_, err := provider.Ensure(ctx, f.provider().Clusters(), cluster())
+		if err == nil || !strings.Contains(err.Error(), "will not adopt") {
+			t.Errorf("ensure: %v", err)
+		}
+		if len(f.gke.clusters) != 0 {
+			t.Error("a cluster was made in someone else's network")
+		}
+	})
+	t.Run("name", func(t *testing.T) {
+		f := newFakeGCP()
+		cl := cluster()
+		cl.Name = dottedName
+		if _, err := provider.Ensure(ctx, f.provider().Clusters(), cl); err == nil || !strings.Contains(err.Error(), "can't be used on GKE") {
+			t.Errorf("ensure: %v", err)
+		}
+	})
+}
+
+func TestNodePoolLifecycle(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	cl := readyCluster(t, f)
+	np := nodePool()
+	pools := f.provider().NodePools()
+	obs := ensureReady(t, pools, np)
+
+	if obs.ExternalID != "projects/proj/locations/us-central1/clusters/prod/nodePools/system" {
+		t.Errorf("external ID %q", obs.ExternalID)
+	}
+	if np.Status.Nodes != 3 {
+		t.Errorf("%d nodes, want one in each of three zones", np.Status.Nodes)
+	}
+	gke := f.gke.clusters["projects/proj/locations/us-central1/clusters/prod"]
+	pool := gke.NodePools[0]
+	if pool.Config.ServiceAccount != "crucible-prod-nodes@proj.iam.gserviceaccount.com" ||
+		pool.Config.WorkloadMetadataConfig.Mode != "GKE_METADATA" || pool.Management.AutoUpgrade ||
+		pool.Autoscaling.TotalMinNodeCount != 2 || pool.Autoscaling.TotalMaxNodeCount != 3 {
+		t.Errorf("node pool %+v, config %+v", pool, pool.Config)
+	}
+
+	calls := f.gke.calls
+	if obs := ensureReady(t, pools, np); f.gke.calls != calls || !obs.UpToDate {
+		t.Errorf("a second Ensure changed things (%d calls)", f.gke.calls-calls)
+	}
+	if obs, err := f.provider().NodePools().Observe(ctx, nodePool()); err != nil || !obs.Ready {
+		t.Fatalf("adoption: %+v, %v", obs, err)
+	}
+
+	// Scaling inside the bounds isn't drift.
+	for _, m := range f.compute.migs {
+		m.TargetSize = 0
+	}
+	if obs, _ := pools.Observe(ctx, np); !obs.UpToDate {
+		t.Errorf("autoscaling counted as drift: %s", obs.Message)
+	}
+
+	np.Spec.InstanceType = "n2-standard-4"
+	np.Spec.Labels = map[string]string{"role": "infra"}
+	np.Spec.MinSize, np.Spec.MaxSize = 3, 6
+	ensureReady(t, pools, np)
+	if pool.Config.MachineType != "n2-standard-4" || pool.Config.Labels["role"] != "infra" || pool.Autoscaling.TotalMaxNodeCount != 6 {
+		t.Errorf("pool after changes: %+v, config %+v", pool, pool.Config)
+	}
+
+	// The node pool follows its control plane.
+	cl.Spec.Version = v138
+	ensureReady(t, f.provider().Clusters(), cl)
+	if obs, _ := pools.Observe(ctx, np); obs.UpToDate {
+		t.Fatal("a node pool behind its control plane went unnoticed")
+	}
+	ensureReady(t, pools, np)
+	if pool.Version != gke.CurrentMasterVersion {
+		t.Errorf("node pool runs %s, control plane %s", pool.Version, gke.CurrentMasterVersion)
+	}
+
+	deleteAll(t, pools, np)
+	if len(gke.NodePools) != 0 || len(f.compute.migs) != 0 {
+		t.Errorf("left %d node pools, %d instance groups", len(gke.NodePools), len(f.compute.migs))
+	}
+}
+
+// TestNodePoolWaitsForCluster: a pool added while the cluster is busy
+// waits for it rather than failing.
+func TestNodePoolWaitsForCluster(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	cl := readyCluster(t, f)
+	cl.Spec.Version = v138
+	f.gke.hold = true
+	if _, err := provider.Ensure(ctx, f.provider().Clusters(), cl); err != nil {
+		t.Fatal(err)
+	}
+	gke := f.gke.clusters["projects/proj/locations/us-central1/clusters/prod"]
+	np := nodePool()
+	for range 3 {
+		if obs, err := provider.Ensure(ctx, f.provider().NodePools(), np); err != nil || obs.Ready {
+			t.Fatalf("ensure while the cluster upgrades: %+v, %v", obs, err)
+		}
+	}
+	if gke.Status != statusReconciling || len(gke.NodePools) != 0 {
+		t.Fatalf("cluster %s with %d node pools, want it upgrading with none", gke.Status, len(gke.NodePools))
+	}
+	f.gke.hold = false
+	ensureReady(t, f.provider().NodePools(), np)
+}
+
+func TestNodePoolWithoutCluster(t *testing.T) {
+	f := newFakeGCP()
+	_, err := provider.Ensure(context.Background(), f.provider().NodePools(), nodePool())
+	if err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("ensure: %v", err)
+	}
+}
+
+const externalDNS = "principal://iam.googleapis.com/projects/123456789/locations/global/workloadIdentityPools/proj.svc.id.goog/subject/ns/kube-system/sa/external-dns"
+
+func TestIdentityLifecycle(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	readyCluster(t, f)
+
+	// Bindings crucible doesn't own: someone else in the same role, and a
+	// conditional grant to the same principal.
+	f.crm.grant(roleDNSAdmin, "user:alice@example.com", nil)
+	cond := &crm.Expr{Title: "zone", Expression: `resource.name.startsWith("projects/proj/managedZones/a")`}
+	f.crm.grant("roles/dns.reader", externalDNS, cond)
+
+	id := identity()
+	c := f.provider().Identities()
+	obs := ensureReady(t, c, id)
+	if id.Status.Principal != externalDNS || obs.ExternalID != externalDNS {
+		t.Errorf("principal %q, external ID %q", id.Status.Principal, obs.ExternalID)
+	}
+	if got := f.crm.rolesOf(externalDNS); !slices.Equal(got, []string{roleDNSAdmin}) {
+		t.Errorf("roles %v", got)
+	}
+
+	if obs, err := f.provider().Identities().Observe(ctx, identity()); err != nil || !obs.Ready {
+		t.Fatalf("adoption: %+v, %v", obs, err)
+	}
+
+	// A role granted by hand is taken away again.
+	f.crm.grant("roles/owner", externalDNS, nil)
+	if obs, _ := c.Observe(ctx, id); obs.UpToDate {
+		t.Fatal("a hand-granted role went unnoticed")
+	}
+	ensureReady(t, c, id)
+	if got := f.crm.rolesOf(externalDNS); !slices.Equal(got, []string{roleDNSAdmin}) {
+		t.Errorf("roles %v", got)
+	}
+
+	id.Spec.GCP.Roles = []string{roleDNSAdmin, "roles/monitoring.viewer"}
+	ensureReady(t, c, id)
+	if got := f.crm.rolesOf(externalDNS); len(got) != 2 {
+		t.Errorf("roles %v", got)
+	}
+
+	deleteAll(t, c, id)
+	if got := f.crm.rolesOf(externalDNS); len(got) != 0 {
+		t.Errorf("roles left: %v", got)
+	}
+	var alice, conditional bool
+	for _, b := range f.crm.policy.Bindings {
+		alice = alice || slices.Contains(b.Members, "user:alice@example.com")
+		conditional = conditional || (b.Condition != nil && slices.Contains(b.Members, externalDNS))
+	}
+	if !alice || !conditional {
+		t.Errorf("someone else's bindings were removed: alice %v, conditional %v", alice, conditional)
+	}
+}
+
+func TestIdentityNeeds(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	if _, err := provider.Ensure(ctx, f.provider().Identities(), identity()); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("without a cluster: %v", err)
+	}
+	readyCluster(t, f)
+	empty := identity()
+	empty.Spec.GCP = nil
+	if _, err := provider.Ensure(ctx, f.provider().Identities(), empty); err == nil || !strings.Contains(err.Error(), "spec.gcp.roles") {
+		t.Errorf("without roles: %v", err)
+	}
+}
+
+// TestSeedRun runs a whole seed against the fake project, from the GCP
+// hub example, then checks that a fresh operator finds everything Ready.
+func TestSeedRun(t *testing.T) {
+	ctx := context.Background()
+	data, err := os.ReadFile("../../../examples/hub-gcp/hub.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := seed.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeGCP()
+	res, err := seed.Run(ctx, bundle, "hub", seed.Options{
+		Provider: func(_ context.Context, pc *v1alpha1.ProviderConfig) (provider.Provider, error) {
+			p := f.provider()
+			p.project, p.region = pc.Spec.GCP.Project, pc.Spec.Region
+			return p, nil
+		},
+		PollInterval: time.Millisecond,
+		Timeout:      5 * time.Second,
+		Log:          logr.Discard(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Kubeconfig) == 0 {
+		t.Error("no kubeconfig")
+	}
+
+	op := f.provider()
+	op.project = res.Plan.ProviderConfig.Spec.GCP.Project
+	op.region = res.Plan.ProviderConfig.Spec.Region
+	plan, _ := bundle.Plan("hub")
+	check := func(kind, name string, obs provider.Observation, err error) {
+		if err != nil || !obs.Ready {
+			t.Errorf("%s %s after the seed: %+v, %v", kind, name, obs, err)
+		}
+	}
+	obs, err := op.Networks().Observe(ctx, plan.Network)
+	check("Network", plan.Network.Name, obs, err)
+	obs, err = op.Clusters().Observe(ctx, plan.Cluster)
+	check("Cluster", plan.Cluster.Name, obs, err)
+	for _, np := range plan.NodePools {
+		obs, err := op.NodePools().Observe(ctx, np)
+		check("NodePool", np.Name, obs, err)
+	}
+	for _, id := range plan.Identities {
+		obs, err := op.Identities().Observe(ctx, id)
+		check("Identity", id.Name, obs, err)
+	}
+}

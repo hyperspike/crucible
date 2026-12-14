@@ -111,6 +111,9 @@ Done:
   the whole flow (create, adopt, delete, seed lifecycle).
 - The AWS provider: VPC, EKS without add-ons, managed node groups, IAM with
   Pod Identity, and Karpenter's AWS resources. See [AWS](aws.md).
+- The GCP provider: VPC with Cloud NAT, regional GKE with private nodes,
+  node pools, and project roles for Workload Identity principals. See
+  [Google Cloud](gcp.md).
 
 Next:
 
@@ -118,6 +121,7 @@ Next:
   CoreDNS and the EKS Pod Identity agent before crucible-operator, which
   can't get credentials until the agent runs.
 - [ ] The AWS seed: a Lambda handler around `seed.Run`, and the seed AMI.
+- [ ] The GCP seed: a Cloud Run job around `seed.Run`, and the seed image.
 - [ ] `crucible account init`: installing the seed function and its role in a
   workload account, and the hub's invoke-only role.
 - [ ] Packaging crucible-operator's and argocd-agent's manifests into the seed

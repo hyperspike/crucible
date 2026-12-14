@@ -142,6 +142,21 @@ type AWSClusterStatus struct {
 	InterruptionQueue string `json:"interruptionQueue,omitempty"`
 }
 
+// GCPClusterStatus is what a GKE cluster's workloads need to know about
+// it.
+type GCPClusterStatus struct {
+	// nodeServiceAccount is the email of the Google service account the
+	// cluster's nodes run as. crucible grants it only what nodes need:
+	// roles/container.defaultNodeServiceAccount and
+	// roles/artifactregistry.reader.
+	// +optional
+	NodeServiceAccount string `json:"nodeServiceAccount,omitempty"`
+	// workloadPool is the cluster's Workload Identity pool,
+	// PROJECT_ID.svc.id.goog. Every cluster in a project shares it.
+	// +optional
+	WorkloadPool string `json:"workloadPool,omitempty"`
+}
+
 // ClusterStatus defines the observed state of Cluster.
 type ClusterStatus struct {
 	ManagedStatus `json:",inline"`
@@ -158,6 +173,10 @@ type ClusterStatus struct {
 	// aws is what the EKS cluster's add-ons need to know about it.
 	// +optional
 	AWS *AWSClusterStatus `json:"aws,omitempty"`
+
+	// gcp is what the GKE cluster's workloads need to know about it.
+	// +optional
+	GCP *GCPClusterStatus `json:"gcp,omitempty"`
 }
 
 // +kubebuilder:object:root=true

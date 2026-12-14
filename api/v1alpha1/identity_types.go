@@ -38,9 +38,15 @@ type AWSIdentity struct {
 	InlinePolicy string `json:"inlinePolicy,omitempty"`
 }
 
-// GCPIdentity is the IAM side of an Identity on Google Cloud.
+// GCPIdentity is the IAM side of an Identity on Google Cloud. crucible
+// grants the roles on the project directly to the ServiceAccount's
+// principal in Workload Identity Federation for GKE. There is no Google
+// service account to impersonate and no ServiceAccount annotation.
 type GCPIdentity struct {
-	// roles granted to the service account on the project.
+	// roles granted on the project to the ServiceAccount's principal, such
+	// as roles/storage.objectViewer or projects/PROJECT/roles/custom.
+	// crucible owns the principal's unconditional project bindings: a
+	// role granted to it by hand is removed on the next reconcile.
 	// +listType=set
 	// +optional
 	Roles []string `json:"roles,omitempty"`
@@ -95,8 +101,9 @@ type IdentitySpec struct {
 type IdentityStatus struct {
 	ManagedStatus `json:",inline"`
 
-	// principal is the cloud identity: a role ARN, a service account's
-	// email or a managed identity's client ID.
+	// principal is the cloud identity: a role ARN, a Workload Identity
+	// principal (principal://iam.googleapis.com/...) or a managed
+	// identity's client ID.
 	// +optional
 	Principal string `json:"principal,omitempty"`
 }
@@ -108,9 +115,9 @@ type IdentityStatus struct {
 // +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
 
 // Identity is a cloud identity bound to a ServiceAccount in a Cluster:
-// an IAM role through EKS Pod Identity, a Google service account through
-// Workload Identity, or an Azure managed identity through a federated
-// credential. crucible-operator and Karpenter run with these.
+// an IAM role through EKS Pod Identity, project roles granted to the
+// ServiceAccount's principal through Workload Identity Federation for
+// GKE, or an Azure managed identity through a federated credential. crucible-operator and Karpenter run with these.
 // DigitalOcean and Linode have no workload identity, and report the
 // Identity as unsupported.
 type Identity struct {

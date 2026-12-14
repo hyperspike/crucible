@@ -252,6 +252,23 @@ spec:
                   ID or an EKS cluster ARN. It is recorded once the resource is created
                   or adopted.
                 type: string
+              gcp:
+                description: gcp is what the GKE cluster's workloads need to know
+                  about it.
+                properties:
+                  nodeServiceAccount:
+                    description: |-
+                      nodeServiceAccount is the email of the Google service account the
+                      cluster's nodes run as. crucible grants it only what nodes need:
+                      roles/container.defaultNodeServiceAccount and
+                      roles/artifactregistry.reader.
+                    type: string
+                  workloadPool:
+                    description: |-
+                      workloadPool is the cluster's Workload Identity pool,
+                      PROJECT_ID.svc.id.goog. Every cluster in a project shares it.
+                    type: string
+                type: object
               observedGeneration:
                 description: observedGeneration is the generation of the spec last
                   reconciled.

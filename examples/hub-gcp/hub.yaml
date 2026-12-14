@@ -1,0 +1,89 @@
+# A hub on GKE. Bootstrap it once from outside:
+#
+#   gcloud auth application-default login
+#   crucible bootstrap -f examples/hub-gcp --cluster hub --operator dist/install.yaml
+#
+# then commit this file to the hub's infra repo, so Argo CD (installed by
+# pivot) owns it and the hub's crucible-operator reconciles it from then on.
+#
+# Give the hub a project of its own: Workload Identity principals are
+# shared by every cluster in a project.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: hub
+spec:
+  provider: GCP
+  region: us-central1
+  gcp:
+    project: example-hub
+  credentials:
+    # The bootstrap CLI ignores this and uses your Application Default
+    # Credentials; once the hub manages itself, crucible-operator uses
+    # Workload Identity Federation for GKE.
+    source: WorkloadIdentity
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  # Nodes 10.0.0.0/20, Services 10.0.16.0/20, pods 10.0.128.0/17.
+  cidr: 10.0.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  role: Hub
+  version: "1.37"
+  networkRef:
+    name: hub
+---
+# A regional pool starts with the same number of nodes in each of the
+# cluster's zones (three here), so maxSize must be at least three.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  instanceType: e2-standard-4
+  minSize: 3
+  maxSize: 6
+---
+# What crucible-operator may do once the hub manages itself: run GKE and
+# its network, keep its node service account, and grant Identities their
+# roles. Granting roles is as powerful as owning the project, which is
+# another reason for the hub to have one of its own.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  gcp:
+    roles:
+      - roles/container.admin
+      - roles/compute.networkAdmin
+      - roles/iam.serviceAccountAdmin
+      - roles/iam.serviceAccountUser
+      - roles/resourcemanager.projectIamAdmin
