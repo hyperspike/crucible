@@ -18,6 +18,9 @@ func RunFunction(ctx context.Context, raw []byte, opts Options, margin time.Dura
 	if err != nil {
 		return FunctionResult{}, err
 	}
+	if opts, err = p.RunOptions(opts); err != nil {
+		return FunctionResult{}, err
+	}
 	runCtx, cancel := ctx, context.CancelFunc(func() {})
 	if deadline, ok := ctx.Deadline(); ok {
 		runCtx, cancel = context.WithDeadline(ctx, deadline.Add(-margin))

@@ -86,19 +86,23 @@ provisioning or upgrading. A degraded cluster is left to DOKS to repair.
 The provider authenticates with an API token:
 
 - `Environment`: `DIGITALOCEAN_ACCESS_TOKEN`, or else `DIGITALOCEAN_TOKEN`.
-  Used by `crucible bootstrap` and seeds.
+  Used by `crucible bootstrap`, and by `crucible seed` run by hand. A seed
+  Droplet gets its token from the hub instead; see
+  [The seed Droplet](#the-seed-droplet).
 - `Secret`: the token in `credentials.secretRef`. Used by crucible-operator
   once a cluster manages itself.
 
 `WorkloadIdentity` is refused, and the API server rejects a DigitalOcean
 ProviderConfig without `credentials.source: Secret` (or `Environment`).
 
-Make a token for each cluster, and give it to the bootstrap or seed with
-`--cluster-token-file`. The seed writes it to the new cluster as the Secret
-`credentials.secretRef` names, after installing crucible-operator and before
-applying the cluster's own resources. It never goes in git, and the seed
-refuses to start without it when the ProviderConfig reads a Secret, so a
-cluster never comes up unable to reconcile itself:
+Make a token for each cluster. Give a hub's to `crucible bootstrap` with
+`--cluster-token-file`, and a workload cluster's to its Seed as
+`spec.clusterToken` (see [The seed Droplet](#the-seed-droplet)). The seed
+writes it to the new cluster as the Secret `credentials.secretRef` names,
+after installing crucible-operator and before applying the cluster's own
+resources. It never goes in git, and the seed refuses to start without it
+when the ProviderConfig reads a Secret, so a cluster never comes up unable
+to reconcile itself:
 
 ```sh
 export DIGITALOCEAN_ACCESS_TOKEN=...      # what the bootstrap runs with
@@ -117,6 +121,94 @@ the others. Give clusters that must not reach each other teams of their own.
 `Kubeconfig` hands the seed credentials that DOKS issues for whoever owns
 the seed's token. They expire after an hour, and nothing longer-lived is
 written down.
+
+## The seed Droplet
+
+DigitalOcean has no seed function to install (see
+[Architecture](architecture.md#why-seeds)), so a hub bootstraps a workload
+cluster with a Droplet from the seed image (`method: Instance`). The Droplet
+runs `crucible seed --droplet` once, which creates the cluster, installs
+crucible-operator and argocd-agent, and hands the cluster its own resources.
+The hub deletes the Droplet once the seed has succeeded.
+
+### Building the seed image
+
+The seed image is a snapshot of a Droplet holding `crucible`, the
+crucible-operator and argocd-agent manifests it installs, and the systemd
+unit [`hack/seed-droplet/crucible-seed.service`](../hack/seed-droplet/crucible-seed.service),
+enabled. Any image with systemd will do. With `doctl`, in the region your
+clusters will be in:
+
+```sh
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o crucible ./cmd/crucible
+doctl compute droplet create crucible-seed-build --region nyc3 \
+  --image ubuntu-24-04-x64 --size s-1vcpu-2gb --ssh-keys <key> --wait
+# copy crucible, install.yaml, agent.yaml and the unit to it, then as root:
+#   install -m 0755 crucible /usr/local/bin/crucible
+#   install -D -m 0644 install.yaml agent.yaml -t /etc/crucible/
+#   install -m 0644 crucible-seed.service /etc/systemd/system/
+#   systemctl enable crucible-seed
+doctl compute droplet-action power-off <id> --wait
+doctl compute droplet-action snapshot <id> --snapshot-name crucible-seed --wait
+doctl compute droplet delete <id>
+doctl compute snapshot list --resource droplet     # the image's ID
+```
+
+The unit exits at once on a Droplet without user data, such as the one the
+image is built on. A snapshot is regional: transfer it to each region you
+seed clusters in.
+
+### On the hub
+
+The Seed's ProviderConfig is the workload's team, with a token in a Secret
+that can create, read and delete Droplets, read images and snapshots, create
+and read tags, and create what the seed creates: Kubernetes clusters, VPCs
+and NAT gateways. Its `region` is where the seed Droplet runs. The Seed
+names the seed image's ID (or a slug) as `image`, and the cluster's own
+token as `clusterToken`:
+
+```yaml
+spec:
+  providerConfigRef:
+    name: prod-nyc3-seed
+  method: Instance
+  image: "123456789"
+  clusterToken:
+    name: prod-nyc3-token   # a Secret in the Seed's namespace
+    key: token
+```
+
+See [`examples/workload-digitalocean/`](../examples/workload-digitalocean/).
+The hub refuses a Seed without `clusterToken` when the cluster's
+ProviderConfig reads its token from a Secret, and one with `clusterToken`
+when it doesn't; either way the Seed stays `Pending` and says why.
+
+### How a seed runs
+
+The hub creates an `s-1vcpu-2gb` Droplet from `image`, tagged with the
+Seed's UID, with its user data holding two things: the token the hub
+launched it with, and the payload, which is the workload cluster's
+manifests and its own token. The seed creates the cluster with the first,
+and writes the second into the cluster for its crucible-operator. The
+Seed's `status.launchID` is the Droplet's ID. Before creating a Droplet,
+the hub looks for one tagged with the Seed's UID and adopts it, so launching
+twice creates one Droplet; if the Droplet is gone, the hub creates another.
+
+When the seed finishes, it tags its Droplet `crucible-seed-outcome:succeeded`
+or `crucible-seed-outcome:failed`, which the hub polls for. A Droplet that
+is off without an outcome, or has none two hours after it was created, has
+failed. Rebooting a seed Droplet runs the seed again, which is safe,
+unless it has already succeeded.
+
+When the seed has failed, the hub marks the Seed `Failed` and leaves the
+Droplet for you to look at: `journalctl -u crucible-seed` on it has the
+seed's log. Delete it when you're done. Its user data holds the hub's token
+for as long as it exists, readable from the Droplet's metadata service by
+anything running on it. To retry, delete the Seed and create it again.
+
+DigitalOcean takes at most 64 KiB of user data, which is plenty for one
+cluster's manifests; a Seed whose payload is larger fails to launch and says
+so.
 
 ## Creating a cluster
 
@@ -146,10 +238,6 @@ With `deletionPolicy: Delete`:
 
 ## Not yet
 
-- The seed launcher: a Droplet from the seed image, which runs `crucible
-  seed` and is deleted when it's done. The hub's Seed has to give it the
-  cluster's token. DigitalOcean Functions are too short-lived and too small
-  to run a seed; see [Architecture](architecture.md#why-seeds).
 - Pod and Service ranges of your choosing: DOKS's defaults are used.
 - Assigning resources to a DigitalOcean project: they land in the team's
   default project.

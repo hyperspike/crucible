@@ -51,8 +51,8 @@ another cluster's cloud resources.
   (a hub, from outside) and `seed` (the entrypoint of a seed instance or
   function).
 - `examples/` — `hub-<cloud>/`, `workload-<cloud>/` (the Seed side and the
-  cluster's own resources, for AWS, GCP and Azure), `fake/`. Tests parse them, so
-  keep them valid.
+  cluster's own resources, for AWS, GCP, Azure and DigitalOcean), `fake/`.
+  Tests parse them, so keep them valid.
 - `docs/` — user documentation, indexed from `docs/README.md`. Diagrams are
   draw.io, never Mermaid: change `hack/diagrams/generate.py` and run `make
   docs-diagrams`, which writes `docs/img/<name>.drawio` and the PNG the docs

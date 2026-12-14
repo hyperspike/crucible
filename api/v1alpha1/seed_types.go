@@ -16,8 +16,8 @@ const (
 	// function's own role holds the rights to create the cluster.
 	SeedFunction SeedMethod = "Function"
 	// SeedInstance launches a short-lived VM from the crucible seed image
-	// (an AMI on AWS), which runs the seed and terminates. It is the only
-	// method on DigitalOcean.
+	// (an AMI on AWS, a Droplet image on DigitalOcean), which runs the
+	// seed and is deleted. It is the only method on DigitalOcean.
 	SeedInstance SeedMethod = "Instance"
 )
 
@@ -64,9 +64,21 @@ type SeedSpec struct {
 	// +optional
 	Function string `json:"function,omitempty"`
 
-	// image is the seed VM image (an AMI ID on AWS), for method Instance.
+	// image is the seed VM image, for method Instance: an AMI ID on AWS, or
+	// on DigitalOcean a custom image's or snapshot's numeric ID, or an
+	// image slug.
 	// +optional
 	Image string `json:"image,omitempty"`
+
+	// clusterToken names a key of a Secret, in the Seed's namespace,
+	// holding the new cluster's own API token. It is required when the
+	// cluster's ProviderConfig takes its credentials from a Secret
+	// (DigitalOcean): the seed writes the token to the new cluster as that
+	// Secret, for the cluster's crucible-operator. Make it a token for this
+	// cluster alone, never the one the hub launches seeds with, so it can
+	// be revoked without breaking anything else.
+	// +optional
+	ClusterToken *LocalSecretKeyReference `json:"clusterToken,omitempty"`
 
 	// manifests names a ConfigMap, in the Seed's namespace, holding the
 	// workload cluster's own crucible resources: its ProviderConfig,
@@ -95,7 +107,8 @@ type SeedStatus struct {
 
 	// launchID identifies the running seed: the seed function's ARN on
 	// AWS, the Cloud Run job execution's full name on GCP, the Container
-	// Apps job execution's resource ID on Azure, or an instance ID.
+	// Apps job execution's resource ID on Azure, or an instance's ID (a
+	// Droplet's on DigitalOcean).
 	// +optional
 	LaunchID string `json:"launchID,omitempty"`
 

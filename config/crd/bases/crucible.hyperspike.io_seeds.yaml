@@ -61,6 +61,28 @@ spec:
                   bootstraps.
                 minLength: 1
                 type: string
+              clusterToken:
+                description: |-
+                  clusterToken names a key of a Secret, in the Seed's namespace,
+                  holding the new cluster's own API token. It is required when the
+                  cluster's ProviderConfig takes its credentials from a Secret
+                  (DigitalOcean): the seed writes the token to the new cluster as that
+                  Secret, for the cluster's crucible-operator. Make it a token for this
+                  cluster alone, never the one the hub launches seeds with, so it can
+                  be revoked without breaking anything else.
+                properties:
+                  key:
+                    description: key in the Secret's data.
+                    minLength: 1
+                    type: string
+                  name:
+                    description: name of the Secret.
+                    minLength: 1
+                    type: string
+                required:
+                - key
+                - name
+                type: object
               function:
                 description: |-
                   function is the seed function, for method Function: a Lambda
@@ -70,8 +92,10 @@ spec:
                   in the ProviderConfig's region, or on Azure its resource group.
                 type: string
               image:
-                description: image is the seed VM image (an AMI ID on AWS), for method
-                  Instance.
+                description: |-
+                  image is the seed VM image, for method Instance: an AMI ID on AWS, or
+                  on DigitalOcean a custom image's or snapshot's numeric ID, or an
+                  image slug.
                 type: string
               manifests:
                 description: |-
@@ -185,7 +209,8 @@ spec:
                 description: |-
                   launchID identifies the running seed: the seed function's ARN on
                   AWS, the Cloud Run job execution's full name on GCP, the Container
-                  Apps job execution's resource ID on Azure, or an instance ID.
+                  Apps job execution's resource ID on Azure, or an instance's ID (a
+                  Droplet's on DigitalOcean).
                 type: string
               observedGeneration:
                 description: observedGeneration is the generation of the spec last

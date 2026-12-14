@@ -12,7 +12,9 @@ argocd-agent. The hub never holds credentials that can change it.
 [`examples/workload-aws/`](../examples/workload-aws/) is one workload
 cluster, as it would sit in `infra/clusters/prod-use1/`
 ([`examples/workload-gcp/`](../examples/workload-gcp/) is the same on GKE,
-[`examples/workload-azure/`](../examples/workload-azure/) on AKS):
+[`examples/workload-azure/`](../examples/workload-azure/) on AKS, and
+[`examples/workload-digitalocean/`](../examples/workload-digitalocean/) on
+DOKS):
 
 - `cluster.yaml` is the **workload cluster's own resources**: its
   ProviderConfig, Network, Cluster (`role: Workload`, with `hub.principal`),
@@ -65,14 +67,16 @@ run made.
 | `Function` | Lambda | Cloud Run job | Container Apps job | none |
 | `Instance` | EC2 from the seed AMI | Compute Engine from the seed image | VM from the seed image | Droplet from the seed image |
 
-Only `Function` on AWS, Google Cloud and Azure is written so far; see
-[AWS](aws.md#the-seed-function), [Google Cloud](gcp.md#the-seed-job) and
-[Azure](azure.md#the-seed-job) for installing it. Prefer `Function`: the
+Written so far: `Function` on AWS, Google Cloud and Azure, and `Instance` on
+DigitalOcean; see [AWS](aws.md#the-seed-function),
+[Google Cloud](gcp.md#the-seed-job), [Azure](azure.md#the-seed-job) and
+[DigitalOcean](digitalocean.md#the-seed-droplet) for setting it up. Prefer `Function`: the
 hub only needs permission to invoke it. See
 [Architecture](architecture.md#why-seeds).
 
 On DigitalOcean, which has no workload identity, the workload
 cluster's ProviderConfig reads an API token from a Secret, and the seed needs
-that cluster's own token to write there (`crucible seed
---cluster-token-file`). It refuses to start without one. How the hub's Seed
-hands it over is part of the Instance launcher, which isn't written yet.
+that cluster's own token to write there. The Seed's `clusterToken` names a
+Secret on the hub that holds it, and the hub hands it to the seed in its
+payload. A Seed without one, for a cluster that needs one, stays `Pending`
+and says so.

@@ -157,7 +157,7 @@ var _ = Describe("managed resources", func() {
 })
 
 var _ = Describe("Seed", func() {
-	seedFor := func(ns, manifests string) *v1alpha1.Seed {
+	seedFor := func(ns, manifests string, mutate ...func(*v1alpha1.Seed)) *v1alpha1.Seed {
 		pc := fakeProviderConfig("seed-" + ns)
 		Expect(k8sClient.Create(ctx, pc)).To(Succeed())
 		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{
@@ -173,6 +173,9 @@ var _ = Describe("Seed", func() {
 				Manifests:         v1alpha1.LocalReference{Name: "workload-manifests"},
 				Cluster:           workload,
 			},
+		}
+		for _, m := range mutate {
+			m(s)
 		}
 		Expect(k8sClient.Create(ctx, s)).To(Succeed())
 		return s
@@ -201,6 +204,58 @@ var _ = Describe("Seed", func() {
 		Expect(s.Status.LaunchID).To(Equal(string(s.UID)))
 		Expect(meta.IsStatusConditionTrue(s.Status.Conditions, v1alpha1.ConditionReady)).To(BeTrue())
 		Expect(fake.Default.Get(&v1alpha1.Cluster{Namespace: seed.DefaultNamespace, Name: workload})).NotTo(BeNil())
+	})
+
+	const workloadToken, tokenKey = "workload-token", "token"
+
+	// withSecretCredentials makes the manifests' ProviderConfig take its
+	// token from a Secret, as on DigitalOcean.
+	withSecretCredentials := func(manifests string) string {
+		return replaceAll(manifests, "  region: local\n",
+			"  region: local\n  credentials:\n    source: Secret\n    secretRef:\n"+
+				"      namespace: crucible-system\n      name: cloud-token\n      key: token\n")
+	}
+
+	It("hands the seed the cluster's own token", func() {
+		ns := newNamespace()
+		Expect(k8sClient.Create(ctx, &corev1.Secret{
+			Namespace: ns, Name: workloadToken,
+			Data: map[string][]byte{tokenKey: []byte("cluster-token")},
+		})).To(Succeed())
+		s := seedFor(ns, withSecretCredentials(workloadManifests(ns)), func(s *v1alpha1.Seed) {
+			s.Spec.ClusterToken = &v1alpha1.LocalSecretKeyReference{Name: workloadToken, Key: tokenKey}
+		})
+		// The seed refuses to start without the token, so completing means
+		// it had it.
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			g.Expect(s.Status.Phase).To(Equal(v1alpha1.SeedComplete), "conditions: %+v", s.Status.Conditions)
+		}, timeout).Should(Succeed())
+	})
+
+	It("refuses to launch without a token the cluster needs", func() {
+		ns := newNamespace()
+		s := seedFor(ns, withSecretCredentials(workloadManifests(ns)))
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			c := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionReady)
+			g.Expect(c).NotTo(BeNil())
+			g.Expect(c.Message).To(ContainSubstring("spec.clusterToken"))
+		}, timeout).Should(Succeed())
+		Expect(s.Status.Phase).To(Equal(v1alpha1.SeedPending))
+	})
+
+	It("refuses a token the cluster can't use", func() {
+		ns := newNamespace()
+		s := seedFor(ns, workloadManifests(ns), func(s *v1alpha1.Seed) {
+			s.Spec.ClusterToken = &v1alpha1.LocalSecretKeyReference{Name: workloadToken, Key: tokenKey}
+		})
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			c := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionReady)
+			g.Expect(c).NotTo(BeNil())
+			g.Expect(c.Message).To(ContainSubstring("doesn't take its credentials from a Secret"))
+		}, timeout).Should(Succeed())
 	})
 
 	It("refuses to seed a hub", func() {
