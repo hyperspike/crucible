@@ -54,19 +54,25 @@ type GCPIdentity struct {
 
 // AzureRoleAssignment grants a role at a scope.
 type AzureRoleAssignment struct {
-	// role is the role definition's name or ID.
+	// role is the role definition's name, such as "DNS Zone Contributor",
+	// its ID (a GUID), or its full resource ID.
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	Role string `json:"role"`
-	// scope is the resource ID the role applies to. Empty means the
-	// ProviderConfig's resource group.
+	// scope is the resource ID the role applies to, such as a DNS zone's.
+	// Empty means the ProviderConfig's resource group.
 	// +optional
 	Scope string `json:"scope,omitempty"`
 }
 
-// AzureIdentity is the Entra side of an Identity on Azure.
+// AzureIdentity is the Entra side of an Identity on Azure. crucible
+// creates a user-assigned managed identity, federates it with the
+// cluster's OIDC issuer for the ServiceAccount, and grants it the role
+// assignments.
 type AzureIdentity struct {
-	// roleAssignments granted to the managed identity.
+	// roleAssignments granted to the managed identity. crucible owns the
+	// identity's role assignments in the subscription: one made by hand
+	// is removed on the next reconcile.
 	// +listType=atomic
 	// +optional
 	RoleAssignments []AzureRoleAssignment `json:"roleAssignments,omitempty"`
@@ -106,6 +112,12 @@ type IdentityStatus struct {
 	// identity's client ID.
 	// +optional
 	Principal string `json:"principal,omitempty"`
+
+	// serviceAccountAnnotations are what the ServiceAccount must carry for
+	// its pods to use this identity, such as Azure workload identity's
+	// client ID. crucible adds them to the ServiceAccount once it exists.
+	// +optional
+	ServiceAccountAnnotations map[string]string `json:"serviceAccountAnnotations,omitempty"`
 }
 
 // +kubebuilder:object:root=true
@@ -117,7 +129,8 @@ type IdentityStatus struct {
 // Identity is a cloud identity bound to a ServiceAccount in a Cluster:
 // an IAM role through EKS Pod Identity, project roles granted to the
 // ServiceAccount's principal through Workload Identity Federation for
-// GKE, or an Azure managed identity through a federated credential. crucible-operator and Karpenter run with these.
+// GKE, or an Azure managed identity through a federated credential.
+// crucible-operator and Karpenter run with these.
 // DigitalOcean and Linode have no workload identity, and report the
 // Identity as unsupported.
 type Identity struct {

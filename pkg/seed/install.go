@@ -3,8 +3,12 @@ package seed
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -34,6 +38,11 @@ const FieldOwner = "crucible-seed"
 //  3. The plan's own objects, so crucible-operator adopts the resources
 //     the seed just made. Status is not copied: the operator finds the
 //     cloud resources by their crucible tags.
+//
+// A ServiceAccount an Identity binds gets the Identity's
+// status.serviceAccountAnnotations (Azure workload identity's client ID,
+// say). One in the manifests is annotated before it is applied, so that
+// crucible-operator's first pod already runs with its cloud identity.
 type KubeInstaller struct {
 	Operator []byte
 	Agent    []byte
@@ -51,6 +60,9 @@ func (k *KubeInstaller) Install(ctx context.Context, kubeconfig []byte, plan *Pl
 	if err := v1alpha1.AddToScheme(scheme); err != nil {
 		return err
 	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		return err
+	}
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		return err
@@ -58,19 +70,27 @@ func (k *KubeInstaller) Install(ctx context.Context, kubeconfig []byte, plan *Pl
 	return k.apply(ctx, c, plan)
 }
 
-func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) error {
+func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) (err error) {
 	if len(k.Operator) == 0 {
 		return fmt.Errorf("no crucible-operator manifests to install")
 	}
-	if err := applyYAML(ctx, c, k.Operator); err != nil {
+	pending := slices.DeleteFunc(slices.Clone(plan.Identities), func(id *v1alpha1.Identity) bool {
+		return len(id.Status.ServiceAccountAnnotations) == 0
+	})
+	if pending, err = applyYAML(ctx, c, k.Operator, pending); err != nil {
 		return fmt.Errorf("crucible-operator: %w", err)
 	}
 	if plan.Cluster.Spec.Role == v1alpha1.RoleWorkload {
 		if len(k.Agent) == 0 {
 			return fmt.Errorf("cluster %s is a Workload cluster, but there are no argocd-agent manifests", plan.Cluster.Name)
 		}
-		if err := applyYAML(ctx, c, k.Agent); err != nil {
+		if pending, err = applyYAML(ctx, c, k.Agent, pending); err != nil {
 			return fmt.Errorf("argocd-agent: %w", err)
+		}
+	}
+	for _, id := range pending {
+		if err := AnnotateServiceAccount(ctx, c, id, FieldOwner); err != nil {
+			return err
 		}
 	}
 
@@ -153,16 +173,60 @@ func handOver(obj client.Object, scheme *runtime.Scheme) (*unstructured.Unstruct
 	return u, nil
 }
 
-// applyYAML server-side applies every document in a manifest stream.
-func applyYAML(ctx context.Context, c client.Client, data []byte) error {
+// applyYAML server-side applies every document in a manifest stream. A
+// ServiceAccount that one of ids binds gets its annotations first; the
+// Identities whose ServiceAccount wasn't in the stream are returned.
+func applyYAML(ctx context.Context, c client.Client, data []byte, ids []*v1alpha1.Identity) ([]*v1alpha1.Identity, error) {
 	objs, err := decodeUnstructured(data)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	for _, u := range objs {
-		if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership); err != nil {
-			return fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
+		if u.GetAPIVersion() == "v1" && u.GetKind() == "ServiceAccount" {
+			ids = slices.DeleteFunc(ids, func(id *v1alpha1.Identity) bool {
+				sa := id.Spec.ServiceAccount
+				if sa.Namespace != u.GetNamespace() || sa.Name != u.GetName() {
+					return false
+				}
+				a := u.GetAnnotations()
+				if a == nil {
+					a = map[string]string{}
+				}
+				maps.Copy(a, id.Status.ServiceAccountAnnotations)
+				u.SetAnnotations(a)
+				return true
+			})
 		}
+		if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership); err != nil {
+			return nil, fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
+		}
+	}
+	return ids, nil
+}
+
+// AnnotateServiceAccount adds an Identity's status.serviceAccountAnnotations
+// to its ServiceAccount, as owner. A ServiceAccount that doesn't exist yet
+// is left for later: creating it here would race whatever deploys it.
+func AnnotateServiceAccount(ctx context.Context, c client.Client, id *v1alpha1.Identity, owner string) error {
+	if len(id.Status.ServiceAccountAnnotations) == 0 {
+		return nil
+	}
+	ref := id.Spec.ServiceAccount
+	sa := &corev1.ServiceAccount{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name}, sa); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("ServiceAccount %s/%s: %w", ref.Namespace, ref.Name, err)
+	}
+	u := &unstructured.Unstructured{}
+	u.SetAPIVersion("v1")
+	u.SetKind("ServiceAccount")
+	u.SetNamespace(ref.Namespace)
+	u.SetName(ref.Name)
+	u.SetAnnotations(id.Status.ServiceAccountAnnotations)
+	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(owner), client.ForceOwnership); err != nil {
+		return fmt.Errorf("annotate ServiceAccount %s/%s: %w", ref.Namespace, ref.Name, err)
 	}
 	return nil
 }

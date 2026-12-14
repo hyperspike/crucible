@@ -10,13 +10,15 @@ cluster you create by hand.
 
 Write the hub's resources: a ProviderConfig, a Network, a Cluster with
 `role: Hub`, at least one NodePool, and the Identity crucible-operator runs
-as. [`examples/hub-aws/hub.yaml`](../examples/hub-aws/hub.yaml) and
-[`examples/hub-gcp/hub.yaml`](../examples/hub-gcp/hub.yaml) are complete
-examples on AWS and Google Cloud.
+as. [`examples/hub-aws/hub.yaml`](../examples/hub-aws/hub.yaml),
+[`examples/hub-gcp/hub.yaml`](../examples/hub-gcp/hub.yaml) and
+[`examples/hub-azure/hub.yaml`](../examples/hub-azure/hub.yaml) are complete
+examples on AWS, Google Cloud and Azure.
 
 The ProviderConfig's `credentials.source` is what crucible-operator uses
 **after** the handoff, usually `WorkloadIdentity`. The bootstrap ignores it
-and uses your own credentials (your AWS profile, `gcloud` login and so on).
+and uses your own credentials (your AWS profile, `gcloud` or `az` login and
+so on).
 
 ## 2. Bootstrap
 

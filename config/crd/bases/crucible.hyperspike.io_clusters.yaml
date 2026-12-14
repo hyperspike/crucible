@@ -78,6 +78,22 @@ spec:
                         type: boolean
                     type: object
                 type: object
+              azure:
+                description: azure settings, for a Cluster on Azure.
+                properties:
+                  podCIDR:
+                    default: 10.244.0.0/16
+                    description: |-
+                      podCIDR is the range pod addresses come from. Each node takes a /24
+                      of it.
+                    type: string
+                  serviceCIDR:
+                    default: 10.245.0.0/16
+                    description: |-
+                      serviceCIDR is the range Service addresses come from. The cluster's
+                      DNS Service gets its tenth address.
+                    type: string
+                type: object
               deletionPolicy:
                 default: Orphan
                 description: |-
@@ -181,6 +197,26 @@ spec:
                     description: |-
                       karpenterNodeRole is the name of the IAM role Karpenter's nodes run
                       as: the EC2NodeClass's spec.role.
+                    type: string
+                type: object
+              azure:
+                description: azure is what the AKS cluster's workloads need to know
+                  about it.
+                properties:
+                  kubeletIdentityClientID:
+                    description: |-
+                      kubeletIdentityClientID is the client ID of the managed identity
+                      the cluster's kubelets pull images with.
+                    type: string
+                  nodeResourceGroup:
+                    description: |-
+                      nodeResourceGroup is the resource group AKS keeps the cluster's
+                      nodes, load balancers and disks in.
+                    type: string
+                  oidcIssuerURL:
+                    description: |-
+                      oidcIssuerURL is the cluster's service account token issuer. Azure
+                      workload identity federates managed identities with it.
                     type: string
                 type: object
               conditions:

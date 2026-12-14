@@ -42,9 +42,9 @@ create.
 | Kind | Cloud resources | Notable fields |
 | --- | --- | --- |
 | `Network` | VPC (AWS, GCP, DigitalOcean, Linode), VNet (Azure), and subnets | `cidr`, `zones` |
-| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS, LKE | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags; see [AWS](aws.md#karpenter)) |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS, LKE | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)) |
 | `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
-| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies` such as `Karpenter`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` permissions. DigitalOcean and Linode report it as unsupported. |
+| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies` such as `Karpenter`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure only). DigitalOcean and Linode report it as unsupported. |
 
 ## Seed
 

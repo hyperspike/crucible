@@ -64,6 +64,10 @@ type ManagedReconciler[T v1alpha1.Managed] struct {
 	// Dependencies returns an errWaiting while an object this one needs,
 	// such as a Cluster's Network, isn't Ready. nil means none.
 	Dependencies func(ctx context.Context, c client.Client, obj T) error
+	// AfterEnsure does what the cluster needs once the cloud resource
+	// exists, such as annotating an Identity's ServiceAccount. nil means
+	// nothing.
+	AfterEnsure func(ctx context.Context, c client.Client, obj T) error
 
 	PollInterval   time.Duration
 	ResyncInterval time.Duration
@@ -119,6 +123,13 @@ func (r *ManagedReconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) 
 		log.Error(err, "reconcile failed", "kind", r.Kind)
 		r.mark(obj, metav1.ConditionFalse, reason, err.Error(), false, "")
 		return r.finish(ctx, obj, false)
+	}
+	if r.AfterEnsure != nil && obs.Exists {
+		if err := r.AfterEnsure(ctx, r.Client, obj); err != nil {
+			log.Error(err, "reconcile failed", "kind", r.Kind)
+			r.mark(obj, metav1.ConditionFalse, ReasonReconcileError, err.Error(), false, "")
+			return r.finish(ctx, obj, false)
+		}
 	}
 	r.mark(obj, metav1.ConditionTrue, ReasonReconcileOK, "", obs.Ready, obs.Message)
 	return r.finish(ctx, obj, obs.Ready)

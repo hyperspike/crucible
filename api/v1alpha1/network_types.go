@@ -16,8 +16,8 @@ type NetworkSpec struct {
 	CIDR string `json:"cidr,omitempty"`
 
 	// zones to spread subnets across. Empty lets the provider choose: three
-	// zones where the region has them. Ignored by providers whose networks
-	// are regional (GCP, DigitalOcean, Linode).
+	// zones where the region has them. Ignored by providers whose subnets
+	// are regional (GCP, Azure, DigitalOcean, Linode).
 	// +kubebuilder:validation:MaxItems=6
 	// +listType=set
 	// +optional

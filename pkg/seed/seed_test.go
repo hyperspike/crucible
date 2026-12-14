@@ -43,6 +43,7 @@ func TestParseExamples(t *testing.T) {
 	for _, tc := range []struct{ path, cluster string }{
 		{"../../examples/hub-aws/hub.yaml", hub},
 		{"../../examples/hub-gcp/hub.yaml", hub},
+		{"../../examples/hub-azure/hub.yaml", hub},
 		{"../../examples/workload-aws/cluster.yaml", prodUse1},
 		{"../../examples/fake/hub.yaml", hub},
 	} {
