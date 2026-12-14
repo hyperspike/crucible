@@ -28,7 +28,8 @@ This:
 1. creates the Network, Cluster, Identities and NodePools, in that order,
    each Ready before the next (a managed control plane can take 10 to 20
    minutes);
-2. writes `hub.kubeconfig` (or `--kubeconfig-out`);
+2. writes `hub.kubeconfig` (or `--kubeconfig-out`), and the hub's own
+   resources, ready for git, to `hub.crucible.yaml` (or `--manifests-out`);
 3. installs crucible-operator from `--operator`, and applies the hub's own
    resources to it, so the operator adopts what was just created.
 
@@ -49,7 +50,7 @@ pivot installs Gitea, Argo CD and the rest, and pushes the `infra` repo.
 
 ## 4. Hand the hub its own definition
 
-Commit the files you passed to `-f` into the `infra` repo, so Argo CD owns
+Commit `hub.crucible.yaml` into the `infra` repo, so Argo CD owns
 them from now on. A change to the hub's control plane version or system pool
 is then a commit, and crucible-operator on the hub carries it out with the
 hub's own Identity. Your credentials aren't needed after this.

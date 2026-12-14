@@ -50,6 +50,16 @@ make crucible
 bin/crucible bootstrap -f examples/fake --cluster hub --skip-install --poll-interval 1s
 ```
 
+## Using crucible from Go
+
+`hyperspike.io/crucible/pkg/bootstrap` bootstraps a hub in one call; pivot
+uses it for a one-shot hub bootstrap:
+
+```go
+res, err := bootstrap.Hub(ctx, manifests, "hub", bootstrap.Options{})
+// res.Kubeconfig reaches the new cluster; res.Manifests goes in git.
+```
+
 ## Development
 
 ```sh

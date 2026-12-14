@@ -8,7 +8,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider"
+	"hyperspike.io/crucible/pkg/provider"
 )
 
 // LocalLauncher runs seeds in-process, in a goroutine. It is the Fake

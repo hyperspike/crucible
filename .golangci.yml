@@ -52,6 +52,10 @@ linters:
           - dupl
           - lll
         path: internal/*
+      - linters:
+          - dupl
+          - lll
+        path: pkg/*
     paths:
       - third_party$
       - builtin$

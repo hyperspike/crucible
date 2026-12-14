@@ -41,8 +41,8 @@ For a hub, steps 1 and 2 are `crucible bootstrap` on your machine: see
 [Bootstrapping a hub](hub-bootstrap.md). For a workload cluster, they are a
 seed: see [Bootstrapping a workload cluster](workload-bootstrap.md).
 
-Steps 1 to 3 are the same code in both places (`internal/seed.Run` and
-`internal/provider`), and the operator's reconciler calls the same
+Steps 1 to 3 are the same code in both places (`pkg/seed.Run` and
+`pkg/provider`), and the operator's reconciler calls the same
 `provider.Ensure`. A resource therefore looks the same to the cloud whether
 the seed or the operator made it.
 

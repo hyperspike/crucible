@@ -22,7 +22,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider"
+	"hyperspike.io/crucible/pkg/provider"
 )
 
 // Condition reasons.
