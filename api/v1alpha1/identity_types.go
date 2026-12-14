@@ -1,0 +1,125 @@
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// AWSIdentity is the IAM side of an Identity on AWS.
+type AWSIdentity struct {
+	// policyARNs are managed policies attached to the role.
+	// +listType=set
+	// +optional
+	PolicyARNs []string `json:"policyARNs,omitempty"`
+
+	// inlinePolicy is an IAM policy document attached to the role.
+	// +optional
+	InlinePolicy string `json:"inlinePolicy,omitempty"`
+}
+
+// GCPIdentity is the IAM side of an Identity on Google Cloud.
+type GCPIdentity struct {
+	// roles granted to the service account on the project.
+	// +listType=set
+	// +optional
+	Roles []string `json:"roles,omitempty"`
+}
+
+// AzureRoleAssignment grants a role at a scope.
+type AzureRoleAssignment struct {
+	// role is the role definition's name or ID.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Role string `json:"role"`
+	// scope is the resource ID the role applies to. Empty means the
+	// ProviderConfig's resource group.
+	// +optional
+	Scope string `json:"scope,omitempty"`
+}
+
+// AzureIdentity is the Entra side of an Identity on Azure.
+type AzureIdentity struct {
+	// roleAssignments granted to the managed identity.
+	// +listType=atomic
+	// +optional
+	RoleAssignments []AzureRoleAssignment `json:"roleAssignments,omitempty"`
+}
+
+// IdentitySpec binds a cloud identity to a Kubernetes ServiceAccount.
+type IdentitySpec struct {
+	ManagedSpec `json:",inline"`
+
+	// clusterRef names the Cluster whose ServiceAccount is bound.
+	// +required
+	ClusterRef LocalReference `json:"clusterRef"`
+
+	// serviceAccount the cloud identity is bound to.
+	// +required
+	ServiceAccount ServiceAccountReference `json:"serviceAccount"`
+
+	// aws permissions, for an AWS Cluster.
+	// +optional
+	AWS *AWSIdentity `json:"aws,omitempty"`
+
+	// gcp permissions, for a GCP Cluster.
+	// +optional
+	GCP *GCPIdentity `json:"gcp,omitempty"`
+
+	// azure permissions, for an Azure Cluster.
+	// +optional
+	Azure *AzureIdentity `json:"azure,omitempty"`
+}
+
+// IdentityStatus defines the observed state of Identity.
+type IdentityStatus struct {
+	ManagedStatus `json:",inline"`
+
+	// principal is the cloud identity: a role ARN, a service account's
+	// email or a managed identity's client ID.
+	// +optional
+	Principal string `json:"principal,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=`.spec.clusterRef.name`
+// +kubebuilder:printcolumn:name="Service Account",type=string,JSONPath=`.spec.serviceAccount.name`
+// +kubebuilder:printcolumn:name="Ready",type=string,JSONPath=`.status.conditions[?(@.type=="Ready")].status`
+
+// Identity is a cloud identity bound to a ServiceAccount in a Cluster:
+// an IAM role through EKS Pod Identity, a Google service account through
+// Workload Identity, or an Azure managed identity through a federated
+// credential. crucible-operator and Karpenter run with these.
+// DigitalOcean and Linode have no workload identity, and report the
+// Identity as unsupported.
+type Identity struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of Identity
+	// +required
+	Spec IdentitySpec `json:"spec"`
+
+	// status defines the observed state of Identity
+	// +optional
+	Status IdentityStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// IdentityList contains a list of Identity
+type IdentityList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []Identity `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &Identity{}, &IdentityList{})
+		return nil
+	})
+}

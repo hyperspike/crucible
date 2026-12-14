@@ -1,0 +1,13 @@
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  instanceType: m7g.large
+  minSize: 2
+  maxSize: 3

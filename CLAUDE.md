@@ -1,0 +1,87 @@
+# CLAUDE.md
+
+Guidance for coding agents working in this repository. `AGENTS.md` is a
+symlink to this file; edit this one.
+
+## What this is
+
+crucible bootstraps Kubernetes clusters on AWS, GCP, Azure, DigitalOcean and
+Linode, then hands each cluster its own cloud resources to reconcile. It is a
+Kubebuilder (controller-runtime) operator plus a CLI, module
+`hyperspike.io/crucible`, API group `crucible.hyperspike.io/v1alpha1`. It is
+the provisioning half of [pivot](https://github.com/hyperspike/pivot)'s
+roadmap (pivot#209); pivot itself stays a one-shot installer of Gitea and Argo
+CD. Read `docs/architecture.md` before changing behaviour.
+
+The rule the design rests on: **after bootstrap, every cluster reconciles its
+own cloud resources, with its own identity.** A hub never holds credentials
+that can change a workload cluster; it can only launch that account's seed.
+Don't add a code path where one cluster's operator creates or changes
+another cluster's cloud resources.
+
+## Layout
+
+- `api/v1alpha1/` — CRD types. `ProviderConfig` (cluster-scoped), the managed
+  kinds `Network`, `Cluster`, `NodePool`, `Identity` (they share
+  `ManagedSpec`/`ManagedStatus` in `common_types.go`, and implement
+  `Managed` in `managed.go`), and the hub-only `Seed`.
+- `internal/provider/` — the `Provider` and `ExternalClient` interfaces every
+  cloud implements, the registry, and `Ensure` (Observe, then Create or
+  Update). `fake/` is an in-memory cloud for tests and dry runs. Real clouds
+  go in `internal/provider/<cloud>/`, register themselves in `init`, and are
+  imported by `cmd/main.go` and `cmd/crucible`.
+- `internal/controller/` — `ManagedReconciler[T]` (`managed.go`) is the one
+  reconciler for every managed kind; `kinds.go` wires each kind's client and
+  dependencies, and `Setup`. `seed.go` is the hub's Seed controller.
+  `providers.go` resolves a ProviderConfig and its credentials.
+- `internal/seed/` — `Run` (create a cluster's resources in order, then
+  install), `Bundle`/`Plan` (parse and select a cluster's resources),
+  `KubeInstaller` (server-side apply of crucible-operator, argocd-agent and
+  the cluster's own CRs), and the `Launcher` interface the hub uses to start
+  seeds. `LocalLauncher` runs seeds in-process for the Fake provider.
+- `cmd/main.go` — crucible-operator. `cmd/crucible/` — the CLI: `bootstrap`
+  (a hub, from outside) and `seed` (the entrypoint of a seed instance or
+  function).
+- `examples/` — `hub-aws/`, `workload-aws/` (the Seed side and the cluster's
+  own resources), `fake/`. Tests parse them, so keep them valid.
+- `docs/` — user documentation, indexed from `docs/README.md`. Diagrams are
+  draw.io, never Mermaid: change `hack/diagrams/generate.py` and run `make
+  docs-diagrams`, which writes `docs/img/<name>.drawio` and the PNG the docs
+  embed; commit both, and look at the PNG before you do.
+
+## Commands
+
+```sh
+make build           # manifests, generate, fmt, vet, then bin/manager
+make crucible        # bin/crucible, the CLI
+make test            # envtest + unit tests
+make lint            # golangci-lint
+make manifests generate   # regenerate CRDs, RBAC and deepcopy
+make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
+```
+
+## Conventions
+
+- After changing `api/v1alpha1` types or any `+kubebuilder` marker (RBAC
+  markers included), run `make manifests generate` and commit the results.
+- A provider's `Observe` finds resources only by `status.externalID` or by
+  crucible's tags (`TagManagedBy`, `TagCluster`, `TagResource`), never by
+  name alone. Adoption depends on it: the seed creates resources, and the
+  cluster's own operator must find them without being told their IDs.
+- `Run` and every `ExternalClient` method must be idempotent; a seed can be
+  launched twice.
+- `DeletionPolicy` defaults to `Orphan`. A cluster reconciles its own
+  Cluster object, so deleting that object must never delete the cluster
+  unless someone asked for it explicitly.
+- Controllers write status once, at the end of a reconcile, with `Ready` and
+  `Synced` conditions and `observedGeneration`. Clouds have no watch, so
+  managed kinds requeue on a poll interval; that's the one place polling is
+  right.
+- Comments explain why. Doc comments on CRD fields become the CRD schema
+  description, so keep them accurate.
+- A change in user-facing behaviour updates the doc that describes it, in
+  the same PR.
+- Commits and PR titles use Conventional Commits with a scope, e.g.
+  `feat(seed): ...`, `fix(provider/aws): ...`, `docs(architecture): ...`.
+- Work on a branch and open a PR against `main`; don't commit to `main`
+  directly.

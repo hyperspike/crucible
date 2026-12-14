@@ -1,0 +1,92 @@
+# A workload cluster's own resources. They live in the hub's infra repo
+# under clusters/prod-use1/, and reach the workload cluster two ways:
+#
+#   - once, inside the Seed's payload (kustomization.yaml packs this file
+#     into the ConfigMap the Seed names), so the seed can create them;
+#   - from then on, through argocd-agent, so the workload cluster's own
+#     crucible-operator reconciles them.
+#
+# The hub never applies these to itself.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-use1
+spec:
+  provider: AWS
+  region: us-east-1
+  aws:
+    accountID: "222222222222"
+  credentials:
+    source: WorkloadIdentity
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: prod-use1
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1
+  cidr: 10.20.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: prod-use1
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1
+  role: Workload
+  version: "1.37"
+  networkRef:
+    name: prod-use1
+  hub:
+    principal: agent.hub.example.com:8443
+    mode: Autonomous
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1
+  clusterRef:
+    name: prod-use1
+  instanceType: m7g.large
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1
+  clusterRef:
+    name: prod-use1
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  aws:
+    policyARNs:
+      - arn:aws:iam::222222222222:policy/crucible-operator
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: karpenter
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1
+  clusterRef:
+    name: prod-use1
+  serviceAccount:
+    namespace: kube-system
+    name: karpenter
+  aws:
+    policyARNs:
+      - arn:aws:iam::222222222222:policy/karpenter-controller

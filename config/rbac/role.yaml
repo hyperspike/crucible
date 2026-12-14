@@ -1,0 +1,57 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: manager-role
+rules:
+- apiGroups:
+  - ""
+  resources:
+  - configmaps
+  - secrets
+  verbs:
+  - get
+- apiGroups:
+  - crucible.hyperspike.io
+  resources:
+  - clusters
+  - identities
+  - networks
+  - nodepools
+  - seeds
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - crucible.hyperspike.io
+  resources:
+  - clusters/finalizers
+  - identities/finalizers
+  - networks/finalizers
+  - nodepools/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - crucible.hyperspike.io
+  resources:
+  - clusters/status
+  - identities/status
+  - networks/status
+  - nodepools/status
+  - providerconfigs/status
+  - seeds/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
+  - crucible.hyperspike.io
+  resources:
+  - providerconfigs
+  verbs:
+  - get
+  - list
+  - watch

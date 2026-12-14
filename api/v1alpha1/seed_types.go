@@ -1,0 +1,146 @@
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// SeedMethod says how a seed runs in the workload's cloud account.
+// +kubebuilder:validation:Enum=Function;Instance
+type SeedMethod string
+
+const (
+	// SeedFunction invokes a seed function already installed in the
+	// workload account (AWS Lambda, Cloud Run job, Azure Container Apps
+	// job). The hub needs permission to invoke it and nothing else: the
+	// function's own role holds the rights to create the cluster.
+	SeedFunction SeedMethod = "Function"
+	// SeedInstance launches a short-lived VM from the crucible seed image
+	// (an AMI on AWS), which runs the seed and terminates. It is the only
+	// method on DigitalOcean and Linode.
+	SeedInstance SeedMethod = "Instance"
+)
+
+// SeedPhase is where a Seed is in its life.
+// +kubebuilder:validation:Enum=Pending;Launched;Joined;Complete;Failed
+type SeedPhase string
+
+const (
+	// SeedPending: the hub has not launched the seed yet.
+	SeedPending SeedPhase = "Pending"
+	// SeedLaunched: the seed is running in the workload account.
+	SeedLaunched SeedPhase = "Launched"
+	// SeedJoined: the workload cluster's argocd-agent connected to the
+	// hub's principal.
+	SeedJoined SeedPhase = "Joined"
+	// SeedComplete: the workload cluster's own crucible-operator reports
+	// its Cluster Ready, and the seed's cloud resources are cleaned up.
+	SeedComplete SeedPhase = "Complete"
+	// SeedFailed: the seed reported an error. The message is in the Ready
+	// condition.
+	SeedFailed SeedPhase = "Failed"
+)
+
+// SeedSpec defines a one-shot bootstrap of a workload cluster.
+// +kubebuilder:validation:XValidation:rule="self.method != 'Function' || has(self.function)",message="function is required for method Function"
+// +kubebuilder:validation:XValidation:rule="self.method != 'Instance' || has(self.image)",message="image is required for method Instance"
+type SeedSpec struct {
+	// providerConfigRef names the ProviderConfig the hub launches the seed
+	// with. Its credentials should allow launching the seed and nothing
+	// more.
+	// +required
+	ProviderConfigRef LocalReference `json:"providerConfigRef"`
+
+	// method is how the seed runs.
+	// +kubebuilder:default=Function
+	// +optional
+	Method SeedMethod `json:"method,omitempty"`
+
+	// function is the seed function's name or ARN, for method Function.
+	// +optional
+	Function string `json:"function,omitempty"`
+
+	// image is the seed VM image (an AMI ID on AWS), for method Instance.
+	// +optional
+	Image string `json:"image,omitempty"`
+
+	// manifests names a ConfigMap, in the Seed's namespace, holding the
+	// workload cluster's own crucible resources: its ProviderConfig,
+	// Network, Cluster, NodePools and Identities. The seed creates them in
+	// the cloud, then applies them to the new cluster, where its
+	// crucible-operator adopts them.
+	// +required
+	Manifests LocalReference `json:"manifests"`
+
+	// cluster is the name of the Cluster in manifests that the seed
+	// bootstraps.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Cluster string `json:"cluster"`
+}
+
+// SeedStatus defines the observed state of Seed.
+type SeedStatus struct {
+	// observedGeneration is the generation of the spec last reconciled.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// phase of the bootstrap.
+	// +optional
+	Phase SeedPhase `json:"phase,omitempty"`
+
+	// launchID identifies the running seed: a function invocation's
+	// request ID or an instance ID.
+	// +optional
+	LaunchID string `json:"launchID,omitempty"`
+
+	// conditions: Ready is True once the phase is Complete.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:printcolumn:name="Cluster",type=string,JSONPath=`.spec.cluster`
+// +kubebuilder:printcolumn:name="Method",type=string,JSONPath=`.spec.method`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+
+// Seed is a hub's request to bootstrap one workload cluster. The hub's
+// crucible-operator launches the seed in the workload's cloud account;
+// the seed creates the cluster, installs crucible-operator and
+// argocd-agent on it, and hands it its own resources. From then on the
+// workload cluster reconciles itself, and the hub holds no credentials
+// that can change it.
+type Seed struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec defines the desired state of Seed
+	// +required
+	Spec SeedSpec `json:"spec"`
+
+	// status defines the observed state of Seed
+	// +optional
+	Status SeedStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// SeedList contains a list of Seed
+type SeedList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []Seed `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &Seed{}, &SeedList{})
+		return nil
+	})
+}

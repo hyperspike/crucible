@@ -1,0 +1,62 @@
+# Resources
+
+All kinds are in `crucible.hyperspike.io/v1alpha1`.
+
+![How the kinds refer to each other](img/resources.png)
+
+## ProviderConfig
+
+Cluster-scoped. A cloud account (`provider`, `region`, and `aws.accountID`,
+`gcp.project` or `azure.subscriptionID`/`tenantID`/`resourceGroup`) and the
+credentials crucible uses there:
+
+| `credentials.source` | Used by |
+| --- | --- |
+| `WorkloadIdentity` (default) | crucible-operator once a cluster manages itself: EKS Pod Identity, GKE or Azure Workload Identity |
+| `Secret` | DigitalOcean and Linode, which have no workload identity: an API token in `credentials.secretRef` |
+| `Environment` | the CLI and seeds: the SDK's default chain |
+
+Its Ready condition says whether the credentials resolve and the provider is
+built into the binary.
+
+## Managed kinds
+
+`Network`, `Cluster`, `NodePool` and `Identity` are each backed by cloud
+resources. They share:
+
+- `spec.providerConfigRef`, `spec.region` (overrides the ProviderConfig's),
+  and `spec.deletionPolicy` (`Orphan`, the default, or `Delete`);
+- `status.externalID`, the cloud's ID for the resource;
+- two conditions: `Synced` (the last reconcile reached the cloud without an
+  error) and `Ready` (the resource exists, matches the spec and is usable).
+
+Each waits for what it names to be Ready: a Cluster for its Network, a
+NodePool or Identity for its Cluster. While it waits, Ready is False with
+reason `WaitingForDependency`.
+
+A managed resource finds its cloud resource by `status.externalID` or by
+crucible's tags, never by name alone. That is how a cluster's operator adopts
+what its seed made, and why crucible never takes over a resource it didn't
+create.
+
+| Kind | Cloud resources | Notable fields |
+| --- | --- | --- |
+| `Network` | VPC (AWS, GCP, DigitalOcean, Linode), VNet (Azure), and subnets | `cidr`, `zones` |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS, LKE | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode) |
+| `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
+| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws`, `gcp` or `azure` permissions. DigitalOcean and Linode report it as unsupported. |
+
+## Seed
+
+On a hub only. Asks the hub to bootstrap one workload cluster; see
+[Bootstrapping a workload cluster](workload-bootstrap.md).
+
+| Field | Meaning |
+| --- | --- |
+| `providerConfigRef` | The account to launch the seed in. Its credentials should only be able to launch the seed. |
+| `method` | `Function` (default) or `Instance` |
+| `function` / `image` | The seed function's name or ARN, or the seed image |
+| `manifests` | A ConfigMap holding the workload cluster's own resources |
+| `cluster` | Which Cluster in `manifests` to bootstrap. It must have `role: Workload`. |
+
+`status.phase` is `Pending`, `Launched`, `Joined`, `Complete` or `Failed`.

@@ -1,0 +1,229 @@
+// Command crucible bootstraps clusters and hands them over to themselves.
+//
+//	crucible bootstrap -f hub/ --cluster hub --operator dist/install.yaml
+//	crucible seed --payload payload.json --operator install.yaml --agent agent.yaml
+//
+// bootstrap is run once, from outside, to create a hub. seed is the
+// entrypoint of a seed instance or function, which a hub launches in a
+// workload account to create a workload cluster.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/go-logr/logr"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/provider"
+
+	// Providers built into the CLI.
+	_ "hyperspike.io/crucible/internal/provider/fake"
+	"hyperspike.io/crucible/internal/seed"
+)
+
+// version is set at build time with -ldflags "-X main.version=...".
+var version = "dev"
+
+const usage = `crucible bootstraps clusters that then manage themselves.
+
+Usage:
+  crucible bootstrap -f <file|dir> --cluster <name> [flags]   create a hub from outside
+  crucible seed --payload <file|-> [flags]                    run a seed (inside a seed instance or function)
+  crucible version
+
+Run "crucible <command> -h" for a command's flags.
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx = logr.NewContext(ctx, zap.New(zap.UseDevMode(true)))
+
+	var err error
+	switch os.Args[1] {
+	case "bootstrap":
+		err = bootstrap(ctx, os.Args[2:])
+	case "seed":
+		err = runSeed(ctx, os.Args[2:])
+	case "version":
+		fmt.Println(version)
+	case "-h", "--help", "help":
+		fmt.Print(usage)
+	default:
+		fmt.Fprintf(os.Stderr, "unknown command %q\n\n%s", os.Args[1], usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+}
+
+// stringList is a repeatable string flag.
+type stringList []string
+
+func (s *stringList) String() string     { return strings.Join(*s, ",") }
+func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
+
+func bootstrap(ctx context.Context, args []string) error {
+	log := logr.FromContextOrDiscard(ctx)
+	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
+	var files stringList
+	fs.Var(&files, "f", "file or directory of crucible resources (repeatable)")
+	cluster := fs.String("cluster", "", "name of the Hub Cluster to bootstrap")
+	operator := fs.String("operator", "", "crucible-operator install manifests (dist/install.yaml)")
+	out := fs.String("kubeconfig-out", "", "write the new cluster's kubeconfig here (default <cluster>.kubeconfig)")
+	skipInstall := fs.Bool("skip-install", false, "create the cloud resources only; don't install crucible-operator")
+	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
+	poll := fs.Duration("poll-interval", 15*time.Second, "how often to check a resource that isn't Ready")
+	_ = fs.Parse(args)
+
+	if len(files) == 0 || *cluster == "" {
+		return errors.New("-f and --cluster are required")
+	}
+	data, err := readManifests(files)
+	if err != nil {
+		return err
+	}
+	bundle, err := seed.Parse(data)
+	if err != nil {
+		return err
+	}
+	plan, err := bundle.Plan(*cluster)
+	if err != nil {
+		return err
+	}
+	if plan.Cluster.Spec.Role != v1alpha1.RoleHub {
+		return fmt.Errorf("cluster %s has role %s: bootstrap creates hubs; "+
+			"a hub creates workload clusters with a Seed", *cluster, plan.Cluster.Spec.Role)
+	}
+
+	opts := seed.Options{Timeout: *timeout, PollInterval: *poll, Log: log}
+	if !*skipInstall {
+		if *operator == "" {
+			return errors.New("--operator is required unless --skip-install is set")
+		}
+		manifests, err := os.ReadFile(*operator)
+		if err != nil {
+			return err
+		}
+		opts.Installer = &seed.KubeInstaller{Operator: manifests}
+	}
+	log.Info("bootstrapping", "cluster", *cluster,
+		"provider", plan.ProviderConfig.Spec.Provider, "available", provider.Registered())
+	res, err := seed.Run(ctx, bundle, *cluster, opts)
+	path := *out
+	if path == "" {
+		path = *cluster + ".kubeconfig"
+	}
+	if res != nil && len(res.Kubeconfig) > 0 {
+		if werr := os.WriteFile(path, res.Kubeconfig, 0o600); werr != nil {
+			return errors.Join(err, werr)
+		}
+		log.Info("wrote kubeconfig", "path", path)
+	}
+	if err != nil {
+		return err
+	}
+	if *skipInstall {
+		fmt.Printf("\nHub %s's cloud resources are up. crucible-operator was not installed (--skip-install).\n", *cluster)
+		return nil
+	}
+	fmt.Printf(`
+Hub %[1]s is up, and its crucible-operator has adopted its cloud resources.
+
+Next:
+  1. KUBECONFIG=%[2]s pivot run ...
+  2. commit the files you passed with -f to the infra repo, so Argo CD owns them from now on.
+`, *cluster, path)
+	return nil
+}
+
+func runSeed(ctx context.Context, args []string) error {
+	log := logr.FromContextOrDiscard(ctx)
+	fs := flag.NewFlagSet("seed", flag.ExitOnError)
+	payloadPath := fs.String("payload", "-", "seed payload (JSON), or - for stdin")
+	operator := fs.String("operator", "/etc/crucible/install.yaml", "crucible-operator install manifests")
+	agent := fs.String("agent", "/etc/crucible/agent.yaml", "argocd-agent install manifests")
+	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
+	_ = fs.Parse(args)
+
+	var raw []byte
+	var err error
+	if *payloadPath == "-" {
+		raw, err = io.ReadAll(os.Stdin)
+	} else {
+		raw, err = os.ReadFile(*payloadPath)
+	}
+	if err != nil {
+		return err
+	}
+	p, bundle, err := seed.UnmarshalPayload(raw)
+	if err != nil {
+		return err
+	}
+	op, err := os.ReadFile(*operator)
+	if err != nil {
+		return err
+	}
+	ag, err := os.ReadFile(*agent)
+	if err != nil {
+		return err
+	}
+	_, err = seed.Run(ctx, bundle, p.Cluster, seed.Options{
+		Timeout:   *timeout,
+		Log:       log,
+		Installer: &seed.KubeInstaller{Operator: op, Agent: ag},
+	})
+	return err
+}
+
+// readManifests concatenates files, and the *.yaml/*.yml files of
+// directories, into one YAML stream.
+func readManifests(paths []string) ([]byte, error) {
+	var docs []string
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil {
+			return nil, err
+		}
+		files := []string{p}
+		if st.IsDir() {
+			files = nil
+			entries, err := os.ReadDir(p)
+			if err != nil {
+				return nil, err
+			}
+			for _, e := range entries {
+				if ext := filepath.Ext(e.Name()); !e.IsDir() && (ext == ".yaml" || ext == ".yml") {
+					files = append(files, filepath.Join(p, e.Name()))
+				}
+			}
+			slices.Sort(files)
+		}
+		for _, f := range files {
+			b, err := os.ReadFile(f)
+			if err != nil {
+				return nil, err
+			}
+			docs = append(docs, string(b))
+		}
+	}
+	return []byte(strings.Join(docs, "\n---\n")), nil
+}

@@ -1,0 +1,13 @@
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: hub
+spec:
+  provider: AWS
+  region: us-east-2
+  aws:
+    accountID: "111111111111"
+  credentials:
+    # The bootstrap CLI ignores this and uses your AWS profile; once the
+    # hub manages itself, crucible-operator uses EKS Pod Identity.
+    source: WorkloadIdentity

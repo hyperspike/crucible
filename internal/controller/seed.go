@@ -1,0 +1,164 @@
+package controller
+
+import (
+	"context"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/seed"
+)
+
+// +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=seeds,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=seeds/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+
+// SeedReconciler runs on a hub. It launches each Seed in the workload's
+// cloud account and follows it to Complete. It never touches the
+// workload cluster itself: once the seed has handed the cluster its own
+// resources, the hub's part is over.
+type SeedReconciler struct {
+	client.Client
+	Providers *Providers
+	// PollInterval is how often a launched seed is polled; 0 means
+	// DefaultPollInterval.
+	PollInterval time.Duration
+}
+
+// Reconcile moves a Seed through Pending, Launched, Joined and Complete.
+func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	s := &v1alpha1.Seed{}
+	if err := r.Get(ctx, req.NamespacedName, s); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	switch s.Status.Phase {
+	case v1alpha1.SeedComplete, v1alpha1.SeedFailed:
+		// Terminal. To retry a failed seed, delete it and create it again.
+		return ctrl.Result{}, nil
+	}
+
+	cfg := &v1alpha1.ProviderConfig{}
+	if err := r.Get(ctx, types.NamespacedName{Name: s.Spec.ProviderConfigRef.Name}, cfg); err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, ReasonProviderError, err.Error())
+	}
+	creds, err := r.Providers.Credentials(ctx, cfg)
+	if err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, ReasonProviderError, err.Error())
+	}
+	launcher, err := seed.NewLauncher(ctx, cfg, creds)
+	if err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, ReasonProviderError, err.Error())
+	}
+
+	switch s.Status.Phase {
+	case "", v1alpha1.SeedPending:
+		payload, err := r.payload(ctx, s)
+		if err != nil {
+			s.Status.Phase = v1alpha1.SeedPending
+			return r.finish(ctx, s, metav1.ConditionFalse, "InvalidManifests", err.Error())
+		}
+		launchID, err := launcher.Launch(ctx, s, payload)
+		if err != nil {
+			s.Status.Phase = v1alpha1.SeedPending
+			return r.finish(ctx, s, metav1.ConditionFalse, "LaunchFailed", err.Error())
+		}
+		s.Status.Phase, s.Status.LaunchID = v1alpha1.SeedLaunched, launchID
+		return r.finish(ctx, s, metav1.ConditionFalse, "Launched", "seed is running in the workload account")
+
+	case v1alpha1.SeedLaunched:
+		state, msg, err := launcher.Poll(ctx, s)
+		if err != nil {
+			return r.finish(ctx, s, metav1.ConditionFalse, "PollFailed", err.Error())
+		}
+		switch state {
+		case seed.LaunchFailed:
+			s.Status.Phase = v1alpha1.SeedFailed
+			return r.finish(ctx, s, metav1.ConditionFalse, "SeedFailed", msg)
+		case seed.LaunchSucceeded:
+			// The seed returns only after the agent has registered with the
+			// principal, so success means the workload has joined.
+			s.Status.Phase = v1alpha1.SeedJoined
+			return r.finish(ctx, s, metav1.ConditionFalse, "Joined", "the workload cluster manages itself; cleaning up the seed")
+		}
+		return r.finish(ctx, s, metav1.ConditionFalse, "Launched", "seed is running in the workload account")
+
+	case v1alpha1.SeedJoined:
+		if err := launcher.Cleanup(ctx, s); err != nil {
+			return r.finish(ctx, s, metav1.ConditionFalse, "CleanupFailed", err.Error())
+		}
+		s.Status.Phase = v1alpha1.SeedComplete
+		return r.finish(ctx, s, metav1.ConditionTrue, ReasonAvailable, "")
+	}
+	return ctrl.Result{}, fmt.Errorf("unknown phase %q", s.Status.Phase)
+}
+
+// payload builds the seed's payload from the manifests ConfigMap: every
+// key's value, in key order, as one YAML stream.
+func (r *SeedReconciler) payload(ctx context.Context, s *v1alpha1.Seed) (seed.Payload, error) {
+	cm := &corev1.ConfigMap{}
+	key := types.NamespacedName{Namespace: s.Namespace, Name: s.Spec.Manifests.Name}
+	if err := r.Get(ctx, key, cm); err != nil {
+		return seed.Payload{}, fmt.Errorf("manifests ConfigMap %s: %w", key.Name, err)
+	}
+	keys := make([]string, 0, len(cm.Data))
+	for k := range cm.Data {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	docs := make([]string, 0, len(keys))
+	for _, k := range keys {
+		docs = append(docs, cm.Data[k])
+	}
+	p := seed.Payload{Cluster: s.Spec.Cluster, Manifests: strings.Join(docs, "\n---\n")}
+	b, err := seed.Parse([]byte(p.Manifests))
+	if err != nil {
+		return p, err
+	}
+	plan, err := b.Plan(p.Cluster)
+	if err != nil {
+		return p, err
+	}
+	if plan.Cluster.Spec.Role != v1alpha1.RoleWorkload {
+		return p, fmt.Errorf("cluster %s has role %s: a Seed bootstraps Workload clusters; bootstrap a hub with the crucible CLI", plan.Cluster.Name, plan.Cluster.Spec.Role)
+	}
+	return p, nil
+}
+
+func (r *SeedReconciler) finish(ctx context.Context, s *v1alpha1.Seed, ready metav1.ConditionStatus, reason, msg string) (ctrl.Result, error) {
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.ConditionReady, Status: ready, Reason: reason, Message: msg,
+		ObservedGeneration: s.Generation,
+	})
+	s.Status.ObservedGeneration = s.Generation
+	if err := r.Status().Update(ctx, s); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: time.Second}, nil
+		}
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	switch s.Status.Phase {
+	case v1alpha1.SeedComplete, v1alpha1.SeedFailed:
+		return ctrl.Result{}, nil
+	case v1alpha1.SeedJoined:
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return ctrl.Result{RequeueAfter: orDefault(r.PollInterval, DefaultPollInterval)}, nil
+}
+
+// SetupWithManager registers the reconciler.
+func (r *SeedReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	return ctrl.NewControllerManagedBy(mgr).
+		For(&v1alpha1.Seed{}).
+		Named("seed").
+		Complete(r)
+}

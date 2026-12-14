@@ -1,0 +1,357 @@
+#!/usr/bin/env python3
+"""Generate the documentation diagrams.
+
+Writes each diagram as draw.io XML to docs/img/<name>.drawio, then exports
+it to docs/img/<name>.png with the draw.io desktop app's CLI, which the docs
+embed. The .drawio files are kept so a diagram can also be opened in
+draw.io; edits made that way are lost the next time this script runs, so
+change the diagram here instead.
+
+    python3 hack/diagrams/generate.py            # write XML and export PNGs
+    python3 hack/diagrams/generate.py --xml-only # write XML only
+
+The draw.io binary is found on PATH (drawio, draw.io) or at the macOS app
+path; set DRAWIO to point elsewhere. `make docs-diagrams` runs this.
+"""
+
+import argparse
+import base64
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from xml.sax.saxutils import escape
+
+ROOT = Path(__file__).resolve().parents[2]
+OUT = ROOT / "docs" / "img"
+ICONS = Path(__file__).resolve().parent / "icons"
+
+# A small palette, so the diagrams read as one set.
+HUB = "fillColor=#dae8fc;strokeColor=#6c8ebf;"
+WORKLOAD = "fillColor=#d5e8d4;strokeColor=#82b366;"
+SEED = "fillColor=#fff2cc;strokeColor=#d6b656;"
+CLOUD = "fillColor=#e1d5e7;strokeColor=#9673a6;"
+ACCOUNT = "fillColor=#f8f4fb;strokeColor=#9673a6;dashed=1;"
+EXTERNAL = "fillColor=#ffffff;strokeColor=#999999;dashed=1;"
+CR = "fillColor=#ffe6cc;strokeColor=#d79b00;"
+GIT = "fillColor=#f5f5f5;strokeColor=#666666;"
+NOTE = "text;html=1;align=left;verticalAlign=top;fontColor=#555555;fontSize=12;whiteSpace=wrap;"
+
+BOX = "rounded=1;whiteSpace=wrap;html=1;arcSize=8;fontSize=13;"
+GROUP = ("rounded=1;whiteSpace=wrap;html=1;arcSize=3;verticalAlign=top;"
+         "align=left;spacingLeft=10;spacingTop=4;fontStyle=1;fontSize=13;")
+EDGE = ("edgeStyle=orthogonalEdgeStyle;rounded=1;html=1;endArrow=block;"
+        "endFill=1;fontSize=11;labelBackgroundColor=#ffffff;")
+DASHED = EDGE + "dashed=1;"
+PULL = EDGE + "strokeColor=#82b366;strokeWidth=2;fontColor=#2d6a2d;"
+
+
+def _logo(name):
+    data = base64.b64encode((ICONS / f"{name}.svg").read_bytes()).decode()
+    return f"shape=image;imageAspect=1;aspect=fixed;image=data:image/svg+xml,{data};"
+
+
+def _k8s(icon):
+    return ("shape=mxgraph.kubernetes.icon2;aspect=fixed;fillColor=#2875E2;"
+            f"strokeColor=#ffffff;prIcon={icon};")
+
+
+def _aws(icon, color):
+    return ("shape=mxgraph.aws4.resourceIcon;aspect=fixed;strokeColor=#ffffff;"
+            f"fillColor={color};resIcon=mxgraph.aws4.{icon};")
+
+
+# Icon styles, by what they stand for.
+ICON = {
+    "gitea": _logo("gitea"),
+    "controller": _k8s("c_m"),
+    "crd": _k8s("crd"),
+    "deploy": _k8s("deploy"),
+    "user": _k8s("user"),
+    "cm": _k8s("cm"),
+    "lambda": _aws("lambda", "#ED7100"),
+    "ec2": _aws("ec2", "#ED7100"),
+    "eks": _aws("eks", "#ED7100"),
+}
+ICON_GAP = 6
+
+
+class Diagram:
+    """Collects cells and renders a single-page draw.io file."""
+
+    def __init__(self, name, title):
+        self.name = name
+        self.title = title
+        self.cells = []
+        self.next_id = 2
+
+    def _id(self):
+        self.next_id += 1
+        return f"c{self.next_id}"
+
+    def box(self, label, x, y, w, h, style, icons=(), size=28, place="left"):
+        """Adds a box, with icons at its left, centred vertically ("left"),
+        across its top ("top"), or at its top-left corner ("corner", for
+        groups); the label is padded to clear them."""
+        if icons:
+            span = len(icons) * size + (len(icons) - 1) * ICON_GAP
+            if place == "top":
+                style += f"spacingTop={size + 8};"
+                ix, iy = x + (w - span) / 2, y + 10
+            elif place == "corner":
+                style += f"spacingLeft={span + 16};spacingTop=8;"
+                ix, iy = x + 8, y + 6
+            else:
+                style += f"spacingLeft={span + 14};"
+                ix, iy = x + 10, y + (h - size) / 2
+        cid = self._cell(label, x, y, w, h,
+                         (BOX if "verticalAlign=top" not in style else "") + style)
+        for i, icon in enumerate(icons):
+            self._cell("", ix + i * (size + ICON_GAP), iy, size, size,
+                       "html=1;" + ICON[icon])
+        return cid
+
+    def _cell(self, label, x, y, w, h, style):
+        cid = self._id()
+        self.cells.append(
+            f'<mxCell id="{cid}" value="{escape(label, {chr(34): "&quot;"})}" '
+            f'style="{style}" vertex="1" parent="1">'
+            f'<mxGeometry x="{x}" y="{y}" width="{w}" height="{h}" as="geometry"/></mxCell>')
+        return cid
+
+    def group(self, label, x, y, w, h, colors, icons=()):
+        return self.box(label, x, y, w, h, GROUP + colors, icons, size=26, place="corner")
+
+    def note(self, text, x, y, w, h):
+        return self._cell(text, x, y, w, h, NOTE)
+
+    def edge(self, src, dst, label="", style=EDGE, exit=None, entry=None, points=(),
+             label_at=None):
+        """Adds an edge. label_at moves the label along it, from -1 (at the
+        source) to 1 (at the target); the default is the middle."""
+        cid = self._id()
+        extra = ""
+        if exit:
+            extra += f"exitX={exit[0]};exitY={exit[1]};exitDx=0;exitDy=0;"
+        if entry:
+            extra += f"entryX={entry[0]};entryY={entry[1]};entryDx=0;entryDy=0;"
+        at = f' x="{label_at}"' if label_at is not None else ""
+        geo = f'<mxGeometry{at} relative="1" as="geometry"/>'
+        if points:
+            pts = "".join(f'<mxPoint x="{px}" y="{py}"/>' for px, py in points)
+            geo = (f'<mxGeometry{at} relative="1" as="geometry"><Array as="points">{pts}'
+                   '</Array></mxGeometry>')
+        self.cells.append(
+            f'<mxCell id="{cid}" value="{escape(label, {chr(34): "&quot;"})}" '
+            f'style="{style}{extra}" edge="1" parent="1" source="{src}" target="{dst}">'
+            f'{geo}</mxCell>')
+        return cid
+
+    def xml(self):
+        body = "\n        ".join(self.cells)
+        return f"""<mxfile host="crucible hack/diagrams/generate.py">
+  <diagram id="{self.name}" name="{escape(self.title)}">
+    <mxGraphModel grid="0" page="0" background="#ffffff" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        {body}
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
+"""
+
+
+def architecture():
+    d = Diagram("architecture", "Hub and workload clusters")
+
+    # The hub's account, on the left.
+    d.group("hub cloud account", 20, 20, 520, 500, ACCOUNT)
+    d.group("hub cluster", 40, 60, 480, 310, HUB, icons=["eks"])
+    git = d.box("<b>Gitea</b><br>infra repo", 60, 105, 200, 60, GIT, icons=["gitea"])
+    principal = d.box("<b>Argo CD</b> +<br>argocd-agent principal", 290, 105, 210, 60, HUB,
+                      icons=["deploy"])
+    hubop = d.box("<b>crucible-operator</b><br>reconciles the hub's own resources;<br>"
+                  "launches Seeds for workload clusters", 60, 195, 440, 70, HUB,
+                  icons=["controller"])
+    d.box("the hub's own<br>Cluster, Network, NodePools", 60, 290, 200, 60, CR, icons=["crd"])
+    d.box("Seeds + workload<br>manifests ConfigMaps", 290, 290, 210, 60, CR, icons=["crd"])
+    hubcloud = d.box("<b>hub cloud resources</b><br>network, control plane, system node pool, "
+                     "IAM identities", 40, 410, 480, 80, CLOUD)
+
+    # A workload account, on the right.
+    d.group("workload cloud account (one per cluster, or shared)", 700, 20, 520, 500, ACCOUNT)
+    seed = d.box("<b>seed</b>: function (Lambda) or instance (AMI)<br>runs once, with the "
+                 "account's own role", 720, 60, 480, 60, SEED, icons=["lambda", "ec2"])
+    d.group("workload cluster", 720, 170, 480, 210, WORKLOAD, icons=["eks"])
+    agent = d.box("<b>argocd-agent</b><br>(autonomous)", 740, 215, 200, 60, WORKLOAD,
+                  icons=["deploy"])
+    wop = d.box("<b>crucible-operator</b><br>reconciles itself", 970, 215, 210, 60, WORKLOAD,
+                icons=["controller"])
+    d.box("its own Cluster, Network, NodePools,<br>Identities, synced from the hub's infra repo",
+          740, 300, 360, 60, CR, icons=["crd"])
+    wcloud = d.box("<b>workload cloud resources</b><br>network, control plane, system node "
+                   "pool, IAM identities", 720, 410, 480, 80, CLOUD)
+
+    d.edge(git, principal, "", exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(hubop, hubcloud, "reconciles (Go SDK)", style=DASHED, exit=(0.49, 1),
+           entry=(0.49, 0), label_at=0.6)
+    d.edge(hubop, seed, "invoke only, once", exit=(1, 0.3), entry=(0, 0.5),
+           points=[(620, 216), (620, 90)], label_at=-0.75)
+    d.edge(agent, principal, "pulls (outbound mTLS)", style=PULL, exit=(0, 0.3),
+           entry=(1, 0.5), points=[(660, 233), (660, 135)], label_at=0.6)
+    d.edge(seed, wop, "creates the cluster,<br>installs operator + agent", exit=(0.8, 1),
+           entry=(0.43, 0))
+    d.edge(wop, wcloud, "reconciles (Go SDK)", style=DASHED, exit=(0.81, 1), entry=(0.875, 0),
+           label_at=0.6)
+    d.note("The hub can only invoke a workload account's seed. After the seed, each cluster "
+           "reconciles its own cloud resources with its own identity; Karpenter (not crucible) "
+           "owns every node outside the system pool.", 20, 535, 1200, 40)
+    return d
+
+
+def hub_bootstrap():
+    d = Diagram("hub-bootstrap", "Bootstrapping a hub")
+    you = d.box("<b>you</b><br>crucible bootstrap<br>-f hub/ --cluster hub", 20, 150, 200, 80,
+                EXTERNAL, icons=["user"])
+    d.group("hub cloud account", 300, 20, 600, 470, ACCOUNT)
+    cloud = d.box("<b>cloud resources</b>, each Ready before the next:<br>Network → Cluster → "
+                  "Identities → NodePools<br>tagged crucible.hyperspike.io/managed-by",
+                  320, 60, 560, 80, CLOUD)
+    d.group("hub cluster", 320, 170, 560, 300, HUB, icons=["eks"])
+    op = d.box("<b>crucible-operator</b><br>+ the hub's own CRs", 340, 215, 240, 70, HUB,
+               icons=["controller"])
+    pivot = d.box("<b>pivot</b>: Gitea, Argo CD,<br>cert-manager, ...", 620, 215, 240, 70, HUB,
+                  icons=["deploy"])
+    infra = d.box("<b>infra repo</b><br>hub/*.yaml", 620, 360, 240, 70, GIT, icons=["gitea"])
+    argo = d.box("<b>Argo CD</b> owns the<br>hub's CRs from now on", 340, 360, 240, 70, HUB,
+                 icons=["crd"])
+
+    d.edge(you, cloud, "1. creates (your credentials)", exit=(0.5, 0), entry=(0, 0.5),
+           points=[(120, 100)])
+    d.edge(you, op, "2. installs, applies", exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(you, pivot, "3. pivot run", exit=(0.5, 1), entry=(0.5, 1),
+           points=[(120, 300), (600, 300), (600, 320), (740, 320)])
+    d.edge(you, infra, "4. commits hub/", exit=(0.5, 1), entry=(0.5, 1),
+           points=[(120, 460), (740, 460)])
+    d.edge(infra, argo, "5. syncs", exit=(0, 0.5), entry=(1, 0.5))
+    d.edge(op, cloud, "6. adopts by tag,<br>then reconciles", style=DASHED, exit=(0.5, 0),
+           entry=(0.39, 1))
+    d.note("Steps 1 and 2 are one command. From step 6 on, the hub's crucible-operator runs "
+           "with its own Identity (EKS Pod Identity, GKE or Azure Workload Identity), and your "
+           "credentials are no longer needed.", 20, 505, 880, 40)
+    return d
+
+
+def workload_bootstrap():
+    d = Diagram("workload-bootstrap", "Bootstrapping a workload cluster")
+    d.group("hub cluster", 20, 20, 420, 420, HUB, icons=["eks"])
+    infra = d.box("<b>infra repo</b><br>clusters/prod-use1/", 40, 65, 380, 60, GIT, icons=["gitea"])
+    argo = d.box("<b>Argo CD</b> applies the Seed<br>and its manifests ConfigMap", 40, 155, 380,
+                 60, HUB, icons=["crd", "cm"])
+    seedctl = d.box("<b>crucible-operator</b><br>Seed controller", 40, 245, 380, 60, HUB,
+                    icons=["controller"])
+    principal = d.box("<b>argocd-agent principal</b>", 40, 350, 380, 60, HUB, icons=["deploy"])
+
+    d.group("workload cloud account", 520, 20, 560, 420, ACCOUNT)
+    seed = d.box("<b>seed</b> function or instance<br>runs crucible seed", 540, 65, 520, 60,
+                 SEED, icons=["lambda", "ec2"])
+    cloud = d.box("<b>cloud resources</b><br>Network → Cluster →<br>Identities → NodePools",
+                  820, 150, 240, 70, CLOUD)
+    d.group("workload cluster", 540, 250, 520, 175, WORKLOAD, icons=["eks"])
+    wop = d.box("<b>crucible-operator</b><br>+ its own CRs", 560, 300, 230, 70, WORKLOAD,
+                icons=["controller"])
+    agent = d.box("<b>argocd-agent</b>", 810, 300, 230, 70, WORKLOAD, icons=["deploy"])
+
+    d.edge(infra, argo, "1. merge", exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(argo, seedctl, "2. Seed", exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(seedctl, seed, "3. invoke with payload", exit=(1, 0.3), entry=(0, 0.5),
+           points=[(480, 263), (480, 95)])
+    d.edge(seed, cloud, "4. creates", exit=(0.8, 1), entry=(0.567, 0))
+    d.edge(seed, wop, "5. installs operator<br>+ agent, applies CRs", exit=(0.346, 1),
+           entry=(0.696, 0))
+    d.edge(agent, principal, "6. connects (outbound mTLS)", style=PULL, exit=(0.5, 1),
+           entry=(1, 0.5), points=[(925, 400), (440, 400)])
+    d.edge(wop, cloud, "7. adopts by tag,<br>reconciles itself", style=DASHED, exit=(0.98, 0),
+           entry=(0, 0.5), points=[(785, 185)], label_at=-0.4)
+    d.note("8. The seed reports success once the agent has joined; the hub cleans the seed up "
+           "and marks the Seed Complete. From then on clusters/prod-use1/ reaches the workload "
+           "through argocd-agent, and only the workload cluster can change its cloud resources.",
+           20, 455, 1060, 50)
+    return d
+
+
+def resources():
+    d = Diagram("resources", "How the kinds refer to each other")
+    pc = d.box("<b>ProviderConfig</b> (cluster-scoped)<br>cloud, region, account, credentials",
+               300, 20, 320, 60, CR, icons=["crd"])
+    net = d.box("<b>Network</b><br>VPC / VNet", 20, 170, 180, 60, CR, icons=["crd"])
+    cl = d.box("<b>Cluster</b><br>role Hub or Workload", 300, 170, 220, 60, CR, icons=["crd"])
+    np = d.box("<b>NodePool</b><br>system nodes", 600, 170, 180, 60, CR, icons=["crd"])
+    ident = d.box("<b>Identity</b><br>cloud role ↔ ServiceAccount", 600, 270, 260, 60, CR,
+                  icons=["crd"])
+    seed = d.box("<b>Seed</b> (hub only)", 20, 380, 200, 50, SEED, icons=["crd"])
+    cm = d.box("<b>ConfigMap</b><br>a workload's own resources", 300, 375, 260, 60, GIT,
+               icons=["cm"])
+
+    d.edge(cl, net, "networkRef", exit=(0, 0.5), entry=(1, 0.5))
+    d.edge(np, cl, "clusterRef", exit=(0, 0.5), entry=(1, 0.5))
+    d.edge(ident, cl, "clusterRef", exit=(0, 0.5), entry=(0.75, 1))
+    d.edge(cl, pc, "providerConfigRef<br>(every managed kind)", exit=(0.5, 0), entry=(0.5, 1))
+    d.edge(seed, cm, "manifests", exit=(1, 0.5), entry=(0, 0.5))
+    d.edge(seed, pc, "providerConfigRef<br>(launch credentials)", style=DASHED, exit=(0, 0.5),
+           entry=(0, 0.5), points=[(5, 405), (5, 50)], label_at=0.4)
+    d.note("Arrows point at what a resource names. Network, Cluster, NodePool and Identity are "
+           "managed kinds: each waits for what it names to be Ready, finds its cloud resource "
+           "by crucible's tags (so it adopts what a seed made), and honours deletionPolicy "
+           "(Orphan by default).", 20, 460, 840, 50)
+    return d
+
+
+DIAGRAMS = [architecture, hub_bootstrap, workload_bootstrap, resources]
+
+
+def drawio_binary():
+    if os.environ.get("DRAWIO"):
+        return os.environ["DRAWIO"]
+    for name in ("drawio", "draw.io"):
+        found = shutil.which(name)
+        if found:
+            return found
+    mac = "/Applications/draw.io.app/Contents/MacOS/draw.io"
+    return mac if os.path.exists(mac) else None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--xml-only", action="store_true", help="don't export PNGs")
+    args = parser.parse_args()
+
+    OUT.mkdir(parents=True, exist_ok=True)
+    sources = []
+    for build in DIAGRAMS:
+        d = build()
+        path = OUT / f"{d.name}.drawio"
+        path.write_text(d.xml())
+        sources.append(path)
+        print(f"wrote {path.relative_to(ROOT)}")
+
+    if args.xml_only:
+        return 0
+    binary = drawio_binary()
+    if not binary:
+        print("draw.io not found; install the desktop app or set DRAWIO", file=sys.stderr)
+        return 1
+    for src in sources:
+        png = src.with_suffix(".png")
+        subprocess.run([binary, "--export", "--format", "png", "--scale", "2",
+                        "--border", "20", "--output", str(png), str(src)],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print(f"exported {png.relative_to(ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

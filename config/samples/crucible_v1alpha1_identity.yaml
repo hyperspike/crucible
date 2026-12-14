@@ -1,0 +1,16 @@
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  aws:
+    policyARNs:
+      - arn:aws:iam::111111111111:policy/crucible-operator

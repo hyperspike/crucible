@@ -1,0 +1,74 @@
+# A hub on EKS. Bootstrap it once from outside:
+#
+#   crucible bootstrap -f examples/hub-aws --cluster hub --operator dist/install.yaml
+#
+# then commit this file to the hub's infra repo, so Argo CD (installed by
+# pivot) owns it and the hub's crucible-operator reconciles it from then on.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: hub
+spec:
+  provider: AWS
+  region: us-east-2
+  aws:
+    accountID: "111111111111"
+  credentials:
+    # The bootstrap CLI ignores this and uses your AWS profile; once the
+    # hub manages itself, crucible-operator uses EKS Pod Identity.
+    source: WorkloadIdentity
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  cidr: 10.0.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  role: Hub
+  version: "1.37"
+  networkRef:
+    name: hub
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  instanceType: m7g.large
+  minSize: 2
+  maxSize: 3
+---
+# The role crucible-operator runs as once the hub manages itself.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  aws:
+    policyARNs:
+      - arn:aws:iam::111111111111:policy/crucible-operator

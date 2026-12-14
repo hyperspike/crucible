@@ -1,0 +1,27 @@
+# Applied on the hub. The hub's crucible-operator invokes the seed
+# function in the workload account (222222222222) with prod-use1's
+# manifests. The hub's ProviderConfig for that account can invoke the
+# function and nothing else.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-use1-seed
+spec:
+  provider: AWS
+  region: us-east-1
+  aws:
+    accountID: "222222222222"
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Seed
+metadata:
+  name: prod-use1
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1-seed
+  method: Function
+  function: arn:aws:lambda:us-east-1:222222222222:function:crucible-seed
+  manifests:
+    name: prod-use1-manifests
+  cluster: prod-use1

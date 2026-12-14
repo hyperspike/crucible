@@ -1,0 +1,9 @@
+## Append samples of your project ##
+resources:
+- crucible_v1alpha1_providerconfig.yaml
+- crucible_v1alpha1_network.yaml
+- crucible_v1alpha1_cluster.yaml
+- crucible_v1alpha1_nodepool.yaml
+- crucible_v1alpha1_identity.yaml
+- crucible_v1alpha1_seed.yaml
+# +kubebuilder:scaffold:manifestskustomizesamples

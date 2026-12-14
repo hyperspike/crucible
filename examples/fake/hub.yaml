@@ -1,0 +1,42 @@
+# A hub on the in-memory Fake provider: exercises the whole flow with no
+# cloud. `crucible bootstrap -f examples/fake --cluster hub --skip-install --poll-interval 1s`
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: fake
+spec:
+  provider: Fake
+  region: local
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: hub
+spec:
+  providerConfigRef:
+    name: fake
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+spec:
+  providerConfigRef:
+    name: fake
+  role: Hub
+  version: "1.37"
+  networkRef:
+    name: hub
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+spec:
+  providerConfigRef:
+    name: fake
+  clusterRef:
+    name: hub
+  instanceType: small
+  minSize: 1
+  maxSize: 2

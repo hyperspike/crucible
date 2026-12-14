@@ -1,0 +1,87 @@
+package seed
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sync"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/provider"
+)
+
+// Payload is what the hub hands a seed: which cluster to bootstrap, and
+// the workload cluster's own crucible resources. It is the seed
+// function's event, or the seed instance's user data.
+type Payload struct {
+	Cluster   string `json:"cluster"`
+	Manifests string `json:"manifests"`
+}
+
+// Marshal encodes the payload.
+func (p Payload) Marshal() ([]byte, error) { return json.Marshal(p) }
+
+// UnmarshalPayload decodes a payload and checks it parses into a plan.
+func UnmarshalPayload(data []byte) (Payload, *Bundle, error) {
+	var p Payload
+	if err := json.Unmarshal(data, &p); err != nil {
+		return p, nil, fmt.Errorf("payload: %w", err)
+	}
+	b, err := Parse([]byte(p.Manifests))
+	if err != nil {
+		return p, nil, fmt.Errorf("payload manifests: %w", err)
+	}
+	if _, err := b.Plan(p.Cluster); err != nil {
+		return p, nil, err
+	}
+	return p, b, nil
+}
+
+// LaunchState is how a launched seed is doing.
+type LaunchState string
+
+const (
+	LaunchRunning   LaunchState = "Running"
+	LaunchSucceeded LaunchState = "Succeeded"
+	LaunchFailed    LaunchState = "Failed"
+)
+
+// Launcher starts seeds in one cloud account, from the hub. Its
+// credentials only need to invoke the seed function (or launch the seed
+// image); the seed itself runs with the workload account's role.
+type Launcher interface {
+	// Launch starts the seed and returns an ID to poll it by. Launching
+	// twice is safe, because Run is idempotent.
+	Launch(ctx context.Context, s *v1alpha1.Seed, p Payload) (string, error)
+	// Poll reports the seed's state, and a message when it failed.
+	Poll(ctx context.Context, s *v1alpha1.Seed) (LaunchState, string, error)
+	// Cleanup removes whatever the launch left behind, such as the seed
+	// instance.
+	Cleanup(ctx context.Context, s *v1alpha1.Seed) error
+}
+
+// LauncherFactory builds a Launcher for a ProviderConfig.
+type LauncherFactory func(ctx context.Context, cfg *v1alpha1.ProviderConfig, creds provider.Credentials) (Launcher, error)
+
+var (
+	launchersMu sync.RWMutex
+	launchers   = map[v1alpha1.ProviderName]LauncherFactory{}
+)
+
+// RegisterLauncher makes a provider's launcher available.
+func RegisterLauncher(name v1alpha1.ProviderName, f LauncherFactory) {
+	launchersMu.Lock()
+	defer launchersMu.Unlock()
+	launchers[name] = f
+}
+
+// NewLauncher builds the Launcher for a ProviderConfig's provider.
+func NewLauncher(ctx context.Context, cfg *v1alpha1.ProviderConfig, creds provider.Credentials) (Launcher, error) {
+	launchersMu.RLock()
+	f, ok := launchers[cfg.Spec.Provider]
+	launchersMu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("provider %s has no seed launcher in this binary", cfg.Spec.Provider)
+	}
+	return f(ctx, cfg, creds)
+}

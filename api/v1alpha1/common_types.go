@@ -1,0 +1,135 @@
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// ProviderName names a cloud that crucible can provision on.
+// +kubebuilder:validation:Enum=AWS;GCP;Azure;DigitalOcean;Linode;Fake
+type ProviderName string
+
+const (
+	ProviderAWS          ProviderName = "AWS"
+	ProviderGCP          ProviderName = "GCP"
+	ProviderAzure        ProviderName = "Azure"
+	ProviderDigitalOcean ProviderName = "DigitalOcean"
+	ProviderLinode       ProviderName = "Linode"
+	// ProviderFake is an in-memory provider for tests and dry runs. It
+	// never calls a cloud.
+	ProviderFake ProviderName = "Fake"
+)
+
+// DeletionPolicy says what happens to the cloud resource when its
+// Kubernetes object is deleted.
+// +kubebuilder:validation:Enum=Orphan;Delete
+type DeletionPolicy string
+
+const (
+	// DeletionOrphan leaves the cloud resource in place. It is the default,
+	// because a cluster reconciles its own resources: pruning its Cluster
+	// from git must not delete the cluster it is running on.
+	DeletionOrphan DeletionPolicy = "Orphan"
+	// DeletionDelete deletes the cloud resource, and waits until it is gone
+	// before the object's finalizer is removed.
+	DeletionDelete DeletionPolicy = "Delete"
+)
+
+// Condition types every managed resource reports.
+const (
+	// ConditionReady is True when the cloud resource exists, matches the
+	// spec and is usable.
+	ConditionReady = "Ready"
+	// ConditionSynced is True when the last reconcile reached the cloud API
+	// without an error. It is False, with the error as its message, when
+	// it did not.
+	ConditionSynced = "Synced"
+)
+
+// Labels and tags crucible puts on what it creates.
+const (
+	// TagManagedBy marks a cloud resource as crucible's. Observe only adopts
+	// an existing resource that carries it, so crucible never takes over a
+	// resource someone else made by accident of naming.
+	TagManagedBy = "crucible.hyperspike.io/managed-by"
+	// TagCluster names the crucible Cluster a cloud resource belongs to.
+	TagCluster = "crucible.hyperspike.io/cluster"
+	// TagResource is the kind and name of the object that owns a cloud
+	// resource, such as "Network/main".
+	TagResource = "crucible.hyperspike.io/resource"
+)
+
+// Finalizer holds a managed object until its DeletionPolicy is carried out.
+const Finalizer = "crucible.hyperspike.io/finalizer"
+
+// LocalReference names an object in the same namespace.
+type LocalReference struct {
+	// name of the object.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+}
+
+// SecretKeyReference names one key of a Secret.
+type SecretKeyReference struct {
+	// namespace of the Secret.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Namespace string `json:"namespace"`
+	// name of the Secret.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+	// key in the Secret's data.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Key string `json:"key"`
+}
+
+// ManagedSpec is the part of the spec every cloud-backed kind shares.
+type ManagedSpec struct {
+	// providerConfigRef names the ProviderConfig whose cloud and
+	// credentials this resource is created with.
+	// +required
+	ProviderConfigRef LocalReference `json:"providerConfigRef"`
+
+	// region overrides the ProviderConfig's default region.
+	// +optional
+	Region string `json:"region,omitempty"`
+
+	// deletionPolicy says whether deleting this object deletes the cloud
+	// resource (Delete) or leaves it in place (Orphan, the default).
+	// +kubebuilder:default=Orphan
+	// +optional
+	DeletionPolicy DeletionPolicy `json:"deletionPolicy,omitempty"`
+}
+
+// ManagedStatus is the part of the status every cloud-backed kind shares.
+type ManagedStatus struct {
+	// observedGeneration is the generation of the spec last reconciled.
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// externalID is the cloud's identifier for the resource, such as a VPC
+	// ID or an EKS cluster ARN. It is recorded once the resource is created
+	// or adopted.
+	// +optional
+	ExternalID string `json:"externalID,omitempty"`
+
+	// conditions: Ready and Synced.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// ServiceAccountReference names a Kubernetes ServiceAccount.
+type ServiceAccountReference struct {
+	// namespace of the ServiceAccount.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Namespace string `json:"namespace"`
+	// name of the ServiceAccount.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+}

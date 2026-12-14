@@ -1,0 +1,12 @@
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  role: Hub
+  version: "1.37"
+  networkRef:
+    name: hub

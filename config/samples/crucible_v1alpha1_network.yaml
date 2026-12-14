@@ -1,0 +1,9 @@
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  cidr: 10.0.0.0/16
