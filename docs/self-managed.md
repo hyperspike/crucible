@@ -50,8 +50,8 @@ agent and the operator logic, which is what this document describes.
 | Talos | No SSH; nodes managed only through an API | The node agent's gRPC API is the only way in |
 | Talos | Its own PID 1 instead of a general-purpose init | `crucible-init`, in Rust, with the gRPC agent kept out of PID 1 |
 | Talos | One declarative config document per node | A machine config rendered from the Cluster or NodePool and delivered as user-data |
-| Talos | Read-only root that the initramfs pivots into | A UKI with a dm-verity root that `crucible-init` switches into; only `/var` persists |
-| Talos | A/B images, rollback, kexec into new kernels | The agent writes the inactive slot; systemd-boot's boot counting; kexec from `crucible-init` |
+| Talos | Read-only root that the initramfs pivots into | A signed kernel with a dm-verity root that `crucible-init` switches into; only `/var` persists |
+| Talos | A/B images, rollback, kexec into new kernels | The agent writes the inactive slot; UEFI's `BootNext` for a one-time try; kexec from `crucible-init` |
 | Talos | systemd-udevd without systemd, built on musl | udevd supervised by `crucible-init` |
 | Talos | A machine CA separate from the Kubernetes CA (trustd) | Agent certificates signed by a machine CA, issued at join |
 | k3s | kine as the datastore | `datastore: Kine`, through kubeadm's external etcd support |
@@ -67,34 +67,82 @@ agent and the operator logic, which is what this document describes.
 
 ![A self-managed node's image and boot](img/self-managed-boot.png)
 
-The OS is one file: a **unified kernel image (UKI)** built with **mkosi**.
-It contains the kernel, the initramfs, the kernel command line and the
-dm-verity root hash, and it is signed for Secure Boot.
+The OS is two pieces per slot: a **signed kernel** and a **read-only
+root**.
+
+The kernel is a single UEFI executable, using the kernel's own EFI stub.
+Its initramfs (`crucible-init`'s stage 1) and its command line, which
+carries the slot's dm-verity root hash, are built in. It is signed for
+Secure Boot. It works like a unified kernel image (UKI), but without
+systemd-stub, so nothing from systemd runs before the kernel. The
+firmware still measures the whole image into the TPM (PCR 4), so measured
+boot still works. What's given up are systemd-stub's extras: credentials,
+system extensions and its own PCR measurements. The root is built with
+**mkosi**.
 
 At boot, `crucible-init` runs first from the initramfs (stage 1). It sets
 up the dm-verity root from the hash on the kernel command line, mounts it
 read-only and switches root into it, then runs again from the new root as
-PID 1 (stage 2; see [init](#init)). The root holds `crucible-init`, the node
-agent, udevd, the storage tools, the container runtime, kubelet and kubeadm
-at fixed versions. Persistent state (`/var/lib/kubelet`, the runtime's state,
-`/var/lib/etcd`) lives on
-a separate partition. Everything else is either part of the image or is
-regenerated at boot.
-
-Partitions are A/B. The node agent writes a new version to the inactive
-slot, after checking the image's signature. The bootloader is
-**systemd-boot**, which is only a UEFI program and doesn't need systemd as
-PID 1. Its **automatic boot assessment** gives the new entry a fixed number
-of tries, counted in the entry's file name. The node agent marks the boot
-good, by renaming that file, only once kubelet is Ready. If that never
-happens, the next boot falls back to the old slot, so a bad image rolls
-itself back without anyone logging in.
+PID 1 (stage 2; see [init](#init)). The root holds `crucible-init`, the
+node agent, udevd, the storage tools, the container runtime, kubelet and
+kubeadm at fixed versions. Persistent state (`/var/lib/kubelet`, the
+runtime's state, `/var/lib/etcd`) lives on a separate partition.
+Everything else is either part of the image or is regenerated at boot.
 
 The kernel can also set up the verity root itself, from `dm-mod.create=` on
-the command line, with no initramfs at all. Each UKI carries its own command
-line, so A/B still works. It needs the storage drivers built into the
-kernel rather than as modules, which is worth it for the images crucible
-controls.
+the command line, with no initramfs at all. Each slot's kernel carries its
+own command line, so A/B still works. It needs the storage drivers built
+into the kernel rather than as modules, which is worth it for the images
+crucible controls.
+
+### Booting without a bootloader
+
+There is no bootloader. The firmware's own boot manager starts the kernel
+directly, and A/B uses two UEFI variables that every UEFI firmware already
+has:
+
+- **`BootOrder`** lists the boot entries to try, in order. The slot that
+  last came up healthy is first.
+- **`BootNext`** names an entry to boot **once**. The firmware clears it as
+  it boots, so a failed boot falls back to `BootOrder`.
+
+An in-place upgrade:
+
+1. The agent writes the new kernel and root to the inactive slot, after
+   checking the image's signature, and creates or updates that slot's boot
+   entry.
+2. It sets `BootNext` to the new slot, and `crucible-init` reboots (kexec
+   and soft-reboot skip the firmware; see [Upgrades](#upgrades)).
+3. If the new slot comes up and kubelet is Ready, the agent moves it to the
+   front of `BootOrder`. The upgrade is committed.
+4. If it never gets there, the next boot follows `BootOrder` back to the
+   old slot. A kernel panic reboots on its own (`panic=` on the command
+   line), and a hang is reset by the hardware watchdog, which
+   `crucible-init` keeps fed only while the node is healthy.
+
+The agent changes these variables through `efivarfs`. A bad image rolls
+itself back without anyone logging in, and no bootloader code runs at all.
+
+**Cloud nodes skip this.** Cloud pools upgrade by replacing machines, so
+they never switch slots. A cloud image has one kernel at the default
+removable-media path (`\EFI\BOOT\BOOTX64.EFI`) and writes no UEFI
+variables, which matters because whether a cloud VM keeps its UEFI
+variables varies by provider.
+
+**The fallback is `crucible-boot`.** Some firmware handles writes to its
+variable store badly, or ignores `BootOrder`. If testing on real hardware
+shows that, `crucible-boot` takes over: a small UEFI program in Rust (the
+`uefi` crate, `x86_64-unknown-uefi`). It keeps its own try counter, in a
+UEFI variable or on the EFI system partition, picks a slot, and starts its
+kernel through the firmware's `LoadImage`, so Secure Boot still checks
+every kernel. It's only built if the firmware variables prove unreliable
+somewhere crucible needs to run, because a bootloader bug can leave a
+machine unbootable.
+
+**Legacy BIOS.** A provider whose machines boot only in BIOS mode needs a
+BIOS bootloader (GRUB or syslinux), whatever else is chosen, and is
+decided per provider. Hetzner's newer dedicated servers are UEFI-only;
+whether Hetzner Cloud VMs boot UEFI is still to be checked.
 
 One image version pins the kernel, the container runtime and the Kubernetes minor
 version together. Upgrading Kubernetes means rolling out a new image.
@@ -148,14 +196,15 @@ at a time (or `maxUnavailable` at a time for workers):
      for it to be Ready, then delete the old one.
    - **InPlace**: the operator calls the node agent's `Upgrade`. The agent
      writes the inactive slot, then asks `crucible-init` for one of:
-     - **kexec** into the new UKI if the kernel changed. This skips
+     - **kexec** into the new slot's kernel if the kernel changed. This skips
        firmware and POST, so the reboot takes seconds.
      - **soft-reboot** if only userspace changed. `crucible-init` stops
        every service, switches root into the new slot and re-executes
        itself, without restarting the kernel.
      - **a full reboot** where kexec is unreliable, or when the pool says
        so.
-4. Wait for kubelet to be Ready and for the agent to mark the boot good.
+4. Wait for kubelet to be Ready and for the agent to commit the slot
+   (see [Booting without a bootloader](#booting-without-a-bootloader)).
 5. Uncordon and move on to the next node.
 
 A failed step stops the rollout and sets a condition on the NodePool or
@@ -504,6 +553,13 @@ leaked token from reaching any other cluster.
   with its own identity, use that. Otherwise the CA could be generated on
   the first node and copied to the others over kubeadm's
   `--upload-certs`, which is time-limited.
+- **Secure Boot keys.** Whether nodes trust crucible's own keys, enrolled
+  in the firmware (possible on bare metal, and on clouds that allow custom
+  UEFI keys), or a Microsoft-signed shim, which brings shim's review
+  process. Either way the kernel, and `crucible-boot` if it's ever built,
+  is signed with crucible's key.
+- **Firmware and `BootNext`.** Which hardware honours `BootNext` and
+  `BootOrder` reliably, and whether any target needs `crucible-boot`.
 - **Image distribution.** Where to publish images, how to sign them, and
   whether each provider imports them as cloud images (Hetzner snapshots) or
   boots them some other way (iPXE on bare metal).
