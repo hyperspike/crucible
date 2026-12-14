@@ -52,6 +52,7 @@ agent and the operator logic, which is what this document describes.
 | Talos | One declarative config document per node | A machine config rendered from the Cluster or NodePool and delivered as user-data |
 | Talos | Read-only root that the initramfs pivots into | A UKI with a dm-verity root that `crucible-init` switches into; only `/var` persists |
 | Talos | A/B images, rollback, kexec into new kernels | The agent writes the inactive slot; systemd-boot's boot counting; kexec from `crucible-init` |
+| Talos | systemd-udevd without systemd, built on musl | udevd supervised by `crucible-init` |
 | Talos | A machine CA separate from the Kubernetes CA (trustd) | Agent certificates signed by a machine CA, issued at join |
 | k3s | kine as the datastore | `datastore: Kine`, through kubeadm's external etcd support |
 | k3s | Joins pinned to the cluster CA | kubeadm bootstrap tokens with `caCertHashes`, short-lived and per pool |
@@ -74,8 +75,8 @@ At boot, `crucible-init` runs first from the initramfs (stage 1). It sets
 up the dm-verity root from the hash on the kernel command line, mounts it
 read-only and switches root into it, then runs again from the new root as
 PID 1 (stage 2; see [init](#init)). The root holds `crucible-init`, the node
-agent, `crucible-devd`, the container runtime, kubelet and kubeadm at fixed
-versions. Persistent state (`/var/lib/kubelet`, the runtime's state,
+agent, udevd, the storage tools, the container runtime, kubelet and kubeadm
+at fixed versions. Persistent state (`/var/lib/kubelet`, the runtime's state,
 `/var/lib/etcd`) lives on
 a separate partition. Everything else is either part of the image or is
 regenerated at boot.
@@ -187,8 +188,8 @@ so nothing that parses input from the network runs in it.
   - mount `/proc`, `/sys`, `/dev`, the cgroup v2 hierarchy and `/var`;
   - reap orphaned processes;
   - start and supervise a fixed list of services, compiled in rather than
-    read from unit files: `crucible-devd`, the node agent, the container
-    runtime and kubelet;
+    read from unit files: udevd, the node agent, the container runtime,
+    kubelet, and the storage daemons the machine config turns on;
   - put each service in its own cgroup, and delegate a subtree to the
     container runtime and kubelet;
   - keep each service's output in a ring buffer;
@@ -206,7 +207,8 @@ Without systemd:
   `systemd`.
 - Logs come from `crucible-init`'s ring buffer, streamed by the agent, not
   from journald.
-- Device events go to `crucible-devd`, not udev (see [Devices](#devices)).
+- Device events go to systemd-udevd, run on its own (see
+  [Devices and storage](#devices-and-storage)).
 - Networking and time sync are the agent's, not networkd's or timesyncd's.
 
 ## The node agent
@@ -238,80 +240,87 @@ from the Kubernetes CA, so a leaked kubelet credential can't call the
 agent, and the reverse. The agent gets its certificate at join time. Only
 the cluster's crucible-operator holds a client certificate.
 
-## Devices
+## Devices and storage
 
-Device events go to `crucible-devd`, a small Rust service. `crucible-init`
-starts it before the agent, because NIC drivers may be modules and the agent
-needs the network to fetch the machine config. It is a service of its own,
-not part of the agent, so that an agent restart never leaves a gap in device
-handling. Its input comes from the kernel, not the network.
+Self-managed nodes must support CSI drivers, multipath, LVM and Rook/Ceph.
+That decides how device events are handled.
 
-It:
+Those stacks don't just read udev's database. They ship udev rules that
+call back into their own tools:
 
-- listens on the kernel's uevent netlink socket;
-- at startup, writes `add` to every `/sys/**/uevent` file, so the kernel
-  replays an event for each device present at boot, and one code path
-  handles both boot and hotplug;
-- loads modules: it looks up a device's `MODALIAS` in `modules.alias`,
-  resolves dependencies from `modules.dep`, and calls `finit_module`
-  itself, so the image needs neither `modprobe` nor kmod;
-- creates the `/dev/disk/by-*` symlinks: `by-partuuid` and `by-partlabel`
-  from the GPT, `by-id` from sysfs (NVMe and SCSI serials, WWIDs), and
-  `by-uuid` and `by-label` from a small superblock reader for the
-  filesystems the image supports (ext4, xfs, vfat);
-- applies a small, compiled-in set of ownership and permission rules, such
-  as `/dev/kvm` for krun.
+- device-mapper's rules run `dmsetup udevcomplete` to release a semaphore
+  that LVM and `dmsetup` wait on. Without that handshake, LVM commands hang
+  or must run with udev sync turned off;
+- multipath's rules run `multipath -u` to claim a path device and set
+  `DM_MULTIPATH_DEVICE_PATH`, so other rules leave it alone. multipathd
+  listens to udev's processed events, not the kernel's raw ones;
+- the `ID_SERIAL`, `ID_WWN` and similar properties that CSI drivers,
+  multipath and Ceph identify disks by come from udev's built-in probes;
+- Rook's `ceph-volume` runs `udevadm`, LVM and `lsblk` in its container
+  against the host's `/run/udev`.
 
-It leaves to the kernel what the kernel already does: devtmpfs creates
-device nodes, and the kernel loads firmware from `/lib/firmware` itself.
-Network interfaces keep the kernel's names; the machine config names them
-by MAC address where that matters.
+A device manager of crucible's own would have to interpret udev rules and
+follow every upstream change to them, which is to say it would be udev. So
+the image runs **systemd-udevd**, on its own, supervised by
+`crucible-init`. systemd-udevd doesn't need systemd as PID 1. Talos does
+the same: it builds udevd from upstream systemd with `-Dlibc=musl` and
+`-Dlink-udev-shared=false`, keeps only `udevadm` (which `systemd-udevd`
+links to), prunes the desktop rules, and builds the hardware database when
+it builds the image. A Rust device manager can come back later, if ever,
+as a rules-compatible udev; it isn't on the plan.
 
-The risk is **compatibility with udev's consumers**. Some CSI node plugins
-run `udevadm` in their containers or read udev's database under `/run/udev`
-(lsblk reads it too). LVM, multipath and Rook/Ceph's `ceph-volume` depend
-on udev's events and database. `crucible-devd` can write the parts of
-`/run/udev/data` those tools read, and re-send processed events on udev's
-netlink group. How much of that it needs is settled by testing the storage
-drivers crucible targets (Hetzner's CSI driver, Rook/Ceph) before it is
-built.
+The image carries what these stacks need on the host:
 
-If that turns out to be too much to write, the fallback is to package
-**eudev** for the pools that need it, as a separate image variant, the way
-krun would be (see [Container runtime](#container-runtime)). eudev is C and
-links libkmod and libblkid dynamically, so it brings a dynamic loader back
-into that variant's root. It also has a small maintainer base. It's a
-fallback, not the plan.
+| For | On the host |
+| --- | --- |
+| Every CSI driver | udevd and its database, `/dev/disk/by-*` |
+| LVM; Rook OSDs in some layouts | lvm2, with udev sync and udev rules; dmeventd for thin pools and RAID |
+| Multipath | multipathd, its udev rules, `/etc/multipath.conf` |
+| iSCSI CSI drivers (Longhorn, democratic-csi, Trident and others) | iscsid and `iscsiadm`, and a per-node initiator name |
+| NVMe over Fabrics | nvme-cli and a per-node host NQN |
+| Rook/Ceph | the `rbd` and `ceph` kernel modules (`nbd` optional) |
+
+**Optional services.** iscsid, multipathd and dmeventd are on
+`crucible-init`'s fixed list of services, but start only when the machine
+config turns them on. The list stays in the image; the config only
+switches entries on and off.
+
+**`/etc` on a read-only root.** The initiator name and host NQN are unique
+to each node, and multipath's configuration is set per pool. At boot the
+agent builds `/etc` as a tmpfs from the image's defaults and the machine
+config, and keeps the per-node identities in `/var`, so they survive
+upgrades.
 
 ## Container runtime
 
-Status: under consideration. Nothing in this section is decided.
+Status: under consideration, apart from the libc, which the storage
+requirements settle.
 
-**A fully static root.** If every binary on the root is statically linked,
-the image has no shared libc, no `ld.so` and no `/lib`. There is no libc to
-patch separately, and nothing for `LD_PRELOAD` to hook.
+**The root's libc is shared musl.** A fully static root, with no shared
+libc at all, can't carry the storage stacks: multipath-tools loads its
+path checkers and prioritizers as shared libraries, and udevd, lvm2,
+open-iscsi and multipath link C libraries such as liburcu, libaio and
+json-c. Talos shows the whole set builds on musl, so the root has musl's
+shared libc rather than glibc. crucible's own binaries are still static:
 
-| Binary | Language | How it's static |
+| Binary | Language | Linking |
 | --- | --- | --- |
-| `crucible-init`, `crucible-agent`, `crucible-devd` | Rust | Built for `*-unknown-linux-musl` |
-| kubelet, kubeadm, CNI plugins | Go | Upstream builds with `CGO_ENABLED=0` |
-| CRI-O or containerd | Go | CRI-O's static release bundles (to confirm for the pinned version), or containerd's `containerd-static` release |
-| crun | C | crun's static releases, or built against musl |
-| `mount`, `mkfs.ext4`, `mkfs.xfs` | C | util-linux, e2fsprogs and xfsprogs built against musl |
+| `crucible-init`, `crucible-agent` | Rust | Static, built for `*-unknown-linux-musl` |
+| kubelet, kubeadm, CNI plugins | Go | Static: upstream builds with `CGO_ENABLED=0` |
+| CRI-O or containerd | Go | Static release builds where they exist |
+| lvm2 | C | Static, as Talos builds it |
+| udevd, multipath-tools, open-iscsi, crun | C | Dynamic, against musl |
 
-kexec, dm-verity and module loading need no binary at all: `crucible-init`
-calls `kexec_file_load`, the kernel sets up the verity root from
-`dm-mod.create=`, and `crucible-devd` calls `finit_module`. kubeadm's
-preflight checks look for host tools such as `nsenter`, `ip`, `iptables`,
-`ethtool` and `socat`. Most of those checks are warnings, and a CNI that
-runs entirely in containers needs few of the tools. The list should be
-pinned for each Kubernetes version.
+kexec and dm-verity need no binary: `crucible-init` calls
+`kexec_file_load`, and the kernel sets up the verity root from
+`dm-mod.create=`. kubeadm's preflight checks look for host tools such as
+`nsenter`, `ip`, `iptables`, `ethtool` and `socat`. Most of those checks
+are warnings, and a CNI that runs entirely in containers needs few of the
+tools. The list should be pinned for each Kubernetes version.
 
-The C binaries use musl, not static glibc, whose NSS and `dlopen` don't
-work when it's linked statically. The Rust binaries use mimalloc or
-jemalloc rather than musl's allocator, which is slow under heavy threading.
-A static binary can still run from `/var`, so `/var` is mounted `noexec`
-except for the runtime's snapshot directory.
+The Rust binaries use mimalloc or jemalloc rather than musl's allocator,
+which is slow under heavy threading. `/var` is mounted `noexec` except for
+the runtime's snapshot directory.
 
 **crun** as the OCI runtime, instead of runc. It starts containers faster
 and uses less memory, and it's built for cgroup v2, which suits
@@ -341,13 +350,13 @@ design. The lean is CRI-O.
 it runs each container in a KVM microVM. It needs `/dev/kvm`, which bare
 metal has and most cloud VMs don't without nested virtualization, so it's
 enabled per pool. crun loads libkrun and libkrunfw as shared libraries,
-which a static root can't do, so krun pools would use a separate image
-variant that adds a dynamic loader and those two libraries. libkrun's
+which the root's shared musl allows, so krun needs no image of its own.
+libkrun's
 documentation describes the guest and the VMM as one security context (to
 confirm against the current docs). crun-krun keeps the container's
 namespaces, cgroups and seccomp profile around the VMM, so krun adds a
-layer rather than replacing the container sandbox. A NodePool would select
-the variant and list `runtimeClasses: [krun]`. crucible-operator would then
+layer rather than replacing the container sandbox. A NodePool would list
+`runtimeClasses: [krun]`. crucible-operator would then
 create the `RuntimeClass` with a node selector, so krun pods only land on
 those pools. It isn't in the first version.
 
@@ -408,11 +417,12 @@ leaked token from reaching any other cluster.
   can reach.
 - **The agent API's schema.** Which calls the agent offers, which roles
   can call which of them, and how the API is versioned across images.
-- **udev compatibility.** How much of udev's database and event format
-  `crucible-devd` has to reproduce for the CSI drivers crucible targets,
-  and whether any pool needs the eudev variant instead.
+- **Storage daemons in containers or on the root.** Talos runs multipathd
+  and iscsid as extension services in containers. Supervising them
+  directly from `crucible-init` is simpler; running them in containers
+  keeps their libraries off the root.
 - **The container runtime.** CRI-O or containerd, crun, and whether krun
-  and image variants are worth their cost. See
+  is worth its cost. See
   [Container runtime](#container-runtime).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or a VIP on bare metal.
@@ -420,8 +430,10 @@ leaked token from reaching any other cluster.
 ## Phasing
 
 1. Build the image with mkosi, and write `crucible-init` (both stages and
-   the service supervisor), `crucible-devd` and the node agent, with only
-   first boot and kubeadm init and join. Test it against the Fake provider and local VMs.
+   the service supervisor) and the node agent, with only first boot and
+   kubeadm init and join. Its exit criteria include running Rook/Ceph, an
+   iSCSI CSI driver with multipath, and LVM thin provisioning on local
+   VMs. Test it against the Fake provider and local VMs.
 2. Add the `selfManaged` API, the bootstrap token issuer, and Replace
    rollouts.
 3. Add the agent's gRPC API and machine CA, then InPlace upgrades: slot

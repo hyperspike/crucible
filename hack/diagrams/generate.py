@@ -434,7 +434,8 @@ def self_managed_node():
     d.group("node", 20, 110, 840, 440, GIT, icons=["node"])
     agent = d.box("<b>crucible-agent</b> (Rust)<br>gRPC: machine config, kubeadm,<br>"
                   "slot writes, boot marking, logs", 40, 170, 300, 100, SEED)
-    devd = d.box("<b>crucible-devd</b><br>(Rust) uevents", 380, 190, 140, 60, SEED)
+    devd = d.box("<b>udevd</b>; iscsid,<br>multipathd, dmeventd", 380, 190, 140, 60,
+                 WORKLOAD)
     ctrd = d.box("<b>CRI-O</b> or<br><b>containerd</b>", 540, 190, 140, 60, WORKLOAD)
     kubelet = d.box("<b>kubelet</b><br>cgroupfs driver", 700, 190, 140, 60, WORKLOAD)
     init = d.box("<b>crucible-init</b> (PID 1, Rust)<br>mounts, reaps, supervises a fixed list "
