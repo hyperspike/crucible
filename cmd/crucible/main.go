@@ -91,7 +91,7 @@ func runBootstrap(ctx context.Context, args []string) error {
 		"write the hub's own resources, ready for git, here (default <cluster>.crucible.yaml)")
 	skipInstall := fs.Bool("skip-install", false, "create the cloud resources only; don't install crucible-operator")
 	tokenFile := fs.String("cluster-token-file", "",
-		"file holding the hub's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean, Linode)")
+		"file holding the hub's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean)")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
 	poll := fs.Duration("poll-interval", 15*time.Second, "how often to check a resource that isn't Ready")
 	_ = fs.Parse(args)
@@ -169,8 +169,7 @@ func runSeed(ctx context.Context, args []string) error {
 	agent := fs.String("agent", "/etc/crucible/agent.yaml", "argocd-agent install manifests")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
 	tokenFile := fs.String("cluster-token-file", "",
-		"file holding the new cluster's own API token, for a ProviderConfig that reads one from a Secret "+
-			"(DigitalOcean, Linode)")
+		"file holding the new cluster's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean)")
 	_ = fs.Parse(args)
 
 	token, err := readToken(*tokenFile)

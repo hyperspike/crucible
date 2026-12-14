@@ -32,7 +32,7 @@ type Options struct {
 	// ClusterToken is the API token the new cluster's crucible-operator
 	// will authenticate with, for a ProviderConfig whose
 	// credentials.source is Secret: clouds without workload identity
-	// (DigitalOcean, Linode). The installer writes it to the new cluster
+	// (DigitalOcean). The installer writes it to the new cluster
 	// as the Secret credentials.secretRef names. It should be a token for
 	// this cluster alone, never the one the seed runs with, so it can be
 	// revoked without breaking anything else.

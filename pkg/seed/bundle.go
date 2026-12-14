@@ -115,7 +115,7 @@ type Plan struct {
 
 	// Credentials is the Secret the new cluster's crucible-operator reads
 	// its API token from, when the ProviderConfig's credentials.source is
-	// Secret (DigitalOcean, Linode). Run fills it in from
+	// Secret (DigitalOcean). Run fills it in from
 	// Options.ClusterToken. It is not one of Objects, so it is never
 	// rendered for git.
 	Credentials *corev1.Secret

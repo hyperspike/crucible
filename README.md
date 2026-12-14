@@ -1,7 +1,7 @@
 # crucible
 
 crucible creates Kubernetes clusters on AWS, Google Cloud, Azure,
-DigitalOcean and Linode, then hands each cluster its own cloud resources to
+DigitalOcean, then hands each cluster its own cloud resources to
 manage.
 
 Every cloud resource a cluster needs (its network, control plane, system node

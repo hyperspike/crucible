@@ -60,12 +60,12 @@ seed closes that gap:
 - The alternative is an **instance from the crucible seed AMI**, which runs
   `crucible seed` and terminates. Launching an instance with a role needs
   `iam:PassRole`, which gives the hub that role's power, so prefer the
-  function wherever the cloud has one. DigitalOcean and Linode have no
-  functions to install a seed as, and their token scopes cover a whole
-  account: there the seed is an instance, and the token the hub launches it
-  with can change anything in that account. Each cluster still gets a
-  token of its own, which the seed writes into it, so one cluster's token
-  can be revoked without breaking the others.
+  function wherever the cloud has one. DigitalOcean has no functions to
+  install a seed as, and its token scopes cover a whole team: there the
+  seed is an instance, and the token the hub launches it with can change
+  anything in that team. Each cluster still gets a token of its own, which
+  the seed writes into it, so one cluster's token can be revoked without
+  breaking the others.
 - The seed returns only after the workload's agent has connected to the
   hub's principal. The hub then cleans the seed up and marks the `Seed`
   Complete.
@@ -145,6 +145,12 @@ Next:
   exist (`spec.aws.karpenter`, the `Karpenter` built-in policy).
 - [ ] Release: images, the operator's install manifests, and a pivot
   component that installs crucible-operator on the hub.
+
+Not supported:
+
+- **Linode.** Standard LKE clusters can't join a VPC; only LKE Enterprise
+  can, at a per-cluster fee, through a beta API. Linode comes back once
+  crucible can run self-hosted control planes, which don't need LKE.
 
 ## Open questions
 

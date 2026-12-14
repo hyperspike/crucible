@@ -5,7 +5,7 @@ import (
 )
 
 // ProviderName names a cloud that crucible can provision on.
-// +kubebuilder:validation:Enum=AWS;GCP;Azure;DigitalOcean;Linode;Fake
+// +kubebuilder:validation:Enum=AWS;GCP;Azure;DigitalOcean;Fake
 type ProviderName string
 
 const (
@@ -13,7 +13,6 @@ const (
 	ProviderGCP          ProviderName = "GCP"
 	ProviderAzure        ProviderName = "Azure"
 	ProviderDigitalOcean ProviderName = "DigitalOcean"
-	ProviderLinode       ProviderName = "Linode"
 	// ProviderFake is an in-memory provider for tests and dry runs. It
 	// never calls a cloud.
 	ProviderFake ProviderName = "Fake"

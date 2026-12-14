@@ -68,4 +68,3 @@ SDK's interfaces (or a local emulator), covering adoption by tag and every
 | GCP | yes | yes | yes | yes | not yet |
 | Azure | yes | yes | yes | yes | not yet |
 | DigitalOcean | yes | yes | yes | n/a | not yet |
-| Linode | | | | n/a | |

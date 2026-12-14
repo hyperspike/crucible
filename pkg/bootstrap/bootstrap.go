@@ -36,7 +36,7 @@ type Options struct {
 	// Timeout bounds the wait for each resource. Default 30m.
 	Timeout time.Duration
 	// ClusterToken is the hub's own API token, for a ProviderConfig whose
-	// credentials.source is Secret (DigitalOcean, Linode). It is written
+	// credentials.source is Secret (DigitalOcean). It is written
 	// to the hub as that Secret. Use a token made for the hub alone, not
 	// the one Hub itself runs with.
 	ClusterToken string

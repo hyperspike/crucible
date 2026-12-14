@@ -142,7 +142,6 @@ spec:
                 - GCP
                 - Azure
                 - DigitalOcean
-                - Linode
                 - Fake
                 type: string
               region:
@@ -161,10 +160,10 @@ spec:
               rule: self.provider != 'GCP' || has(self.gcp)
             - message: azure is required for provider Azure
               rule: self.provider != 'Azure' || has(self.azure)
-            - message: 'DigitalOcean and Linode have no workload identity: set credentials.source
+            - message: 'DigitalOcean has no workload identity: set credentials.source
                 to Secret'
-              rule: '!(self.provider in [''DigitalOcean'', ''Linode'']) || (has(self.credentials)
-                && self.credentials.source != ''WorkloadIdentity'')'
+              rule: self.provider != 'DigitalOcean' || (has(self.credentials) && self.credentials.source
+                != 'WorkloadIdentity')
           status:
             description: status defines the observed state of ProviderConfig
             properties:
