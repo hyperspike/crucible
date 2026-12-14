@@ -383,18 +383,78 @@ enough to maintain if ever needed, and the CRI and OCI runtime spec are
 standard interfaces, so switching to containerd later changes the image
 and kubelet's runtime endpoint, not the design.
 
-**krun** as an optional RuntimeClass. krun is crun built with libkrun, and
-it runs each container in a KVM microVM. It needs `/dev/kvm`, which bare
-metal has and most cloud VMs don't without nested virtualization, so it's
-enabled per pool. crun loads libkrun and libkrunfw as shared libraries,
-which the root's shared musl allows, so krun needs no image of its own.
-libkrun's documentation describes the guest and the VMM as one security context (to
-confirm against the current docs). crun-krun keeps the container's
-namespaces, cgroups and seccomp profile around the VMM, so krun adds a
-layer rather than replacing the container sandbox. A NodePool would list
-`runtimeClasses: [krun]`, and crucible-operator would then create the
-`RuntimeClass` with a node selector, so krun pods only land on those
-pools. It isn't in the first version.
+**krun** as an optional RuntimeClass, for sandboxing untrusted code such
+as AI agents' (see [Agent sandboxing](#agent-sandboxing)). krun is crun
+built with libkrun, and it runs each container in a KVM microVM. crun
+loads libkrun and libkrunfw as shared libraries, which the root's shared
+musl allows, so krun needs no image of its own.
+
+## Agent sandboxing
+
+Status: under consideration.
+
+Code that an AI agent writes and runs is untrusted. A plain container
+shares the host kernel, so one kernel exploit escapes it. Agent platforms
+isolate that code with a VM or a user-space kernel instead. crucible can
+offer **krun** for this, as a RuntimeClass on pools that support it.
+
+**Why krun.** Code in a krun guest has to escape three layers to reach the
+host: the guest kernel, the VMM (libkrun, written in Rust), and the
+container sandbox (namespaces, cgroups and seccomp) that crun still sets
+up around the VMM. Each container gets its own microVM, with few devices
+and a quick boot, and libkrun names AI agent sandboxes among its use
+cases. It also costs crucible little: CRI-O runs krun as a runtime
+handler, and crun is already the OCI runtime.
+
+**The VM boundary isn't the whole sandbox.** libkrun's security model says
+the VMM acts as a proxy for the guest: anything the VMM can reach on the
+host, the guest can reach through it. In crun-krun the VMM runs inside the
+pod's namespaces, so the guest gets the pod's reach, and sandbox pods have
+to be locked down as tightly as the code they run is distrusted:
+
+- **NetworkPolicy on every sandbox pod.** TSI, krun's default networking,
+  proxies the guest's sockets through the pod's network namespace.
+- **No hostPath volumes.** virtio-fs exposes what the container can see.
+- **No host Unix sockets in view.** TSI can forward the guest's `AF_UNIX`
+  connections to sockets the VMM can see.
+
+crucible-operator enforces these on krun pools with an admission policy,
+rather than trusting each workload to get them right.
+
+**Limits:**
+
+- It needs `/dev/kvm`. Bare metal and dedicated servers have it; most cloud
+  VMs don't without nested virtualization. Sandboxes run on the pools that
+  have it.
+- With TSI, the guest can't listen on UDP sockets.
+- Each container is its own VM, so sidecars in a pod don't share a kernel.
+- There's no CUDA, so sandboxes that need a GPU can't use it.
+- Its main user is Podman, not Kubernetes.
+
+**Orchestration.** The Kubernetes [Agent
+Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) project
+(`Sandbox`, `SandboxTemplate`, `SandboxClaim`, `SandboxWarmPool`) manages
+sandboxes and warm pools, and leaves isolation to whatever runtime a
+`RuntimeClass` names. crucible doesn't need an API of its own for
+sandboxes: it provides the krun RuntimeClass on the right pools, and Agent
+Sandbox's templates select it. Agent Sandbox documents gVisor and Kata,
+not krun, so the combination needs testing.
+
+**Alternatives:**
+
+| | krun | Kata Containers | gVisor |
+| --- | --- | --- | --- |
+| Isolation | microVM, inside the container sandbox | Full VM (QEMU, Cloud Hypervisor or Firecracker) | A kernel in user space |
+| Needs KVM | Yes | Yes | No |
+| Overhead | Low | Higher | Low memory; slower I/O and system calls |
+| Governance | Led by Red Hat | OpenInfra Foundation, several vendors | Led by Google |
+| Agent Sandbox | Untested | Documented | The default |
+
+Kata is the fallback if krun's Kubernetes integration falls short: it's
+the most vendor-neutral of the three, but heavier. gVisor is the only one
+that works on cloud VMs without KVM. It would be worth taking on only if
+agent sandboxes are needed on cloud pools, since it's another project led
+by a single vendor.
 
 ## API sketch
 
@@ -417,6 +477,7 @@ spec:
 kind: NodePool
 spec:
   image: crucible-node-1.35.2-r3   # defaults to the Cluster's
+  runtimeClasses: [krun]    # RuntimeClasses this pool offers; needs /dev/kvm
   rollout:
     strategy: InPlace       # Replace | InPlace
     reboot: Kexec           # Kexec | Full
@@ -460,8 +521,9 @@ leaked token from reaching any other cluster.
   and iscsid as extension services in containers. Supervising them
   directly from `crucible-init` is simpler; running them in containers
   keeps their libraries off the root.
-- **krun.** Whether it's worth its cost, and which pools offer it. See
-  [Container runtime](#container-runtime).
+- **krun for agent sandboxes.** Whether it holds up on Kubernetes, which
+  pools offer it, and whether Kata or gVisor is needed alongside it. See
+  [Agent sandboxing](#agent-sandboxing).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or a VIP on bare metal.
 
@@ -469,9 +531,9 @@ leaked token from reaching any other cluster.
 
 1. Build the image with mkosi, and write `crucible-init` (both stages and
    the service supervisor) and the node agent, with only first boot and
-   kubeadm init and join. Its exit criteria include running Rook/Ceph, an
-   iSCSI CSI driver with multipath, and LVM thin provisioning on local
-   VMs. Test it against the Fake provider and local VMs.
+   kubeadm init and join. Test it against the Fake provider and local VMs.
+   Its exit criteria include running Rook/Ceph, an iSCSI CSI driver with
+   multipath, and LVM thin provisioning.
 2. Add the `selfManaged` API, the bootstrap token issuer, and Replace
    rollouts.
 3. Add the agent's gRPC API and machine CA, then InPlace upgrades: slot
@@ -479,3 +541,6 @@ leaked token from reaching any other cluster.
    assessment.
 4. Add Hetzner as the first real provider, once someone asks for it.
 5. Add Kine and bare metal.
+6. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
+   port-forward through CRI-O, Agent Sandbox warm pools and how fast they
+   start, and the admission policy. Choose krun or Kata on the results.
