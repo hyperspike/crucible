@@ -293,8 +293,7 @@ upgrades.
 
 ## Container runtime
 
-Status: under consideration, apart from the libc, which the storage
-requirements settle.
+Decided: shared musl, CRI-O and crun. Still under consideration: krun.
 
 **The root's libc is shared musl.** A fully static root, with no shared
 libc at all, can't carry the storage stacks: multipath-tools loads its
@@ -307,7 +306,7 @@ shared libc rather than glibc. crucible's own binaries are still static:
 | --- | --- | --- |
 | `crucible-init`, `crucible-agent` | Rust | Static, built for `*-unknown-linux-musl` |
 | kubelet, kubeadm, CNI plugins | Go | Static: upstream builds with `CGO_ENABLED=0` |
-| CRI-O or containerd | Go | Static release builds where they exist |
+| CRI-O | Go | Static release bundles (to confirm for the pinned version) |
 | lvm2 | C | Static, as Talos builds it |
 | udevd, multipath-tools, open-iscsi, crun | C | Dynamic, against musl |
 
@@ -350,43 +349,52 @@ What musl means for the tools on the root:
   that run the host's own tools through `nsenter`, as most iSCSI drivers do
   with `iscsiadm`, work.
 
-**crun** as the OCI runtime, instead of runc. It starts containers faster
-and uses less memory, and it's built for cgroup v2, which suits
-`cgroupfs`. It would be built without systemd support. It's GPLv2+, so
+**The OCI runtime is crun**, not runc. It starts containers faster and
+uses less memory, and it's built for cgroup v2, which suits `cgroupfs`.
+It's built without systemd support. It's GPLv2+, so
 the image offers its source, as it already must for the kernel. youki, an
 OCI runtime in Rust (a CNCF sandbox project), is one to look at again as it
 matures.
 
-**CRI-O or containerd:**
+**The CRI runtime is CRI-O**, not containerd:
 
-- **CRI-O** implements only the CRI, so there's less on the node. Its minor
-  versions follow Kubernetes', which fits an image that pins the Kubernetes
-  minor. crun is its default runtime. Its pod monitor, conmon-rs, is
-  written in Rust. Its drop-in config files are easy for the agent to
-  render.
-- **containerd** is what EKS, GKE and AKS run. It has more extensions,
-  such as the lazy-pulling snapshotters stargz, nydus and SOCI, and more
-  vendors behind it.
+- It implements only the CRI, so there's less on the node.
+- Its minor versions follow Kubernetes', which fits an image that pins the
+  Kubernetes minor.
+- crun is its default runtime, and krun is a first-class runtime handler.
+- It checks image signatures at pull time natively (`policy.json` and
+  sigstore).
+- It does lazy pulling through containers/storage: `zstd:chunked` partial
+  pulls, and eStargz through an additional layer store.
+- It supports NRI.
+- Its pod monitor, conmon-rs, is written in Rust, and its drop-in config
+  files are easy for the agent to render.
 
-CRI-O, crun, conmon-rs and libkrun all come largely from one vendor's
-`containers` organization. That's a risk to record, not a blocker: CRI-O is
-a graduated CNCF project, and the CRI is a standard interface, so switching
-runtimes later changes the image and kubelet's runtime endpoint, not the
-design. The lean is CRI-O.
+containerd's plugins mostly have CRI-O equivalents. What CRI-O doesn't
+have is the devmapper snapshotter, which only Kata and Firecracker need,
+and the nydus and SOCI lazy-pulling snapshotters. What containerd has
+that CRI-O doesn't is wider use (EKS, GKE and AKS run it) and more
+vendors behind it.
+
+That is the risk taken on: CRI-O, crun, conmon-rs and libkrun all come
+largely from one vendor's `containers` organization. It's recorded, not a
+blocker. CRI-O is a graduated CNCF project, crun and conmon-rs are small
+enough to maintain if ever needed, and the CRI and OCI runtime spec are
+standard interfaces, so switching to containerd later changes the image
+and kubelet's runtime endpoint, not the design.
 
 **krun** as an optional RuntimeClass. krun is crun built with libkrun, and
 it runs each container in a KVM microVM. It needs `/dev/kvm`, which bare
 metal has and most cloud VMs don't without nested virtualization, so it's
 enabled per pool. crun loads libkrun and libkrunfw as shared libraries,
 which the root's shared musl allows, so krun needs no image of its own.
-libkrun's
-documentation describes the guest and the VMM as one security context (to
+libkrun's documentation describes the guest and the VMM as one security context (to
 confirm against the current docs). crun-krun keeps the container's
 namespaces, cgroups and seccomp profile around the VMM, so krun adds a
 layer rather than replacing the container sandbox. A NodePool would list
-`runtimeClasses: [krun]`. crucible-operator would then
-create the `RuntimeClass` with a node selector, so krun pods only land on
-those pools. It isn't in the first version.
+`runtimeClasses: [krun]`, and crucible-operator would then create the
+`RuntimeClass` with a node selector, so krun pods only land on those
+pools. It isn't in the first version.
 
 ## API sketch
 
@@ -452,8 +460,7 @@ leaked token from reaching any other cluster.
   and iscsid as extension services in containers. Supervising them
   directly from `crucible-init` is simpler; running them in containers
   keeps their libraries off the root.
-- **The container runtime.** CRI-O or containerd, crun, and whether krun
-  is worth its cost. See
+- **krun.** Whether it's worth its cost, and which pools offer it. See
   [Container runtime](#container-runtime).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or a VIP on bare metal.
