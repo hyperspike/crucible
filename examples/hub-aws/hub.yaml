@@ -1,6 +1,8 @@
 # A hub on EKS. Bootstrap it once from outside:
 #
-#   crucible bootstrap -f examples/hub-aws --cluster hub --operator dist/install.yaml
+#   make seed-manifests
+#   crucible bootstrap -f examples/hub-aws --cluster hub \
+#     --operator dist/seed/install.yaml --addons dist/seed/addons
 #
 # then commit this file to the hub's infra repo, so Argo CD (installed by
 # pivot) owns it and the hub's crucible-operator reconciles it from then on.
@@ -92,3 +94,22 @@ spec:
   aws:
     builtinPolicies:
       - Karpenter
+---
+# cilium-operator, which gives pods addresses from the VPC: the seed
+# installs Cilium in ENI mode as the cluster's CNI.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: cilium-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  serviceAccount:
+    namespace: kube-system
+    name: cilium-operator
+  aws:
+    builtinPolicies:
+      - CiliumENI

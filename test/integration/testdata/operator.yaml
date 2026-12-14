@@ -1,0 +1,25 @@
+# crucible-operator, less its CRDs, which the test prepends from
+# config/crd/bases.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: crucible-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: crucible-controller-manager
+  namespace: crucible-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: crucible-controller-manager
+  namespace: crucible-system
+spec:
+  selector: {matchLabels: {app: crucible-operator}}
+  template:
+    metadata: {labels: {app: crucible-operator}}
+    spec:
+      serviceAccountName: crucible-controller-manager
+      containers: [{name: manager, image: crucible-operator}]

@@ -10,6 +10,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -23,6 +24,7 @@ import (
 	cruciblev1alpha1 "hyperspike.io/crucible/api/v1alpha1"
 	_ "hyperspike.io/crucible/pkg/provider/fake"
 	"hyperspike.io/crucible/pkg/seed"
+	"hyperspike.io/crucible/pkg/seed/seedtest"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -35,6 +37,8 @@ var (
 	testEnv   *envtest.Environment
 	cfg       *rest.Config
 	k8sClient client.Client
+	// seedKey is the in-process seed's key; Seeds name its public key.
+	seedKey *seed.SeedKey
 )
 
 func TestControllers(t *testing.T) {
@@ -77,12 +81,18 @@ var _ = BeforeSuite(func() {
 	// The manager runs every crucible controller against the fake cloud,
 	// polling fast so specs finish quickly.
 	seed.DefaultLocal.Options.PollInterval = 10 * time.Millisecond
+	seedKey, err = seed.GenerateSeedKey()
+	Expect(err).NotTo(HaveOccurred())
+	seed.DefaultLocal.Options.SeedKey = seedKey
+	// The hub's argocd-agent CA, where Setup looks for it by default.
+	Expect(k8sClient.Create(ctx, &corev1.Namespace{Name: DefaultAgentCA.Namespace})).To(Succeed())
+	Expect(k8sClient.Create(ctx, seedtest.CA(GinkgoT(), DefaultAgentCA.Namespace, DefaultAgentCA.Name))).To(Succeed())
 	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
 		Scheme:  scheme.Scheme,
 		Metrics: metricsserver.Options{BindAddress: "0"},
 	})
 	Expect(err).NotTo(HaveOccurred())
-	Expect(Setup(mgr, 100*time.Millisecond)).To(Succeed())
+	Expect(Setup(mgr, Options{Poll: 100 * time.Millisecond})).To(Succeed())
 	go func() {
 		defer GinkgoRecover()
 		Expect(mgr.Start(ctx)).To(Succeed())

@@ -116,10 +116,26 @@ func (r *ProviderConfigReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Complete(r)
 }
 
-// Setup registers every crucible controller with mgr. poll is how soon a
-// resource that isn't Ready is looked at again; 0 means
-// DefaultPollInterval.
-func Setup(mgr ctrl.Manager, poll time.Duration) error {
+// DefaultAgentCA is where a hub keeps its argocd-agent CA: the Secret
+// `argocd-agentctl pki init` makes.
+var DefaultAgentCA = types.NamespacedName{Namespace: "argocd", Name: "argocd-agent-ca"}
+
+// Options tune Setup.
+type Options struct {
+	// Poll is how soon a resource that isn't Ready is looked at again; 0
+	// means DefaultPollInterval.
+	Poll time.Duration
+	// AgentCA is the hub's argocd-agent CA; empty means DefaultAgentCA.
+	AgentCA types.NamespacedName
+}
+
+// Setup registers every crucible controller with mgr.
+func Setup(mgr ctrl.Manager, opts Options) error {
+	poll := opts.Poll
+	agentCA := opts.AgentCA
+	if agentCA.Name == "" {
+		agentCA = DefaultAgentCA
+	}
 	c := mgr.GetClient()
 	p := &Providers{Client: c, Reader: mgr.GetAPIReader()}
 	if err := (&ProviderConfigReconciler{Client: c, Providers: p}).SetupWithManager(mgr); err != nil {
@@ -137,7 +153,7 @@ func Setup(mgr ctrl.Manager, poll time.Duration) error {
 	if err := withPoll(IdentityReconciler(c, p), poll).SetupWithManager(mgr); err != nil {
 		return err
 	}
-	return (&SeedReconciler{Client: c, Providers: p, PollInterval: poll}).SetupWithManager(mgr)
+	return (&SeedReconciler{Client: c, Providers: p, PollInterval: poll, AgentCA: agentCA}).SetupWithManager(mgr)
 }
 
 func withPoll[T v1alpha1.Managed](r *ManagedReconciler[T], poll time.Duration) *ManagedReconciler[T] {

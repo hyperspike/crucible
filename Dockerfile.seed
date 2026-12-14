@@ -1,6 +1,6 @@
-# The seed image: the crucible CLI, with crucible-operator's and
-# argocd-agent's install manifests at the paths `crucible seed` reads by
-# default. One image serves every seed function; on AWS it is the Lambda
+# The seed image: the crucible CLI, with what it installs at the paths
+# `crucible seed` reads by default: crucible-operator's install manifests,
+# argocd-agent's for each agent mode, and each provider's add-ons. One image serves every seed function; on AWS it is the Lambda
 # function's container image, on GCP the Cloud Run job's, on Azure the
 # Container Apps job's.
 #
@@ -9,7 +9,9 @@
 #
 #   docker build -f Dockerfile.seed --build-context manifests=<dir> .
 #
-# where <dir> holds install.yaml and agent.yaml. `make seed-image` does this.
+# where <dir> is what hack/seed-manifests.sh writes: install.yaml,
+# agent-autonomous.yaml, agent-managed.yaml and addons/. `make seed-image`
+# does both.
 ARG BASE_IMAGE=golang:1.27
 FROM ${BASE_IMAGE} AS builder
 ARG TARGETOS
@@ -26,7 +28,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
 
 FROM gcr.io/distroless/static:nonroot
 COPY --from=builder /workspace/crucible /crucible
-COPY --from=manifests install.yaml agent.yaml /etc/crucible/
+COPY --from=manifests . /etc/crucible/
 USER 65532:65532
 
 ENTRYPOINT ["/crucible", "seed"]

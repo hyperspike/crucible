@@ -1,0 +1,8 @@
+# Karpenter, for a Cluster with spec.aws.karpenter. Its controller's
+# permissions come from an Identity with the Karpenter built-in policy,
+# bound to kube-system/karpenter.
+settings:
+  clusterName: ${CRUCIBLE_CLUSTER_NAME}
+  interruptionQueue: ${CRUCIBLE_KARPENTER_INTERRUPTION_QUEUE}
+serviceAccount:
+  name: karpenter

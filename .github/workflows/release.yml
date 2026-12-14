@@ -1,0 +1,75 @@
+name: Release
+
+# A tag v* publishes a release:
+#   - ghcr.io/<owner>/crucible        crucible-operator
+#   - ghcr.io/<owner>/crucible-seed   the seed image (the CLI and what it installs)
+#   - a GitHub release with install.yaml (crucible-operator for that image),
+#     the seed's manifests, and the crucible CLI for Linux and macOS.
+#
+# The seed image is published to GHCR; Lambda only runs images from ECR in
+# the function's own account, so copy it there before `crucible account
+# init` (see docs/aws.md).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  release:
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Image names
+        run: |
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          echo "IMG=ghcr.io/$owner/crucible:$VERSION" >>"$GITHUB_ENV"
+          echo "SEED_IMG=ghcr.io/$owner/crucible-seed:$VERSION" >>"$GITHUB_ENV"
+
+      - name: Log in to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: crucible-operator image
+        run: |
+          docker buildx create --use
+          docker buildx build --push --platform linux/amd64,linux/arm64 -t "$IMG" .
+
+      - name: Seed manifests and image
+        run: |
+          make seed-manifests IMG="$IMG" SEED_MANIFESTS=dist/seed
+          docker buildx build --push --platform linux/amd64,linux/arm64 -f Dockerfile.seed \
+            --build-arg VERSION="$VERSION" --build-context manifests=dist/seed -t "$SEED_IMG" .
+
+      - name: CLI
+        run: |
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            os=${target%/*} arch=${target#*/}
+            CGO_ENABLED=0 GOOS=$os GOARCH=$arch go build -ldflags "-X main.version=$VERSION" \
+              -o "dist/crucible-$os-$arch" ./cmd/crucible
+          done
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cp dist/seed/install.yaml dist/install.yaml
+          tar -C dist -czf dist/seed-manifests.tar.gz seed
+          gh release create "$VERSION" --verify-tag --generate-notes \
+            dist/install.yaml dist/seed-manifests.tar.gz dist/crucible-*

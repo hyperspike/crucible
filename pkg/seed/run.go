@@ -37,7 +37,13 @@ type Options struct {
 	// this cluster alone, never the one the seed runs with, so it can be
 	// revoked without breaking anything else.
 	ClusterToken string
-	Log          logr.Logger
+	// SeedKey opens what the hub sealed to the seed: the agent's private
+	// key. It comes from $CRUCIBLE_SEED_KEY.
+	SeedKey *SeedKey
+	// Agent is the payload's argocd-agent credentials, for a Workload
+	// cluster. Payload.RunOptions opens them.
+	Agent *AgentCredentials
+	Log   logr.Logger
 }
 
 // Result is what Run made.
@@ -63,6 +69,12 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 	if plan.Credentials, err = clusterCredentials(plan.ProviderConfig, opts.ClusterToken); err != nil {
 		return nil, err
 	}
+	// Checked before anything is created too: a Workload cluster whose
+	// agent can't reach the hub never gets its resources from git.
+	if plan.Cluster.Spec.Role == v1alpha1.RoleWorkload && opts.Installer != nil && opts.Agent == nil {
+		return nil, fmt.Errorf("cluster %s is a Workload cluster, but the seed has no credentials for its argocd-agent", name)
+	}
+	plan.Agent = opts.Agent
 	if opts.PollInterval == 0 {
 		opts.PollInterval = 15 * time.Second
 	}
@@ -132,7 +144,7 @@ func clusterCredentials(pc *v1alpha1.ProviderConfig, token string) (*corev1.Secr
 			pc.Name, ref.Namespace, ref.Name)
 	}
 	return &corev1.Secret{
-		APIVersion: "v1", Kind: "Secret",
+		APIVersion: "v1", Kind: kindSecret,
 		Namespace: ref.Namespace, Name: ref.Name,
 		Type: corev1.SecretTypeOpaque,
 		Data: map[string][]byte{ref.Key: []byte(token)},

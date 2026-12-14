@@ -132,6 +132,18 @@ spec:
                 required:
                 - name
                 type: object
+              publicKey:
+                description: |-
+                  publicKey is the seed's public key, as `crucible account init` or
+                  `crucible keygen` prints it (crucible-seed-public-1:...). The hub
+                  seals the private key of the workload's argocd-agent client
+                  certificate to it, so the key never crosses the cloud's invoke API
+                  in the clear: only the seed, which holds the matching private key,
+                  can open it. It is required for method Function. Without it, as on
+                  a DigitalOcean seed Droplet, whose user data the hub's own token can
+                  read anyway, the key is passed as it is.
+                pattern: ^crucible-seed-public-1:[A-Za-z0-9_-]+$
+                type: string
             required:
             - cluster
             - manifests
@@ -142,6 +154,8 @@ spec:
               rule: self.method != 'Function' || has(self.function)
             - message: image is required for method Instance
               rule: self.method != 'Instance' || has(self.image)
+            - message: publicKey is required for method Function
+              rule: self.method != 'Function' || has(self.publicKey)
           status:
             description: status defines the observed state of Seed
             properties:

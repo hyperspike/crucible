@@ -30,8 +30,14 @@ in git. See [DigitalOcean](digitalocean.md#credentials).
 ## 2. Bootstrap
 
 ```sh
-crucible bootstrap -f hub/ --cluster hub --operator dist/install.yaml
+make seed-manifests     # dist/seed: crucible-operator's manifests and the add-ons
+crucible bootstrap -f hub/ --cluster hub \
+  --operator dist/seed/install.yaml --addons dist/seed/addons
 ```
+
+`make seed-manifests` renders what crucible installs from pinned upstream
+charts, so it needs `helm` and network access. A release ships the same
+files, as `install.yaml` and `seed-manifests.tar.gz`.
 
 This:
 
@@ -40,10 +46,16 @@ This:
    minutes);
 2. writes `hub.kubeconfig` (or `--kubeconfig-out`), and the hub's own
    resources, ready for git, to `hub.crucible.yaml` (or `--manifests-out`);
-3. installs crucible-operator from `--operator`, writes the hub's token from
+3. applies the provider's add-ons from `--addons`: on EKS, which crucible
+   creates without add-ons, the CNI (Cilium), CoreDNS and the EKS Pod
+   Identity agent, and Karpenter if the Cluster has `aws.karpenter` (see
+   [AWS](aws.md#installing-what-eks-would-have));
+4. installs crucible-operator from `--operator`, writes the hub's token from
    `--cluster-token-file` if its ProviderConfig reads one from a Secret, and
    applies the hub's own resources to it, so the operator adopts what was
-   just created.
+   just created;
+5. waits, for up to `--wait` (15 minutes), for every Deployment it applied to
+   be Available. `--wait 0` skips this.
 
 It's safe to run again if it's interrupted: every step finds what an earlier
 run made by its tags.

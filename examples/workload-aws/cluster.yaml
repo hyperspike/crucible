@@ -95,3 +95,22 @@ spec:
     # crucible writes Karpenter's controller policy, scoped to this cluster.
     builtinPolicies:
       - Karpenter
+---
+# cilium-operator, which gives pods addresses from the VPC: the seed
+# installs Cilium in ENI mode as the cluster's CNI.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: cilium-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-use1
+  clusterRef:
+    name: prod-use1
+  serviceAccount:
+    namespace: kube-system
+    name: cilium-operator
+  aws:
+    builtinPolicies:
+      - CiliumENI

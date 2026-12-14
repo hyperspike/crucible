@@ -24,6 +24,10 @@ spec:
   # A Cloud Run job: its name in the ProviderConfig's region, or
   # projects/<project>/locations/<region>/jobs/<job>.
   function: crucible-seed
+  # The seed's public key, from `crucible keygen`; the job gets the private
+  # key in $CRUCIBLE_SEED_KEY. The hub seals the workload's argocd-agent
+  # key to it.
+  publicKey: crucible-seed-public-1:REPLACE_WITH_THE_KEY_KEYGEN_PRINTS
   manifests:
     name: prod-usc1-manifests
   cluster: prod-usc1

@@ -271,13 +271,13 @@ def workload_bootstrap():
     d.edge(seedctl, seed, "3. invoke with payload", exit=(1, 0.3), entry=(0, 0.5),
            points=[(480, 263), (480, 95)])
     d.edge(seed, cloud, "4. creates", exit=(0.8, 1), entry=(0.567, 0))
-    d.edge(seed, wop, "5. installs operator<br>+ agent, applies CRs", exit=(0.346, 1),
+    d.edge(seed, wop, "5. installs add-ons,<br>operator, agent, CRs", exit=(0.346, 1),
            entry=(0.696, 0))
     d.edge(agent, principal, "6. connects (outbound mTLS)", style=PULL, exit=(0.5, 1),
            entry=(1, 0.5), points=[(925, 400), (440, 400)])
     d.edge(wop, cloud, "7. adopts by tag,<br>reconciles itself", style=DASHED, exit=(0.98, 0),
            entry=(0, 0.5), points=[(785, 185)], label_at=-0.4)
-    d.note("8. The seed reports success once the agent has joined; the hub cleans the seed up "
+    d.note("8. The seed reports success once what it installed runs, the agent included; the hub cleans the seed up "
            "and marks the Seed Complete. From then on clusters/prod-use1/ reaches the workload "
            "through argocd-agent, and only the workload cluster can change its cloud resources.",
            20, 455, 1060, 50)

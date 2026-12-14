@@ -1,11 +1,15 @@
 // Command crucible bootstraps clusters and hands them over to themselves.
 //
 //	crucible bootstrap -f hub/ --cluster hub --operator dist/install.yaml
-//	crucible seed --payload payload.json --operator install.yaml --agent agent.yaml
+//	crucible seed --payload payload.json
+//	crucible account init aws --region us-east-1 --image <ecr-image> --hub-role <arn>
+//	crucible keygen --private-key-out seed.key
 //
 // bootstrap is run once, from outside, to create a hub. seed is the
 // entrypoint of a seed instance or function, which a hub launches in a
-// workload account to create a workload cluster.
+// workload account to create a workload cluster. account init installs
+// the seed function in a workload account; keygen makes a seed key for a
+// seed installed by hand.
 package main
 
 import (
@@ -25,6 +29,7 @@ import (
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
+	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
 	"hyperspike.io/crucible/pkg/provider/digitalocean"
 
@@ -44,6 +49,9 @@ Usage:
                                                              in a Cloud Run or Container Apps job, read
                                                              $CRUCIBLE_SEED_PAYLOAD; in a DigitalOcean seed
                                                              Droplet, --droplet reads its user data)
+  crucible account init <provider> [flags]                    install the seed function in a workload account
+  crucible keygen [flags]                                     make a seed key: the private key for the seed,
+                                                             the public key for its Seeds
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -64,6 +72,10 @@ func main() {
 		err = runBootstrap(ctx, os.Args[2:])
 	case "seed":
 		err = runSeed(ctx, os.Args[2:])
+	case "account":
+		err = runAccount(ctx, os.Args[2:])
+	case "keygen":
+		err = runKeygen(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	case "-h", "--help", "help":
@@ -91,6 +103,10 @@ func runBootstrap(ctx context.Context, args []string) error {
 	fs.Var(&files, "f", "file or directory of crucible resources (repeatable)")
 	cluster := fs.String("cluster", "", "name of the Hub Cluster to bootstrap")
 	operator := fs.String("operator", "", "crucible-operator install manifests (dist/install.yaml)")
+	addonsDir := fs.String("addons", "",
+		"directory of add-ons by provider (dist/seed/addons): what a cluster needs before crucible-operator runs, "+
+			"such as the CNI on EKS")
+	wait := fs.Duration("wait", 15*time.Minute, waitUsage)
 	out := fs.String("kubeconfig-out", "", "write the new cluster's kubeconfig here (default <cluster>.kubeconfig)")
 	manifestsOut := fs.String("manifests-out", "",
 		"write the hub's own resources, ready for git, here (default <cluster>.crucible.yaml)")
@@ -121,7 +137,11 @@ func runBootstrap(ctx context.Context, args []string) error {
 		if err != nil {
 			return err
 		}
-		opts.Installer = &seed.KubeInstaller{Operator: manifests}
+		addons, err := loadAddons(*addonsDir)
+		if err != nil {
+			return err
+		}
+		opts.Installer = &seed.KubeInstaller{Operator: manifests, Addons: addons, Wait: *wait}
 	}
 	log.Info("bootstrapping", "cluster", *cluster, "providers", provider.Registered())
 	res, err := bootstrap.Hub(ctx, data, *cluster, opts)
@@ -159,6 +179,8 @@ Next:
 	return nil
 }
 
+const waitUsage = "how long to wait for the Deployments installed to be Available; 0 doesn't wait"
+
 func orDefault(v, def string) string {
 	if v != "" {
 		return v
@@ -172,11 +194,18 @@ func runSeed(ctx context.Context, args []string) error {
 	payloadPath := fs.String("payload", "-",
 		"seed payload (JSON), or - for stdin; $"+seed.PayloadEnv+", when set, is read instead of stdin")
 	operator := fs.String("operator", "/etc/crucible/install.yaml", "crucible-operator install manifests")
-	agent := fs.String("agent", "/etc/crucible/agent.yaml", "argocd-agent install manifests")
+	autonomous := fs.String("agent-autonomous", "/etc/crucible/agent-autonomous.yaml",
+		"argocd-agent install manifests, for a cluster whose agent mode is Autonomous")
+	managed := fs.String("agent-managed", "/etc/crucible/agent-managed.yaml",
+		"argocd-agent install manifests, for a cluster whose agent mode is Managed")
+	addonsDir := fs.String("addons", "/etc/crucible/addons", "directory of add-ons by provider")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
+	wait := fs.Duration("wait", 15*time.Minute, waitUsage)
 	tokenFile := fs.String("cluster-token-file", "",
 		"file holding the new cluster's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean); "+
 			"a payload from a hub carries it instead")
+	keyFile := fs.String("seed-key-file", "",
+		"file holding the seed's private key, which opens the agent key the hub sealed to it; $"+seed.SeedKeyEnv+" otherwise")
 	droplet := fs.Bool("droplet", false,
 		"run as a DigitalOcean seed Droplet: read the token and payload from the Droplet's user data, "+
 			"and tag the Droplet with the outcome")
@@ -186,19 +215,32 @@ func runSeed(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
+	key, err := readSeedKey(*keyFile)
+	if err != nil {
+		return err
+	}
 	op, err := os.ReadFile(*operator)
 	if err != nil {
 		return err
 	}
-	ag, err := os.ReadFile(*agent)
+	agents := map[v1alpha1.AgentMode][]byte{}
+	for mode, path := range map[v1alpha1.AgentMode]string{
+		v1alpha1.AgentAutonomous: *autonomous, v1alpha1.AgentManaged: *managed,
+	} {
+		if agents[mode], err = os.ReadFile(path); err != nil {
+			return err
+		}
+	}
+	addons, err := loadAddons(*addonsDir)
 	if err != nil {
 		return err
 	}
 	opts := seed.Options{
 		Timeout:      *timeout,
 		Log:          log,
-		Installer:    &seed.KubeInstaller{Operator: op, Agent: ag},
+		Installer:    &seed.KubeInstaller{Operator: op, Agents: agents, Addons: addons, Wait: *wait},
 		ClusterToken: token,
+		SeedKey:      key,
 	}
 	if *droplet {
 		return (&digitalocean.SeedDroplet{}).Run(ctx, opts)
@@ -237,6 +279,32 @@ func runSeed(ctx context.Context, args []string) error {
 	}
 	_, err = seed.Run(ctx, bundle, p.Cluster, opts)
 	return err
+}
+
+// readSeedKey reads the seed's private key from a file, or else from
+// $CRUCIBLE_SEED_KEY. A seed without one can still open a payload whose
+// agent key isn't sealed.
+func readSeedKey(path string) (*seed.SeedKey, error) {
+	raw := os.Getenv(seed.SeedKeyEnv)
+	if path != "" {
+		b, err := os.ReadFile(path)
+		if err != nil {
+			return nil, err
+		}
+		raw = string(b)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return seed.ParseSeedKey(raw)
+}
+
+// loadAddons reads a directory of add-ons by provider; "" is none.
+func loadAddons(dir string) (map[v1alpha1.ProviderName][]seed.Addon, error) {
+	if dir == "" {
+		return nil, nil
+	}
+	return seed.LoadAddons(dir)
 }
 
 // readToken reads an API token from a file, or returns "" for no file.

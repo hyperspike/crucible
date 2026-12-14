@@ -6,9 +6,9 @@ to ServiceAccounts with EKS Pod Identity. Two choices shape it:
 
 - **No EKS add-ons.** Clusters are created with
   `bootstrapSelfManagedAddons: false`, and crucible never creates an add-on.
-  The CNI, CoreDNS, kube-proxy (or a replacement) and the EKS Pod Identity
-  agent are installed as ordinary manifests, so git owns them like
-  everything else.
+  The seed installs Cilium (which replaces kube-proxy), CoreDNS and the EKS
+  Pod Identity agent as ordinary manifests, so git can own them like
+  everything else. See [Installing what EKS would have](#installing-what-eks-would-have).
 - **Karpenter owns workload nodes.** A `NodePool` is a small managed node
   group for system pods. Everything else is Karpenter's, and crucible creates
   the AWS resources Karpenter needs.
@@ -89,46 +89,54 @@ down.
 
 On AWS a hub bootstraps a workload cluster by invoking a Lambda function
 installed in the workload account (`method: Function`). The function runs
-the seed image (`make seed-image`), which is `crucible seed` plus the
-crucible-operator and argocd-agent manifests it installs. Its role holds the
+the seed image (`make seed-image`), which is `crucible seed` plus what it
+installs: the add-ons, crucible-operator, and argocd-agent. Its role holds the
 rights to create the cluster. The hub's role can only invoke it.
 
 ### Installing it in a workload account
 
-`crucible account init` will do this; until then, by hand:
+Push the seed image to ECR in the workload account (Lambda only runs images
+from there), then, with the workload account's credentials:
 
-1. Push the seed image to ECR in the workload account. Lambda only runs
-   images from ECR.
-2. Create the function from the image, with:
-   - a **timeout of 900 seconds**, the maximum;
-   - **reserved concurrency of 1**, so a second invocation (one the hub
-     makes after it restarts, say) is throttled until the first finishes,
-     instead of racing it to create the same resources;
-   - an **execution role** that can create what the workload's resources
-     need: the same permissions `crucible bootstrap` uses for a hub (EC2,
-     EKS, IAM, SQS and EventBridge, for the resources in
-     [What crucible creates](#what-crucible-creates)). EKS gives this role
-     an admin access entry on the cluster it creates, which is how the seed
-     installs crucible-operator.
-3. Let the hub invoke it, with a resource policy naming the hub's
-   crucible-operator role (`crucible-<hub>-id-crucible-operator`, from the
-   hub's `crucible-operator` Identity):
+```sh
+crucible account init aws --region us-east-1 \
+  --image 222222222222.dkr.ecr.us-east-1.amazonaws.com/crucible-seed:v0.1.0 \
+  --hub-role arn:aws:iam::111111111111:role/crucible-hub-id-crucible-operator
+```
 
-   ```sh
-   aws lambda add-permission --function-name crucible-seed \
-     --statement-id crucible-hub --action lambda:InvokeFunction \
-     --principal arn:aws:iam::111111111111:role/crucible-hub-id-crucible-operator
-   ```
+It creates, or brings in line:
 
-   and allow the same in that role's own policy:
+- the role `crucible-seed`, which Lambda assumes, with
+  `AWSLambdaBasicExecutionRole` for logs and an inline policy for what the
+  seed creates (see [What crucible creates](#what-crucible-creates)): EC2
+  and EKS, IAM roles named `crucible-*` (and passing them), SQS queues and
+  EventBridge rules named `crucible-*`, and the EKS service-linked roles.
+  EKS gives this role an admin access entry on each cluster it creates,
+  which is how the seed installs crucible-operator;
+- the function `crucible-seed` from the image, with a **timeout of 900
+  seconds** (the maximum), **reserved concurrency of 1**, so that a second
+  invocation (one the hub makes after it restarts, say) is throttled until
+  the first finishes, instead of racing it, and the seed's private key in
+  `CRUCIBLE_SEED_KEY`;
+- a resource policy that lets the hub's role, and no one else, invoke it.
 
-   ```json
-   {
-     "Effect": "Allow",
-     "Action": "lambda:InvokeFunction",
-     "Resource": "arn:aws:lambda:us-east-1:222222222222:function:crucible-seed"
-   }
-   ```
+It prints the function's ARN, the seed's public key for each Seed's
+`publicKey`, and the statement the hub's role needs in the hub's own
+account:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "lambda:InvokeFunction",
+  "Resource": "arn:aws:lambda:us-east-1:222222222222:function:crucible-seed"
+}
+```
+
+Run it again to change the image, the memory (`--memory`) or the hub: it
+keeps the seed key, so existing Seeds keep working. It won't adopt a role
+or function of that name that it didn't make. Anyone who can read the
+function's configuration in the workload account can read the seed key.
+The hub's role can only invoke the function.
 
 ### On the hub
 
@@ -137,7 +145,8 @@ uses the hub's own identity (`WorkloadIdentity`, the default). The launcher
 doesn't check the credentials' account, because the hub's role lives in the
 hub's account; it checks that the function is in `spec.aws.accountID`
 instead. `spec.function` is the function's ARN, or its name in the
-ProviderConfig's region. See
+ProviderConfig's region, and `spec.publicKey` the key `account init`
+printed. See
 [`examples/workload-aws/seed.yaml`](../examples/workload-aws/seed.yaml).
 
 ### How a seed runs
@@ -161,20 +170,38 @@ two runs apart.
 A cluster made by crucible has no CNI, no CoreDNS and no kube-proxy. Its
 nodes join but stay `NotReady` until a CNI is running, so the system
 NodePool's node group can be Active while its nodes aren't Ready yet. The
-seed must apply these before crucible-operator:
+seed (and `crucible bootstrap`, with `--addons`) applies these add-ons
+before crucible-operator, in this order:
 
-1. A CNI: the Amazon VPC CNI chart, Cilium, or another. If it needs AWS
-   permissions (the VPC CNI does), give it an Identity, for instance with
-   `policyARNs: [arn:aws:iam::aws:policy/AmazonEKS_CNI_Policy]`. Node roles
-   don't carry CNI permissions.
-2. CoreDNS, and kube-proxy unless the CNI replaces it.
-3. The [EKS Pod Identity agent](https://github.com/aws/eks-pod-identity-agent),
-   a DaemonSet. Until it runs, no Identity's credentials reach a pod,
-   crucible-operator's included.
+1. The [EKS Pod Identity agent](https://github.com/aws/eks-pod-identity-agent),
+   a host-network DaemonSet. Until it runs, no Identity's credentials reach
+   a pod, cilium-operator's and crucible-operator's included.
+2. **Cilium**, in ENI IPAM mode and replacing kube-proxy. Pods get addresses
+   from the VPC, so the EKS control plane reaches webhooks without host
+   networking, and there's no kube-proxy whose version has to track the
+   control plane's. cilium-operator allocates the network interfaces, with
+   an Identity bound to `kube-system/cilium-operator` and the `CiliumENI`
+   built-in policy (see the examples).
+3. **CoreDNS**, as the Service `kube-system/kube-dns` at the tenth address of
+   the cluster's Service range (`status.serviceCIDR`), where kubelet points
+   pods.
+4. **Karpenter**, with a default EC2NodeClass and NodePool, when the Cluster
+   has `aws.karpenter` (see [Karpenter](#karpenter)).
+
+The add-ons are rendered from upstream charts by `make seed-manifests`
+([`hack/seed-manifests.sh`](../hack/seed-manifests.sh) pins their versions)
+with the values in [`config/addons/aws/`](../config/addons/aws/), and baked
+into the seed image under `/etc/crucible/addons/aws/`. What differs per
+cluster is a `${CRUCIBLE_*}` placeholder that the seed fills in from the
+cluster it just made: its name, region, API server host, DNS address,
+Karpenter's node role and queue. A placeholder the seed can't fill is an
+error, not an empty string. The seed applies them once; to own them from
+git afterwards, deliver the same charts and values with Argo CD.
 
 Node roles have `AmazonEKSWorkerNodePolicy` (which lets the agent exchange
 Pod Identity tokens), `AmazonEC2ContainerRegistryPullOnly` and
-`AmazonSSMManagedInstanceCore`.
+`AmazonSSMManagedInstanceCore`, and no CNI permissions: those are
+cilium-operator's.
 
 ## Karpenter
 
@@ -204,6 +231,12 @@ crucible then creates:
 
 Unsetting `spec.aws.karpenter` removes all of them. Instance profiles that
 Karpenter made for the node role are deleted with it.
+
+The seed then installs Karpenter itself: the chart, in `kube-system` with
+the ServiceAccount `karpenter`, set up from the Cluster's status, and an
+EC2NodeClass and NodePool called `default` (Amazon Linux 2023, on-demand,
+amd64 and arm64, up to 100 CPUs). Replace them from git as you like. What
+follows is what the seed sets, for when you write them yourself.
 
 Karpenter's controller gets its permissions from an Identity with the
 `Karpenter` built-in policy:
@@ -280,6 +313,8 @@ With `deletionPolicy: Delete`, resources are deleted in the order AWS needs:
 
 - `method: Instance`: an EC2 instance from a seed AMI. Only `Function` is
   supported.
+- Scoping the `CiliumENI` policy to the cluster's own instances: Cilium
+  doesn't tag what it makes in a way a condition could match.
 - One NAT gateway per zone. Today a Network has one, so losing its zone
   cuts the private subnets off from the internet.
 - Removing the seed's admin access entry after handover.

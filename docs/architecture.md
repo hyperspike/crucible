@@ -73,9 +73,12 @@ seed closes that gap:
   with can change anything in that team. Each cluster still gets a token of its own, which
   the seed writes into it, so one cluster's token can be revoked without
   breaking the others.
-- The seed returns only after the workload's agent has connected to the
-  hub's principal. The hub then cleans the seed up and marks the `Seed`
-  Complete.
+- The seed returns once everything it installed is running, the
+  workload's argocd-agent included, pointed at the hub's principal with a
+  certificate from the hub's CA. The hub then cleans the seed up and marks
+  the `Seed` Complete. The agent's private key crosses the cloud's invoke
+  API sealed to the seed's own key; see
+  [Agent credentials](workload-bootstrap.md#agent-credentials).
 
 Running a seed twice is safe: every step goes through `Ensure`, which adopts
 what an earlier run made.
@@ -144,22 +147,30 @@ Done:
   image with the payload and the cluster's own token in its user data, and
   deletes it once the seed has succeeded. See
   [DigitalOcean](digitalocean.md#the-seed-droplet).
+- Add-ons: the seed applies what a cluster needs before crucible-operator
+  can run. On EKS that is Cilium in ENI mode without kube-proxy, CoreDNS,
+  the EKS Pod Identity agent, and Karpenter for a Cluster with
+  `aws.karpenter`. See [AWS](aws.md#installing-what-eks-would-have).
+- Agent credentials: the hub issues each workload's argocd-agent a client
+  certificate from its argocd-agent CA and seals the key to the seed. The
+  seed points the agent at the hub and waits for it to run. See
+  [Agent credentials](workload-bootstrap.md#agent-credentials).
+- Packaging: `make seed-manifests` renders crucible-operator, argocd-agent
+  (with the Argo CD it drives) for each agent mode, and the add-ons from
+  pinned upstream versions, and the seed image carries them. A tag `v*`
+  publishes both images, `install.yaml`, the seed's manifests and the CLI.
+- `crucible account init aws`: the seed function, its role, its key, and
+  the hub's invoke-only permission. See
+  [AWS](aws.md#installing-it-in-a-workload-account).
 
 Next:
 
-- [ ] Installing what EKS add-ons would have: the seed applies a CNI,
-  CoreDNS and the EKS Pod Identity agent before crucible-operator, which
-  can't get credentials until the agent runs.
 - [ ] The AWS seed AMI, for `method: Instance`.
-- [ ] `crucible account init`: installing the seed function and its role in a
-  workload account, and the hub's invoke-only role.
-- [ ] Packaging crucible-operator's and argocd-agent's manifests into the seed
-  (today `crucible seed` reads them from files).
-- [ ] Karpenter: installing it on clusters whose provider supports it. On
-  AWS, its node role, interruption queue and controller policy already
-  exist (`spec.aws.karpenter`, the `Karpenter` built-in policy).
-- [ ] Release: images, the operator's install manifests, and a pivot
-  component that installs crucible-operator on the hub.
+- [ ] `crucible account init` for GCP and Azure. On AWS it's done.
+- [ ] Rotating the agent's client certificate before it expires, a year
+  after the seed.
+- [ ] A pivot component that installs crucible-operator on the hub, and
+  sets up the principal for crucible's agents.
 
 Not supported:
 
@@ -169,12 +180,6 @@ Not supported:
 
 ## Open questions
 
-- **Agent credentials.** The workload's argocd-agent needs an mTLS client
-  certificate from the hub's CA (pivot's `pivot-ca`). The seed payload passes
-  through the cloud's invoke API, so it shouldn't carry a private key.
-  Options: the seed generates a key and the hub signs a CSR it presents
-  (needs a reachable signing endpoint), or the hub writes a one-time
-  certificate to a secret store the seed's role can read.
 - **Agent mode.** `Cluster.spec.hub.mode` defaults to Autonomous, which keeps
   a compromised hub from changing workloads. Managed is simpler. This should
   be checked against argocd-agent's current upstream state before it is

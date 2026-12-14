@@ -4,12 +4,14 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"strings"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
 	_ "k8s.io/client-go/plugin/pkg/client/auth"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -72,6 +74,10 @@ func main() {
 	opts := zap.Options{
 		Development: true,
 	}
+	var agentCA string
+	flag.StringVar(&agentCA, "agent-ca-secret", controller.DefaultAgentCA.String(),
+		"On a hub, the namespace/name of the argocd-agent CA Secret "+
+			"that workload agents' client certificates are issued from.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -169,7 +175,13 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := controller.Setup(mgr, 0); err != nil {
+	caNamespace, caName, ok := strings.Cut(agentCA, "/")
+	if !ok || caNamespace == "" || caName == "" {
+		setupLog.Error(nil, "--agent-ca-secret must be namespace/name", "value", agentCA)
+		os.Exit(1)
+	}
+	setupOpts := controller.Options{AgentCA: types.NamespacedName{Namespace: caNamespace, Name: caName}}
+	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)
 	}

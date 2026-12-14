@@ -119,6 +119,11 @@ type Plan struct {
 	// Options.ClusterToken. It is not one of Objects, so it is never
 	// rendered for git.
 	Credentials *corev1.Secret
+
+	// Agent is what a Workload cluster's argocd-agent connects to the hub
+	// with. Run fills it in from the payload. Like Credentials, it is
+	// never rendered for git.
+	Agent *AgentCredentials
 }
 
 // Plan picks out the cluster called name and what it depends on. All of

@@ -44,6 +44,7 @@ const (
 // SeedSpec defines a one-shot bootstrap of a workload cluster.
 // +kubebuilder:validation:XValidation:rule="self.method != 'Function' || has(self.function)",message="function is required for method Function"
 // +kubebuilder:validation:XValidation:rule="self.method != 'Instance' || has(self.image)",message="image is required for method Instance"
+// +kubebuilder:validation:XValidation:rule="self.method != 'Function' || has(self.publicKey)",message="publicKey is required for method Function"
 type SeedSpec struct {
 	// providerConfigRef names the ProviderConfig the hub launches the seed
 	// with. Its credentials should allow launching the seed and nothing
@@ -69,6 +70,18 @@ type SeedSpec struct {
 	// image slug.
 	// +optional
 	Image string `json:"image,omitempty"`
+
+	// publicKey is the seed's public key, as `crucible account init` or
+	// `crucible keygen` prints it (crucible-seed-public-1:...). The hub
+	// seals the private key of the workload's argocd-agent client
+	// certificate to it, so the key never crosses the cloud's invoke API
+	// in the clear: only the seed, which holds the matching private key,
+	// can open it. It is required for method Function. Without it, as on
+	// a DigitalOcean seed Droplet, whose user data the hub's own token can
+	// read anyway, the key is passed as it is.
+	// +kubebuilder:validation:Pattern=`^crucible-seed-public-1:[A-Za-z0-9_-]+$`
+	// +optional
+	PublicKey string `json:"publicKey,omitempty"`
 
 	// clusterToken names a key of a Secret, in the Seed's namespace,
 	// holding the new cluster's own API token. It is required when the

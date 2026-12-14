@@ -140,7 +140,7 @@ func TestLauncherInvokesUntilDone(t *testing.T) {
 	if err := json.Unmarshal(in.Payload, &got); err != nil || got != p {
 		t.Errorf("payload %s", in.Payload)
 	}
-	if len(*regions) != 1 || (*regions)[0] != "us-east-1" {
+	if len(*regions) != 1 || (*regions)[0] != testRegion {
 		t.Errorf("client regions %v, want the function's region", *regions)
 	}
 
