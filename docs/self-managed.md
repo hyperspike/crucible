@@ -52,6 +52,7 @@ agent and the operator logic, which is what this document describes.
 | Talos | One declarative config document per node | A machine config rendered from the Cluster or NodePool and delivered as user-data |
 | Talos | Read-only root that the initramfs pivots into | A UKI with a dm-verity root that `crucible-init` switches into; only `/var` persists |
 | Talos | A/B images, rollback, kexec into new kernels | The agent writes the inactive slot; systemd-boot's boot counting; kexec from `crucible-init` |
+| Talos | systemd-udevd without systemd, built on musl | udevd supervised by `crucible-init` |
 | Talos | A machine CA separate from the Kubernetes CA (trustd) | Agent certificates signed by a machine CA, issued at join |
 | k3s | kine as the datastore | `datastore: Kine`, through kubeadm's external etcd support |
 | k3s | Joins pinned to the cluster CA | kubeadm bootstrap tokens with `caCertHashes`, short-lived and per pool |
@@ -74,8 +75,9 @@ At boot, `crucible-init` runs first from the initramfs (stage 1). It sets
 up the dm-verity root from the hash on the kernel command line, mounts it
 read-only and switches root into it, then runs again from the new root as
 PID 1 (stage 2; see [init](#init)). The root holds `crucible-init`, the node
-agent, containerd, kubelet and kubeadm at fixed versions. Persistent
-state (`/var/lib/kubelet`, `/var/lib/containerd`, `/var/lib/etcd`) lives on
+agent, udevd, the storage tools, the container runtime, kubelet and kubeadm
+at fixed versions. Persistent state (`/var/lib/kubelet`, the runtime's state,
+`/var/lib/etcd`) lives on
 a separate partition. Everything else is either part of the image or is
 regenerated at boot.
 
@@ -94,7 +96,7 @@ line, so A/B still works. It needs the storage drivers built into the
 kernel rather than as modules, which is worth it for the images crucible
 controls.
 
-One image version pins the kernel, containerd and the Kubernetes minor
+One image version pins the kernel, the container runtime and the Kubernetes minor
 version together. Upgrading Kubernetes means rolling out a new image.
 
 ## Bootstrapping
@@ -186,9 +188,10 @@ so nothing that parses input from the network runs in it.
   - mount `/proc`, `/sys`, `/dev`, the cgroup v2 hierarchy and `/var`;
   - reap orphaned processes;
   - start and supervise a fixed list of services, compiled in rather than
-    read from unit files: udev, the node agent, containerd and kubelet;
-  - put each service in its own cgroup, and delegate a subtree to
-    containerd and kubelet;
+    read from unit files: udevd, the node agent, the container runtime,
+    kubelet, and the storage daemons the machine config turns on;
+  - put each service in its own cgroup, and delegate a subtree to the
+    container runtime and kubelet;
   - keep each service's output in a ring buffer;
   - shut down, reboot, kexec and soft-reboot.
 
@@ -200,11 +203,12 @@ change to the node.
 
 Without systemd:
 
-- kubelet and containerd use the `cgroupfs` cgroup driver, not `systemd`.
+- kubelet and the container runtime use the `cgroupfs` cgroup driver, not
+  `systemd`.
 - Logs come from `crucible-init`'s ring buffer, streamed by the agent, not
   from journald.
-- Device events come from a standalone udev daemon (systemd-udevd runs
-  without systemd as PID 1, or eudev).
+- Device events go to systemd-udevd, run on its own (see
+  [Devices and storage](#devices-and-storage)).
 - Networking and time sync are the agent's, not networkd's or timesyncd's.
 
 ## The node agent
@@ -236,6 +240,222 @@ from the Kubernetes CA, so a leaked kubelet credential can't call the
 agent, and the reverse. The agent gets its certificate at join time. Only
 the cluster's crucible-operator holds a client certificate.
 
+## Devices and storage
+
+Self-managed nodes must support CSI drivers, multipath, LVM and Rook/Ceph.
+That decides how device events are handled.
+
+Those stacks don't just read udev's database. They ship udev rules that
+call back into their own tools:
+
+- device-mapper's rules run `dmsetup udevcomplete` to release a semaphore
+  that LVM and `dmsetup` wait on. Without that handshake, LVM commands hang
+  or must run with udev sync turned off;
+- multipath's rules run `multipath -u` to claim a path device and set
+  `DM_MULTIPATH_DEVICE_PATH`, so other rules leave it alone. multipathd
+  listens to udev's processed events, not the kernel's raw ones;
+- the `ID_SERIAL`, `ID_WWN` and similar properties that CSI drivers,
+  multipath and Ceph identify disks by come from udev's built-in probes;
+- Rook's `ceph-volume` runs `udevadm`, LVM and `lsblk` in its container
+  against the host's `/run/udev`.
+
+A device manager of crucible's own would have to interpret udev rules and
+follow every upstream change to them, which is to say it would be udev. So
+the image runs **systemd-udevd**, on its own, supervised by
+`crucible-init`. systemd-udevd doesn't need systemd as PID 1. Talos does
+the same: it builds udevd from upstream systemd with `-Dlibc=musl` and
+`-Dlink-udev-shared=false`, keeps only `udevadm` (which `systemd-udevd`
+links to), prunes the desktop rules, and builds the hardware database when
+it builds the image. A Rust device manager can come back later, if ever,
+as a rules-compatible udev; it isn't on the plan.
+
+The image carries what these stacks need on the host:
+
+| For | On the host |
+| --- | --- |
+| Every CSI driver | udevd and its database, `/dev/disk/by-*` |
+| LVM; Rook OSDs in some layouts | lvm2, with udev sync and udev rules; dmeventd for thin pools and RAID |
+| Multipath | multipathd, its udev rules, `/etc/multipath.conf` |
+| iSCSI CSI drivers (Longhorn, democratic-csi, Trident and others) | iscsid and `iscsiadm`, and a per-node initiator name |
+| NVMe over Fabrics | nvme-cli and a per-node host NQN |
+| Rook/Ceph | the `rbd` and `ceph` kernel modules (`nbd` optional) |
+
+**Optional services.** iscsid, multipathd and dmeventd are on
+`crucible-init`'s fixed list of services, but start only when the machine
+config turns them on. The list stays in the image; the config only
+switches entries on and off.
+
+**`/etc` on a read-only root.** The initiator name and host NQN are unique
+to each node, and multipath's configuration is set per pool. At boot the
+agent builds `/etc` as a tmpfs from the image's defaults and the machine
+config, and keeps the per-node identities in `/var`, so they survive
+upgrades.
+
+## Container runtime
+
+Decided: shared musl, CRI-O and crun. Still under consideration: krun.
+
+**The root's libc is shared musl.** A fully static root, with no shared
+libc at all, can't carry the storage stacks: multipath-tools loads its
+path checkers and prioritizers as shared libraries, and udevd, lvm2,
+open-iscsi and multipath link C libraries such as liburcu, libaio and
+json-c. Talos shows the whole set builds on musl, so the root has musl's
+shared libc rather than glibc. crucible's own binaries are still static:
+
+| Binary | Language | Linking |
+| --- | --- | --- |
+| `crucible-init`, `crucible-agent` | Rust | Static, built for `*-unknown-linux-musl` |
+| kubelet, kubeadm, CNI plugins | Go | Static: upstream builds with `CGO_ENABLED=0` |
+| CRI-O | Go | Static release bundles (to confirm for the pinned version) |
+| lvm2 | C | Static, as Talos builds it |
+| udevd, multipath-tools, open-iscsi, crun | C | Dynamic, against musl |
+
+kexec and dm-verity need no binary: `crucible-init` calls
+`kexec_file_load`, and the kernel sets up the verity root from
+`dm-mod.create=`. kubeadm's preflight checks look for host tools such as
+`nsenter`, `ip`, `iptables`, `ethtool` and `socat`. Most of those checks
+are warnings, and a CNI that runs entirely in containers needs few of the
+tools. The list should be pinned for each Kubernetes version.
+
+What musl means for the tools on the root:
+
+- **Allocation.** musl's allocator is slow under heavy multithreaded
+  allocation, and nothing on the root but the agent allocates that way.
+  The Go binaries have their own allocator. The C tools are short-lived,
+  single-threaded, or allocate rarely (multipathd and dmeventd check paths
+  every few seconds). The agent (tokio, tonic, rustls) links mimalloc. If
+  multipathd ever shows allocator contention, musl lets a shared library
+  replace `malloc` for that one daemon.
+- **Thread stacks.** musl gives new threads 128 KiB of stack, where glibc
+  gives 8 MiB. Multithreaded C daemons that don't set a size can overflow
+  on a deep path under load, so multipathd and dmeventd are built with an
+  explicit default (`-Wl,-z,stack-size=`), which musl honours. Go and Rust
+  set their own thread stacks.
+- **lvm2's memory locking.** lvm2 reserves and locks memory while a device
+  is suspended. That code was written with glibc in mind; Alpine and Talos
+  run it on musl, and phase 1 tests snapshots and resizes under memory
+  pressure, not just creation.
+- **DNS.** musl's resolver gained TCP fallback in 1.2.4, and treats search
+  domains a little differently from glibc. The image pins musl 1.2.4 or
+  later. The Go binaries use Go's own resolver.
+- **GPUs.** NVIDIA's userspace libraries and container toolkit are built
+  only for glibc. GPU pools would carry a glibc runtime for them alone, kept
+  apart from the rest of the root, much as Talos ships glibc as a separate
+  extension for NVIDIA. This is the one place an image variant comes back.
+- **Binaries drivers copy onto the host.** A few CSI drivers and storage
+  agents copy their own glibc binaries to the host and run them there.
+  Those won't run on a musl root, and `/var` is mounted `noexec` except
+  for the runtime's snapshot directory, which blocks them anyway. Drivers
+  that run the host's own tools through `nsenter`, as most iSCSI drivers do
+  with `iscsiadm`, work.
+
+**The OCI runtime is crun**, not runc. It starts containers faster and
+uses less memory, and it's built for cgroup v2, which suits `cgroupfs`.
+It's built without systemd support. It's GPLv2+, so
+the image offers its source, as it already must for the kernel. youki, an
+OCI runtime in Rust (a CNCF sandbox project), is one to look at again as it
+matures.
+
+**The CRI runtime is CRI-O**, not containerd:
+
+- It implements only the CRI, so there's less on the node.
+- Its minor versions follow Kubernetes', which fits an image that pins the
+  Kubernetes minor.
+- crun is its default runtime, and krun is a first-class runtime handler.
+- It checks image signatures at pull time natively (`policy.json` and
+  sigstore).
+- It does lazy pulling through containers/storage: `zstd:chunked` partial
+  pulls, and eStargz through an additional layer store.
+- It supports NRI.
+- Its pod monitor, conmon-rs, is written in Rust, and its drop-in config
+  files are easy for the agent to render.
+
+containerd's plugins mostly have CRI-O equivalents. What CRI-O doesn't
+have is the devmapper snapshotter, which only Kata and Firecracker need,
+and the nydus and SOCI lazy-pulling snapshotters. What containerd has
+that CRI-O doesn't is wider use (EKS, GKE and AKS run it) and more
+vendors behind it.
+
+That is the risk taken on: CRI-O, crun, conmon-rs and libkrun all come
+largely from one vendor's `containers` organization. It's recorded, not a
+blocker. CRI-O is a graduated CNCF project, crun and conmon-rs are small
+enough to maintain if ever needed, and the CRI and OCI runtime spec are
+standard interfaces, so switching to containerd later changes the image
+and kubelet's runtime endpoint, not the design.
+
+**krun** as an optional RuntimeClass, for sandboxing untrusted code such
+as AI agents' (see [Agent sandboxing](#agent-sandboxing)). krun is crun
+built with libkrun, and it runs each container in a KVM microVM. crun
+loads libkrun and libkrunfw as shared libraries, which the root's shared
+musl allows, so krun needs no image of its own.
+
+## Agent sandboxing
+
+Status: under consideration.
+
+Code that an AI agent writes and runs is untrusted. A plain container
+shares the host kernel, so one kernel exploit escapes it. Agent platforms
+isolate that code with a VM or a user-space kernel instead. crucible can
+offer **krun** for this, as a RuntimeClass on pools that support it.
+
+**Why krun.** Code in a krun guest has to escape three layers to reach the
+host: the guest kernel, the VMM (libkrun, written in Rust), and the
+container sandbox (namespaces, cgroups and seccomp) that crun still sets
+up around the VMM. Each container gets its own microVM, with few devices
+and a quick boot, and libkrun names AI agent sandboxes among its use
+cases. It also costs crucible little: CRI-O runs krun as a runtime
+handler, and crun is already the OCI runtime.
+
+**The VM boundary isn't the whole sandbox.** libkrun's security model says
+the VMM acts as a proxy for the guest: anything the VMM can reach on the
+host, the guest can reach through it. In crun-krun the VMM runs inside the
+pod's namespaces, so the guest gets the pod's reach, and sandbox pods have
+to be locked down as tightly as the code they run is distrusted:
+
+- **NetworkPolicy on every sandbox pod.** TSI, krun's default networking,
+  proxies the guest's sockets through the pod's network namespace.
+- **No hostPath volumes.** virtio-fs exposes what the container can see.
+- **No host Unix sockets in view.** TSI can forward the guest's `AF_UNIX`
+  connections to sockets the VMM can see.
+
+crucible-operator enforces these on krun pools with an admission policy,
+rather than trusting each workload to get them right.
+
+**Limits:**
+
+- It needs `/dev/kvm`. Bare metal and dedicated servers have it; most cloud
+  VMs don't without nested virtualization. Sandboxes run on the pools that
+  have it.
+- With TSI, the guest can't listen on UDP sockets.
+- Each container is its own VM, so sidecars in a pod don't share a kernel.
+- There's no CUDA, so sandboxes that need a GPU can't use it.
+- Its main user is Podman, not Kubernetes.
+
+**Orchestration.** The Kubernetes [Agent
+Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) project
+(`Sandbox`, `SandboxTemplate`, `SandboxClaim`, `SandboxWarmPool`) manages
+sandboxes and warm pools, and leaves isolation to whatever runtime a
+`RuntimeClass` names. crucible doesn't need an API of its own for
+sandboxes: it provides the krun RuntimeClass on the right pools, and Agent
+Sandbox's templates select it. Agent Sandbox documents gVisor and Kata,
+not krun, so the combination needs testing.
+
+**Alternatives:**
+
+| | krun | Kata Containers | gVisor |
+| --- | --- | --- | --- |
+| Isolation | microVM, inside the container sandbox | Full VM (QEMU, Cloud Hypervisor or Firecracker) | A kernel in user space |
+| Needs KVM | Yes | Yes | No |
+| Overhead | Low | Higher | Low memory; slower I/O and system calls |
+| Governance | Led by Red Hat | OpenInfra Foundation, several vendors | Led by Google |
+| Agent Sandbox | Untested | Documented | The default |
+
+Kata is the fallback if krun's Kubernetes integration falls short: it's
+the most vendor-neutral of the three, but heavier. gVisor is the only one
+that works on cloud VMs without KVM. It would be worth taking on only if
+agent sandboxes are needed on cloud pools, since it's another project led
+by a single vendor.
+
 ## API sketch
 
 Only the fields self-managed clusters add. The names aren't final.
@@ -257,6 +477,7 @@ spec:
 kind: NodePool
 spec:
   image: crucible-node-1.35.2-r3   # defaults to the Cluster's
+  runtimeClasses: [krun]    # RuntimeClasses this pool offers; needs /dev/kvm
   rollout:
     strategy: InPlace       # Replace | InPlace
     reboot: Kexec           # Kexec | Full
@@ -293,6 +514,16 @@ leaked token from reaching any other cluster.
   can reach.
 - **The agent API's schema.** Which calls the agent offers, which roles
   can call which of them, and how the API is versioned across images.
+- **GPU pools.** How the glibc runtime for NVIDIA's libraries is shipped
+  (an image variant, or a signed extension mounted next to the root) and
+  kept apart from the musl root.
+- **Storage daemons in containers or on the root.** Talos runs multipathd
+  and iscsid as extension services in containers. Supervising them
+  directly from `crucible-init` is simpler; running them in containers
+  keeps their libraries off the root.
+- **krun for agent sandboxes.** Whether it holds up on Kubernetes, which
+  pools offer it, and whether Kata or gVisor is needed alongside it. See
+  [Agent sandboxing](#agent-sandboxing).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or a VIP on bare metal.
 
@@ -301,6 +532,8 @@ leaked token from reaching any other cluster.
 1. Build the image with mkosi, and write `crucible-init` (both stages and
    the service supervisor) and the node agent, with only first boot and
    kubeadm init and join. Test it against the Fake provider and local VMs.
+   Its exit criteria include running Rook/Ceph, an iSCSI CSI driver with
+   multipath, and LVM thin provisioning.
 2. Add the `selfManaged` API, the bootstrap token issuer, and Replace
    rollouts.
 3. Add the agent's gRPC API and machine CA, then InPlace upgrades: slot
@@ -308,3 +541,6 @@ leaked token from reaching any other cluster.
    assessment.
 4. Add Hetzner as the first real provider, once someone asks for it.
 5. Add Kine and bare metal.
+6. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
+   port-forward through CRI-O, Agent Sandbox warm pools and how fast they
+   start, and the admission policy. Choose krun or Kata on the results.

@@ -325,7 +325,7 @@ def self_managed_boot():
     d.box("<b>root A</b><br>read-only, dm-verity", 55, 245, 160, 60, CR)
     root_b = d.box("<b>root B</b><br>read-only, dm-verity", 225, 245, 160, 60, CR)
     writer = d.box("<b>crucible-agent</b><br>writes the inactive slot", 40, 340, 360, 55, SEED)
-    d.box("<b>/var</b> (persistent)<br>kubelet, containerd and etcd state", 40, 415, 360, 60,
+    d.box("<b>/var</b> (persistent)<br>kubelet, runtime and etcd state", 40, 415, 360, 60,
           WORKLOAD)
 
     # The boot, on the right, top to bottom.
@@ -434,9 +434,10 @@ def self_managed_node():
     d.group("node", 20, 110, 840, 440, GIT, icons=["node"])
     agent = d.box("<b>crucible-agent</b> (Rust)<br>gRPC: machine config, kubeadm,<br>"
                   "slot writes, boot marking, logs", 40, 170, 300, 100, SEED)
-    udev = d.box("<b>udev</b>", 380, 190, 120, 60, WORKLOAD)
-    ctrd = d.box("<b>containerd</b>", 520, 190, 150, 60, WORKLOAD)
-    kubelet = d.box("<b>kubelet</b><br>cgroupfs driver", 690, 190, 150, 60, WORKLOAD)
+    devd = d.box("<b>udevd</b>; iscsid,<br>multipathd, dmeventd", 380, 190, 140, 60,
+                 WORKLOAD)
+    ctrd = d.box("<b>CRI-O</b><br>+ crun", 540, 190, 140, 60, WORKLOAD)
+    kubelet = d.box("<b>kubelet</b><br>cgroupfs driver", 700, 190, 140, 60, WORKLOAD)
     init = d.box("<b>crucible-init</b> (PID 1, Rust)<br>mounts, reaps, supervises a fixed list "
                  "of services, reboots, kexec, soft-reboot · nothing from the network",
                  40, 340, 800, 70, HUB)
@@ -448,9 +449,9 @@ def self_managed_node():
     d.edge(agent, init, "Unix socket: reboot mode,<br>service status, logs", style=DASHED,
            exit=(0.8, 1), entry=(0.3, 0))
     d.edge(init, agent, "starts,<br>restarts", exit=(0.1, 0), entry=(0.2667, 1))
-    d.edge(init, udev, exit=(0.5, 0), entry=(0.5, 1))
-    d.edge(init, ctrd, exit=(0.69375, 0), entry=(0.5, 1))
-    d.edge(init, kubelet, "supervises", exit=(0.90625, 0), entry=(0.5, 1))
+    d.edge(init, devd, exit=(0.5125, 0), entry=(0.5, 1))
+    d.edge(init, ctrd, exit=(0.7125, 0), entry=(0.5, 1))
+    d.edge(init, kubelet, "supervises", exit=(0.9125, 0), entry=(0.5, 1))
     d.note("PID 1 never parses network input: if it exits, the kernel panics. The agent can "
            "crash and be restarted without taking the node down, and its API works whether or "
            "not Kubernetes does.", 20, 565, 840, 40)
