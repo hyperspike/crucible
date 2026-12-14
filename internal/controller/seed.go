@@ -16,7 +16,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/seed"
+	"hyperspike.io/crucible/pkg/seed"
 )
 
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=seeds,verbs=get;list;watch;update;patch

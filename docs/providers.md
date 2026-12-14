@@ -1,7 +1,7 @@
 # Writing a provider
 
 A provider connects crucible's kinds to one cloud's Go SDK. It lives in
-`internal/provider/<cloud>/` and implements `provider.Provider`:
+`pkg/provider/<cloud>/` and implements `provider.Provider`:
 
 ```go
 type Provider interface {
@@ -20,8 +20,9 @@ type ExternalClient[T v1alpha1.Managed] interface {
 }
 ```
 
-Register it from `init` with `provider.Register`, and import the package from
-`cmd/main.go` and `cmd/crucible/main.go`. If the cloud can run seeds, also
+Register it from `init` with `provider.Register`, and add the package to
+`pkg/provider/all`, which crucible's binaries, `pkg/bootstrap` and pivot all
+import. If the cloud can run seeds, also
 register a `seed.Launcher` with `seed.RegisterLauncher`.
 
 ## The rules
@@ -49,7 +50,7 @@ register a `seed.Launcher` with `seed.RegisterLauncher`.
 
 ## Testing
 
-`internal/provider/fake` is the reference implementation, and the controller
+`pkg/provider/fake` is the reference implementation, and the controller
 tests run against it. A real provider should have unit tests against the
 SDK's interfaces (or a local emulator), covering adoption by tag and every
 `Observe` result: missing, out of date, not ready, ready.

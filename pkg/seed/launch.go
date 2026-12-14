@@ -7,7 +7,7 @@ import (
 	"sync"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider"
+	"hyperspike.io/crucible/pkg/provider"
 )
 
 // Payload is what the hub hands a seed: which cluster to bootstrap, and

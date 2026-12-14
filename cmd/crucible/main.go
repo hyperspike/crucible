@@ -25,12 +25,10 @@ import (
 	"github.com/go-logr/logr"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 
-	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider"
+	"hyperspike.io/crucible/pkg/provider"
 
-	// Providers built into the CLI.
-	_ "hyperspike.io/crucible/internal/provider/fake"
-	"hyperspike.io/crucible/internal/seed"
+	"hyperspike.io/crucible/pkg/bootstrap"
+	"hyperspike.io/crucible/pkg/seed"
 )
 
 // version is set at build time with -ldflags "-X main.version=...".
@@ -58,7 +56,7 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "bootstrap":
-		err = bootstrap(ctx, os.Args[2:])
+		err = runBootstrap(ctx, os.Args[2:])
 	case "seed":
 		err = runSeed(ctx, os.Args[2:])
 	case "version":
@@ -81,7 +79,7 @@ type stringList []string
 func (s *stringList) String() string     { return strings.Join(*s, ",") }
 func (s *stringList) Set(v string) error { *s = append(*s, v); return nil }
 
-func bootstrap(ctx context.Context, args []string) error {
+func runBootstrap(ctx context.Context, args []string) error {
 	log := logr.FromContextOrDiscard(ctx)
 	fs := flag.NewFlagSet("bootstrap", flag.ExitOnError)
 	var files stringList
@@ -89,6 +87,8 @@ func bootstrap(ctx context.Context, args []string) error {
 	cluster := fs.String("cluster", "", "name of the Hub Cluster to bootstrap")
 	operator := fs.String("operator", "", "crucible-operator install manifests (dist/install.yaml)")
 	out := fs.String("kubeconfig-out", "", "write the new cluster's kubeconfig here (default <cluster>.kubeconfig)")
+	manifestsOut := fs.String("manifests-out", "",
+		"write the hub's own resources, ready for git, here (default <cluster>.crucible.yaml)")
 	skipInstall := fs.Bool("skip-install", false, "create the cloud resources only; don't install crucible-operator")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
 	poll := fs.Duration("poll-interval", 15*time.Second, "how often to check a resource that isn't Ready")
@@ -101,20 +101,7 @@ func bootstrap(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	bundle, err := seed.Parse(data)
-	if err != nil {
-		return err
-	}
-	plan, err := bundle.Plan(*cluster)
-	if err != nil {
-		return err
-	}
-	if plan.Cluster.Spec.Role != v1alpha1.RoleHub {
-		return fmt.Errorf("cluster %s has role %s: bootstrap creates hubs; "+
-			"a hub creates workload clusters with a Seed", *cluster, plan.Cluster.Spec.Role)
-	}
-
-	opts := seed.Options{Timeout: *timeout, PollInterval: *poll, Log: log}
+	opts := bootstrap.Options{Timeout: *timeout, PollInterval: *poll, Log: log}
 	if !*skipInstall {
 		if *operator == "" {
 			return errors.New("--operator is required unless --skip-install is set")
@@ -125,18 +112,24 @@ func bootstrap(ctx context.Context, args []string) error {
 		}
 		opts.Installer = &seed.KubeInstaller{Operator: manifests}
 	}
-	log.Info("bootstrapping", "cluster", *cluster,
-		"provider", plan.ProviderConfig.Spec.Provider, "available", provider.Registered())
-	res, err := seed.Run(ctx, bundle, *cluster, opts)
-	path := *out
-	if path == "" {
-		path = *cluster + ".kubeconfig"
+	log.Info("bootstrapping", "cluster", *cluster, "providers", provider.Registered())
+	res, err := bootstrap.Hub(ctx, data, *cluster, opts)
+	if res == nil {
+		return err
 	}
-	if res != nil && len(res.Kubeconfig) > 0 {
-		if werr := os.WriteFile(path, res.Kubeconfig, 0o600); werr != nil {
+	kubeconfig := orDefault(*out, *cluster+".kubeconfig")
+	if len(res.Kubeconfig) > 0 {
+		if werr := os.WriteFile(kubeconfig, res.Kubeconfig, 0o600); werr != nil {
 			return errors.Join(err, werr)
 		}
-		log.Info("wrote kubeconfig", "path", path)
+		log.Info("wrote kubeconfig", "path", kubeconfig)
+	}
+	manifests := orDefault(*manifestsOut, *cluster+".crucible.yaml")
+	if len(res.Manifests) > 0 {
+		if werr := os.WriteFile(manifests, res.Manifests, 0o600); werr != nil {
+			return errors.Join(err, werr)
+		}
+		log.Info("wrote the hub's resources", "path", manifests)
 	}
 	if err != nil {
 		return err
@@ -150,9 +143,16 @@ Hub %[1]s is up, and its crucible-operator has adopted its cloud resources.
 
 Next:
   1. KUBECONFIG=%[2]s pivot run ...
-  2. commit the files you passed with -f to the infra repo, so Argo CD owns them from now on.
-`, *cluster, path)
+  2. commit %[3]s to the infra repo, so Argo CD owns the hub's resources from now on.
+`, *cluster, kubeconfig, manifests)
 	return nil
+}
+
+func orDefault(v, def string) string {
+	if v != "" {
+		return v
+	}
+	return def
 }
 
 func runSeed(ctx context.Context, args []string) error {

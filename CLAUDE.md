@@ -25,20 +25,28 @@ another cluster's cloud resources.
   kinds `Network`, `Cluster`, `NodePool`, `Identity` (they share
   `ManagedSpec`/`ManagedStatus` in `common_types.go`, and implement
   `Managed` in `managed.go`), and the hub-only `Seed`.
-- `internal/provider/` — the `Provider` and `ExternalClient` interfaces every
+- `pkg/provider/` — the `Provider` and `ExternalClient` interfaces every
   cloud implements, the registry, and `Ensure` (Observe, then Create or
   Update). `fake/` is an in-memory cloud for tests and dry runs. Real clouds
-  go in `internal/provider/<cloud>/`, register themselves in `init`, and are
-  imported by `cmd/main.go` and `cmd/crucible`.
+  go in `pkg/provider/<cloud>/`, register themselves in `init`, and are
+  listed in `pkg/provider/all`, which every binary and `pkg/bootstrap`
+  import.
 - `internal/controller/` — `ManagedReconciler[T]` (`managed.go`) is the one
   reconciler for every managed kind; `kinds.go` wires each kind's client and
   dependencies, and `Setup`. `seed.go` is the hub's Seed controller.
   `providers.go` resolves a ProviderConfig and its credentials.
-- `internal/seed/` — `Run` (create a cluster's resources in order, then
+- `pkg/seed/` — `Run` (create a cluster's resources in order, then
   install), `Bundle`/`Plan` (parse and select a cluster's resources),
   `KubeInstaller` (server-side apply of crucible-operator, argocd-agent and
   the cluster's own CRs), and the `Launcher` interface the hub uses to start
   seeds. `LocalLauncher` runs seeds in-process for the Fake provider.
+- `pkg/bootstrap/` — `Hub`, the one-call hub bootstrap shared by the CLI and
+  pivot. It returns the kubeconfig and the hub's own resources rendered for
+  git (`seed.Render`).
+- `pkg/` is public API: pivot imports it, so keep it free of anything only
+  the operator needs (that goes in `internal/`), and treat breaking changes
+  as breaking. Providers are compiled in, not plugins; an out-of-process
+  plugin interface is a later option, not a current one.
 - `cmd/main.go` — crucible-operator. `cmd/crucible/` — the CLI: `bootstrap`
   (a hub, from outside) and `seed` (the entrypoint of a seed instance or
   function).

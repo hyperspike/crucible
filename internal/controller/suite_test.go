@@ -21,8 +21,8 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	cruciblev1alpha1 "hyperspike.io/crucible/api/v1alpha1"
-	_ "hyperspike.io/crucible/internal/provider/fake"
-	"hyperspike.io/crucible/internal/seed"
+	_ "hyperspike.io/crucible/pkg/provider/fake"
+	"hyperspike.io/crucible/pkg/seed"
 	// +kubebuilder:scaffold:imports
 )
 

@@ -11,6 +11,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 )
@@ -102,6 +103,33 @@ func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) 
 		}
 	}
 	return nil
+}
+
+// Render writes objects as a multi-document YAML stream in the form the
+// seed applies them: kind set, status and server-set metadata dropped.
+// It is what goes in git, so a cluster's operator and Argo CD see exactly
+// what the seed handed over.
+func Render(objs []client.Object) ([]byte, error) {
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		return nil, err
+	}
+	var out []byte
+	for i, obj := range objs {
+		u, err := handOver(obj, scheme)
+		if err != nil {
+			return nil, err
+		}
+		b, err := yaml.Marshal(u.Object)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			out = append(out, "---\n"...)
+		}
+		out = append(out, b...)
+	}
+	return out, nil
 }
 
 // handOver converts obj to the unstructured form the seed applies: GVK

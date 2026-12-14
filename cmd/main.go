@@ -23,7 +23,7 @@ import (
 	"hyperspike.io/crucible/internal/controller"
 
 	// Providers built into the manager.
-	_ "hyperspike.io/crucible/internal/provider/fake"
+	_ "hyperspike.io/crucible/pkg/provider/all"
 	// +kubebuilder:scaffold:imports
 )
 

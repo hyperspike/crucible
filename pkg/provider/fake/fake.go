@@ -12,7 +12,7 @@ import (
 	"sync"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider"
+	"hyperspike.io/crucible/pkg/provider"
 )
 
 // Resource is one fake cloud resource.

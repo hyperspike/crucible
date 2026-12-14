@@ -15,8 +15,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider/fake"
-	"hyperspike.io/crucible/internal/seed"
+	"hyperspike.io/crucible/pkg/provider/fake"
+	"hyperspike.io/crucible/pkg/seed"
 )
 
 const (

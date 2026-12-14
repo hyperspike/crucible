@@ -8,7 +8,7 @@ import (
 	"github.com/go-logr/logr"
 
 	"hyperspike.io/crucible/api/v1alpha1"
-	"hyperspike.io/crucible/internal/provider"
+	"hyperspike.io/crucible/pkg/provider"
 )
 
 // Options tune Run.
