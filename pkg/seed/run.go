@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	corev1 "k8s.io/api/core/v1"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
@@ -28,7 +29,15 @@ type Options struct {
 	// Timeout bounds the wait for each resource to become Ready. Managed
 	// control planes take 10-20 minutes on some clouds.
 	Timeout time.Duration
-	Log     logr.Logger
+	// ClusterToken is the API token the new cluster's crucible-operator
+	// will authenticate with, for a ProviderConfig whose
+	// credentials.source is Secret: clouds without workload identity
+	// (DigitalOcean). The installer writes it to the new cluster
+	// as the Secret credentials.secretRef names. It should be a token for
+	// this cluster alone, never the one the seed runs with, so it can be
+	// revoked without breaking anything else.
+	ClusterToken string
+	Log          logr.Logger
 }
 
 // Result is what Run made.
@@ -47,6 +56,11 @@ type Result struct {
 func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Result, error) {
 	plan, err := bundle.Plan(name)
 	if err != nil {
+		return nil, err
+	}
+	// Checked before anything is created: without the token, the cluster
+	// would come up unable to reconcile itself.
+	if plan.Credentials, err = clusterCredentials(plan.ProviderConfig, opts.ClusterToken); err != nil {
 		return nil, err
 	}
 	if opts.PollInterval == 0 {
@@ -97,6 +111,32 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 		return res, fmt.Errorf("install on Cluster %s: %w", name, err)
 	}
 	return res, nil
+}
+
+// clusterCredentials is the Secret a cluster's operator reads its token
+// from, or nil for a ProviderConfig that doesn't take one.
+func clusterCredentials(pc *v1alpha1.ProviderConfig, token string) (*corev1.Secret, error) {
+	creds := pc.Spec.Credentials
+	if creds.Source != v1alpha1.CredentialsSecret {
+		if token != "" {
+			return nil, fmt.Errorf("a cluster token was given, but providerConfig %s doesn't take its credentials from a Secret", pc.Name)
+		}
+		return nil, nil
+	}
+	ref := creds.SecretRef
+	if ref == nil {
+		return nil, fmt.Errorf("providerConfig %s: credentials.secretRef is required for source Secret", pc.Name)
+	}
+	if token == "" {
+		return nil, fmt.Errorf("providerConfig %s takes its credentials from Secret %s/%s, so the seed needs the cluster's own API token to put there",
+			pc.Name, ref.Namespace, ref.Name)
+	}
+	return &corev1.Secret{
+		APIVersion: "v1", Kind: "Secret",
+		Namespace: ref.Namespace, Name: ref.Name,
+		Type: corev1.SecretTypeOpaque,
+		Data: map[string][]byte{ref.Key: []byte(token)},
+	}, nil
 }
 
 // ensureReady calls Ensure until the resource is Ready.

@@ -14,8 +14,9 @@ const (
 	// ServiceAccount: EKS Pod Identity, GKE Workload Identity or Azure
 	// Workload Identity. It is what a cluster uses once it manages itself.
 	CredentialsWorkloadIdentity CredentialSource = "WorkloadIdentity"
-	// CredentialsSecret reads an API token from a Secret. DigitalOcean and
-	// Linode have no workload identity, so they use this.
+	// CredentialsSecret reads an API token from a Secret. DigitalOcean has
+	// no workload identity, so it uses this: the seed writes the cluster's
+	// own token there.
 	CredentialsSecret CredentialSource = "Secret"
 	// CredentialsEnvironment uses the SDK's default chain: environment
 	// variables, a CLI profile, or a function's execution role. The
@@ -75,6 +76,7 @@ type AzureConfig struct {
 // +kubebuilder:validation:XValidation:rule="self.provider != 'AWS' || has(self.aws)",message="aws is required for provider AWS"
 // +kubebuilder:validation:XValidation:rule="self.provider != 'GCP' || has(self.gcp)",message="gcp is required for provider GCP"
 // +kubebuilder:validation:XValidation:rule="self.provider != 'Azure' || has(self.azure)",message="azure is required for provider Azure"
+// +kubebuilder:validation:XValidation:rule="self.provider != 'DigitalOcean' || (has(self.credentials) && self.credentials.source != 'WorkloadIdentity')",message="DigitalOcean has no workload identity: set credentials.source to Secret"
 type ProviderConfigSpec struct {
 	// provider is the cloud.
 	// +required

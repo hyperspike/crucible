@@ -17,7 +17,7 @@ const (
 	SeedFunction SeedMethod = "Function"
 	// SeedInstance launches a short-lived VM from the crucible seed image
 	// (an AMI on AWS), which runs the seed and terminates. It is the only
-	// method on DigitalOcean and Linode.
+	// method on DigitalOcean.
 	SeedInstance SeedMethod = "Instance"
 )
 

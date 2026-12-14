@@ -90,6 +90,8 @@ func runBootstrap(ctx context.Context, args []string) error {
 	manifestsOut := fs.String("manifests-out", "",
 		"write the hub's own resources, ready for git, here (default <cluster>.crucible.yaml)")
 	skipInstall := fs.Bool("skip-install", false, "create the cloud resources only; don't install crucible-operator")
+	tokenFile := fs.String("cluster-token-file", "",
+		"file holding the hub's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean)")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
 	poll := fs.Duration("poll-interval", 15*time.Second, "how often to check a resource that isn't Ready")
 	_ = fs.Parse(args)
@@ -101,7 +103,11 @@ func runBootstrap(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	opts := bootstrap.Options{Timeout: *timeout, PollInterval: *poll, Log: log}
+	token, err := readToken(*tokenFile)
+	if err != nil {
+		return err
+	}
+	opts := bootstrap.Options{Timeout: *timeout, PollInterval: *poll, ClusterToken: token, Log: log}
 	if !*skipInstall {
 		if *operator == "" {
 			return errors.New("--operator is required unless --skip-install is set")
@@ -162,10 +168,15 @@ func runSeed(ctx context.Context, args []string) error {
 	operator := fs.String("operator", "/etc/crucible/install.yaml", "crucible-operator install manifests")
 	agent := fs.String("agent", "/etc/crucible/agent.yaml", "argocd-agent install manifests")
 	timeout := fs.Duration("timeout", 30*time.Minute, "how long to wait for each resource to become Ready")
+	tokenFile := fs.String("cluster-token-file", "",
+		"file holding the new cluster's own API token, for a ProviderConfig that reads one from a Secret (DigitalOcean)")
 	_ = fs.Parse(args)
 
+	token, err := readToken(*tokenFile)
+	if err != nil {
+		return err
+	}
 	var raw []byte
-	var err error
 	if *payloadPath == "-" {
 		raw, err = io.ReadAll(os.Stdin)
 	} else {
@@ -187,11 +198,28 @@ func runSeed(ctx context.Context, args []string) error {
 		return err
 	}
 	_, err = seed.Run(ctx, bundle, p.Cluster, seed.Options{
-		Timeout:   *timeout,
-		Log:       log,
-		Installer: &seed.KubeInstaller{Operator: op, Agent: ag},
+		Timeout:      *timeout,
+		Log:          log,
+		Installer:    &seed.KubeInstaller{Operator: op, Agent: ag},
+		ClusterToken: token,
 	})
 	return err
+}
+
+// readToken reads an API token from a file, or returns "" for no file.
+func readToken(path string) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(string(b))
+	if tok == "" {
+		return "", fmt.Errorf("%s is empty", path)
+	}
+	return tok, nil
 }
 
 // readManifests concatenates files, and the *.yaml/*.yml files of

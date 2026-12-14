@@ -90,3 +90,43 @@ func TestInstallAnnotatesServiceAccounts(t *testing.T) {
 		t.Error("a ServiceAccount that didn't exist was created")
 	}
 }
+
+// TestInstallWritesClusterCredentials: the cluster's token lands in the
+// Secret its ProviderConfig names.
+func TestInstallWritesClusterCredentials(t *testing.T) {
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := v1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).Build()
+	b, err := Parse(readExample(t, "../../examples/fake/hub.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := b.Plan(hub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc := plan.ProviderConfig
+	pc.Spec.Credentials = v1alpha1.Credentials{
+		Source:    v1alpha1.CredentialsSecret,
+		SecretRef: &v1alpha1.SecretKeyReference{Namespace: DefaultNamespace, Name: testSecret, Key: "token"},
+	}
+	if plan.Credentials, err = clusterCredentials(pc, testToken); err != nil {
+		t.Fatal(err)
+	}
+	if err := (&KubeInstaller{Operator: []byte(operatorSA)}).apply(ctx, c, plan); err != nil {
+		t.Fatal(err)
+	}
+	s := &corev1.Secret{}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: DefaultNamespace, Name: testSecret}, s); err != nil {
+		t.Fatal(err)
+	}
+	if string(s.Data["token"]) != testToken {
+		t.Fatalf("Secret data %v", s.Data)
+	}
+}
