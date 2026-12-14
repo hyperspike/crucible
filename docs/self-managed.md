@@ -169,6 +169,124 @@ The seed then installs crucible-operator and argocd-agent as it does on
 managed clusters. From then on the operator owns its machines, its tokens
 and its upgrades.
 
+## Bare metal provisioning
+
+![Provisioning a bare-metal machine](img/self-managed-baremetal.png)
+
+A cloud creates a machine and hands it user-data. Bare metal does neither:
+something has to power the machine on, boot it from the network, install
+the image and get the machine config to it, without a metadata service.
+The no-bootloader design helps here, because the kernel is already a
+single signed UEFI executable that firmware can fetch over the network.
+
+### Booting from the network
+
+- **UEFI HTTP Boot first, no TFTP.** The firmware fetches the signed
+  kernel over HTTP(S), and Secure Boot checks it as it would from disk.
+  Network cards whose firmware can't do HTTP Boot chain-load iPXE instead.
+- **proxyDHCP.** The site's DHCP server keeps handing out addresses;
+  crucible answers only the network-boot part of the request, so it never
+  has to take over a site's DHCP. dnsmasq and Tinkerbell's boot server work
+  this way.
+- **Install mode.** The network-booted kernel runs `crucible-init`'s stage
+  1 as usual, which starts the agent in install mode. PID 1 still never
+  touches the network. The agent:
+  1. syncs the clock, so the boot server's certificate checks out;
+  2. attests with the TPM and fetches the machine config (see
+     [Machine identity](#machine-identity));
+  3. fetches the root image and checks it against the verity hash in the
+     kernel's command line;
+  4. picks the install disk by rule (size or `/dev/disk/by-id`), and
+     leaves disks meant for Rook alone;
+  5. writes both slots, the boot entries and `BootOrder`;
+  6. reboots, or kexecs, into the installed node, which joins with
+     kubeadm.
+
+### Who serves the boot
+
+The rule that every cluster reconciles itself applies to bare metal too:
+
+- **The first cluster at a site** is booted by the seed, which runs on a
+  machine at the site (a laptop or a small host) as `crucible seed` with
+  a built-in boot server: proxyDHCP and HTTPS.
+- **After the handoff**, the cluster runs its own boot server, as a
+  host-network DaemonSet on its control-plane nodes, and boots its own new
+  machines. No other cluster serves it.
+
+### Power and the BMC
+
+crucible-operator drives each machine's BMC (its out-of-band management
+controller) to set a one-time network boot and power-cycle it. Replace
+rollouts, reprovisioning and health-check remediation on bare metal all
+depend on this.
+
+- **Redfish** is the API crucible uses: a DMTF standard, over HTTPS.
+- **IPMI over the network** is the fallback for older BMCs. Its
+  authentication is weak (RAKP lets an attacker recover password hashes,
+  and some BMCs allow cipher 0), so BMCs belong on an isolated management
+  network either way.
+- **IPMI in band** gives the node its own BMC through the kernel's IPMI
+  drivers (`ipmi_si`, `ipmi_devintf`; OpenIPMI is the userspace library
+  for them). The agent uses it for three things:
+  - **The watchdog.** `ipmi_watchdog` makes the BMC the hardware watchdog
+    that resets a hung boot (see
+    [Booting without a bootloader](#booting-without-a-bootloader)).
+  - **Enrolling BMC credentials.** In install mode the agent creates a
+    BMC user with a random password and hands it to the operator, so
+    nobody types BMC passwords into a Secret.
+  - **Hardware health.** Sensors and the system event log, reported on the
+    Node.
+
+The BMC credentials are held by the cluster itself, which is consistent
+with the rule: no other cluster can power its machines.
+
+### Machine identity
+
+A machine asking to boot is unauthenticated, but its machine config
+carries a bootstrap token. A MAC address is easy to spoof, so it can't be
+what decides who gets secrets.
+
+- Each machine proves its identity with its **TPM**: the boot server
+  checks the endorsement key (EK) certificate, and a credential activation
+  proves the key is in that TPM.
+- A machine crucible hasn't seen before is recorded in a **Pending** state
+  with its EK, serial and MACs, and gets nothing until it's accepted, by a
+  person or by a policy that matches known serials or EKs.
+- The machine config, including the bootstrap token, is only handed to an
+  accepted machine that has just attested. It is never in the boot image.
+
+That needs a new kind for the inventory:
+
+```yaml
+kind: Machine
+spec:
+  pool: workers            # the NodePool it's assigned to, once accepted
+  accepted: true
+  bmc:
+    address: https://10.0.0.21
+    credentialsSecretRef: {name: bmc-r1-u21}   # written by the agent's enrolment
+  installDisk: {minSize: 400Gi, model: "SAMSUNG*"}
+status:
+  phase: Provisioned       # Pending | Accepted | Installing | Provisioned
+  ekHash: sha256:…
+  serial: J3X21A
+  macs: ["3c:fd:fe:…"]
+```
+
+On clouds, crucible creates a NodePool's machines itself. On bare metal,
+a NodePool draws from accepted Machines assigned to it.
+
+### Site networking
+
+- **Interfaces:** bonds, VLANs, LACP and static addresses in the machine
+  config, configured by the agent.
+- **The API server:** a VIP with kube-vip, or BGP where the site runs it.
+- **`LoadBalancer` Services:** MetalLB.
+- **Airgapped sites:** a local registry mirror for CRI-O, and the boot
+  server holding the images. RKE2's airgap bundle, in the borrowed ideas,
+  becomes a requirement here: one versioned bundle of the kernel, root and
+  container images.
+
 ## Datastore
 
 `Cluster.spec.selfManaged.datastore` chooses one of three:
@@ -220,6 +338,56 @@ person. Each provider declares which strategies it supports.
 kexec is unreliable with some GPUs, NICs and firmware, which is why
 the reboot method is a per-pool setting.
 
+**Kubernetes versions.** A new image is only half of a Kubernetes upgrade;
+the control plane's static pods and kubelet configuration change through
+kubeadm. When an image moves to a new Kubernetes version, the agent runs:
+
+- `kubeadm upgrade apply` on the first control-plane node to take it;
+- `kubeadm upgrade node` on every other node, control plane first, then
+  workers.
+
+The operator follows Kubernetes' version skew policy: one minor version at
+a time, and every control-plane node before any worker. A Cluster asked to
+skip a minor version is refused with a condition, not upgraded twice
+behind the user's back.
+
+## Day 2
+
+A managed cloud does these for crucible. Self-managed, the cluster's own
+operator must, or the cluster fails in a way nothing above prevents.
+
+- **etcd backup and restore.** The operator takes etcd snapshots on a
+  schedule to object storage the cluster's identity can write, and the
+  design needs a restore: from losing one member (replace it), and from
+  losing every control-plane node (a new control plane restored from the
+  latest snapshot, driven from outside the dead cluster). Kine moves this
+  to the SQL database's own backups.
+- **Certificate expiry.** kubeadm's certificates last a year and are
+  renewed on upgrade, so a cluster that isn't upgraded for a year stops.
+  The operator renews them ahead of expiry (`kubeadm certs renew`, then a
+  restart of the control-plane static pods) whether or not an upgrade is
+  due, and does the same for agent certificates from the machine CA. The
+  CAs themselves last ten years, and rotating them is an open question.
+- **Break-glass access.** crucible-operator runs inside the cluster, so when
+  the whole cluster is down nothing drives recovery. A `crucible node`
+  CLI talks to the agents' gRPC APIs directly, with a machine-CA client
+  certificate that is kept offline and used only for recovery.
+- **Debugging without SSH.** Through the agent: service and kernel logs,
+  read-only file access, a support bundle, and packet capture. Talos's
+  `talosctl` is the model. `kubectl debug node` covers the cases where
+  kubelet works.
+- **Logs off the node.** The agent forwards `crucible-init`'s ring buffer
+  and the kernel log over OTLP or syslog, so a node's logs outlive the
+  node.
+- **Clock before TLS.** The agent syncs time before it fetches anything
+  over TLS. A machine with a wrong hardware clock otherwise rejects every
+  certificate, including the boot server's.
+- **Disk encryption.** `/var` is encrypted with LUKS, with the key sealed
+  to the TPM against the measured boot, so a disk taken out of the
+  building is unreadable. This matters most on-prem.
+- **Firmware updates** (BIOS, BMC, NICs) are out of scope for now. Redfish
+  can apply them, which leaves the door open.
+
 ## Init
 
 ![The processes on a self-managed node](img/self-managed-node.png)
@@ -267,7 +435,7 @@ starts first and restarts if it exits. A crash in the agent costs a few
 seconds of its API, never the node. It:
 
 - brings up networking and time sync, then fetches the machine config from
-  user-data;
+  user-data, or from the boot server on bare metal;
 - applies the machine config at first boot and runs kubeadm;
 - serves a **gRPC API over mTLS** (with tonic) to the cluster's
   crucible-operator;
@@ -561,8 +729,8 @@ leaked token from reaching any other cluster.
 - **Firmware and `BootNext`.** Which hardware honours `BootNext` and
   `BootOrder` reliably, and whether any target needs `crucible-boot`.
 - **Image distribution.** Where to publish images, how to sign them, and
-  whether each provider imports them as cloud images (Hetzner snapshots) or
-  boots them some other way (iPXE on bare metal).
+  how each provider takes them: cloud images (Hetzner snapshots), or the
+  boot server on bare metal.
 - **Issuing agent certificates.** Who signs the agent's certificate at
   join time: crucible-operator, through a CSR the agent presents with its
   bootstrap token, or a small signer on the control-plane nodes, like
@@ -581,7 +749,20 @@ leaked token from reaching any other cluster.
   pools offer it, and whether Kata or gVisor is needed alongside it. See
   [Agent sandboxing](#agent-sandboxing).
 - **Load balancer for the API server.** A cloud load balancer where there is
-  one; kube-vip or a VIP on bare metal.
+  one; kube-vip or BGP on bare metal.
+- **The CNI.** Not chosen. Cilium is owned by Cisco and Calico by Tigera,
+  so the vendor question that shaped the runtime choice applies here too.
+- **Machine acceptance.** What a site's acceptance policy can match on
+  (serials, EKs, an allowlist from a purchase order), and what happens to
+  machines whose TPM has no EK certificate.
+- **The boot server's availability.** One DaemonSet pod per control-plane
+  node answering proxyDHCP, and what happens when a site's network blocks
+  it.
+- **Restoring a dead control plane.** Who runs the restore when nothing in
+  the cluster is running: the `crucible node` CLI, or a seed launched with
+  a restore action.
+- **Rotating the CAs.** The Kubernetes CA and the machine CA both expire,
+  in ten years, and rotating either touches every node.
 
 ## Phasing
 
@@ -590,13 +771,18 @@ leaked token from reaching any other cluster.
    kubeadm init and join. Test it against the Fake provider and local VMs.
    Its exit criteria include running Rook/Ceph, an iSCSI CSI driver with
    multipath, and LVM thin provisioning.
-2. Add the `selfManaged` API, the bootstrap token issuer, and Replace
-   rollouts.
-3. Add the agent's gRPC API and machine CA, then InPlace upgrades: slot
-   writes, kexec and soft-reboot in `crucible-init`, and the boot
-   assessment.
+2. Add the `selfManaged` API, the bootstrap token issuer, Replace
+   rollouts, etcd snapshots and certificate renewal. A cluster that can't
+   be restored or that stops after a year isn't usable, so these come
+   before anything else depends on it.
+3. Add the agent's gRPC API and machine CA, the `crucible node` CLI, then
+   InPlace upgrades: slot writes, kexec and soft-reboot in
+   `crucible-init`, `BootNext` and `BootOrder`, and the kubeadm upgrade
+   steps.
 4. Add Hetzner as the first real provider, once someone asks for it.
-5. Add Kine and bare metal.
+5. Add Kine and bare metal: the boot server (proxyDHCP and HTTPS), install
+   mode, Redfish and in-band IPMI, TPM attestation, the `Machine` kind, and
+   the etcd restore drill.
 6. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
    port-forward through CRI-O, Agent Sandbox warm pools and how fast they
    start, and the admission policy. Choose krun or Kata on the results.
