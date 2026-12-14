@@ -160,14 +160,17 @@ user-data. The machine config holds:
 - the datastore endpoint;
 - labels and taints.
 
-The first control-plane node runs `kubeadm init`. The others, and workers,
-run `kubeadm join` with a bootstrap token and the CA hash. Bootstrap tokens
+The first control-plane node runs `kubeadm init`, without kube-proxy
+(`--skip-phases=addon/kube-proxy`; see [Networking](#networking)). The
+others, and workers, run `kubeadm join` with a bootstrap token and the CA
+hash. Bootstrap tokens
 expire. After the handoff, the cluster's operator issues fresh ones for each
 NodePool when it scales up, so nothing long-lived sits in user-data.
 
-The seed then installs crucible-operator and argocd-agent as it does on
-managed clusters. From then on the operator owns its machines, its tokens
-and its upgrades.
+The seed then installs Cilium, because no pod networking or Service
+routing exists until it runs, and then crucible-operator and argocd-agent
+as it does on managed clusters. From then on the operator owns its
+machines, its tokens and its upgrades.
 
 ## Bare metal provisioning
 
@@ -276,12 +279,46 @@ status:
 On clouds, crucible creates a NodePool's machines itself. On bare metal,
 a NodePool draws from accepted Machines assigned to it.
 
+### Site survey
+
+Several install decisions depend on the network, and getting them wrong
+fails slowly and confusingly. So before a machine is accepted, the agent
+collects facts about its network in install mode and records them on the
+`Machine`'s status, beside its TPM attestation:
+
+| Fact | What depends on it |
+| --- | --- |
+| NICs, link speed, the LACP partner | Bond setup, and whether the switch side matches |
+| LLDP neighbours: the switch and port each NIC is plugged into | Bond and VLAN checks, and configuring switch ports at all |
+| Path MTU, and whether jumbo frames get through | Cilium's MTU, and whether a tunnel fits |
+| Whether nodes share a layer-2 network or are routed | L2 announcements and kube-vip's ARP mode, or BGP |
+| BGP routers and their ASN | Cilium's BGP peering, and whether native routing is possible |
+| DHCP servers seen, and whether boot requests cross subnets | proxyDHCP works only within one layer-2 network; across subnets the router needs a DHCP relay |
+| Free addresses for the API VIP and the LoadBalancer pool | An ARP sweep, so crucible never takes an address in use |
+| Gateway, DNS, NTP, and the route to image registries | Whether images can be pulled, or the site needs the airgap bundle |
+| Whether the BMC network is reachable | Redfish and IPMI |
+
+LLDP takes a small listener, in Rust, in the agent. The same checks run
+from the seed host as `crucible site survey`, before the first cluster at a
+site exists.
+
+The operator compares the facts with the Cluster's spec and refuses to
+install, with a condition saying why, when they don't match: native
+routing asked for with no BGP router seen, a path MTU smaller than the
+configured one, a LoadBalancer pool that overlaps addresses in use. This
+is a survey and a preflight check, not a topology mapper; it answers the
+questions the install depends on.
+
 ### Site networking
 
 - **Interfaces:** bonds, VLANs, LACP and static addresses in the machine
   config, configured by the agent.
-- **The API server:** a VIP with kube-vip, or BGP where the site runs it.
-- **`LoadBalancer` Services:** MetalLB.
+- **The API server:** a VIP with kube-vip, as a static pod on the
+  control-plane nodes, in ARP mode on a shared layer-2 network or BGP
+  where the site routes.
+- **`LoadBalancer` Services:** Cilium's LB-IPAM assigns their addresses,
+  and its BGP control plane or L2 announcements advertise them, so there's
+  no MetalLB.
 - **Airgapped sites:** a local registry mirror for CRI-O, and the boot
   server holding the images. RKE2's airgap bundle, in the borrowed ideas,
   becomes a requirement here: one versioned bundle of the kernel, root and
@@ -298,6 +335,39 @@ a NodePool draws from accepted Machines assigned to it.
 - **Kine**: kine in front of a SQL database (pivot#209, section 4). kine
   serves the etcd API, so kubeadm treats it as external etcd. Control-plane
   nodes become stateless, which makes replacing them cheap.
+
+## Networking
+
+The CNI is **Cilium, without kube-proxy**, on every self-managed cluster.
+Cilium's eBPF datapath replaces kube-proxy's Service routing, so the host
+needs no iptables rules and no iptables binary.
+
+- **kubeadm skips kube-proxy**, and the seed installs Cilium before
+  anything else that needs pod networking.
+- **Cilium is given the API server's real address**
+  (`k8sServiceHost` and `k8sServicePort`): the cloud load balancer, or the
+  kube-vip address on bare metal. Without kube-proxy, nothing routes the
+  `kubernetes` Service's ClusterIP until Cilium itself runs.
+- **Routing mode follows the site:** native routing, with BGP, where the
+  site survey finds a BGP router, and tunnelling (VXLAN or Geneve)
+  everywhere else. Tunnelling works anywhere but costs MTU and some
+  throughput.
+- **Encryption between nodes** with WireGuard is one setting on top of
+  either.
+- **LoadBalancer Services** use Cilium's LB-IPAM, with BGP or L2
+  announcements.
+- **The kernel** is built with the eBPF features Cilium needs, and
+  `crucible-init` mounts the BPF filesystem (`/sys/fs/bpf`) alongside the
+  cgroup v2 hierarchy.
+- **CNI binaries need an executable, writable place.** Cilium's DaemonSet
+  copies its CNI plugin to the host, which a read-only root doesn't allow.
+  CRI-O's CNI plugin directory is a directory on `/var`, exempt from the
+  `noexec` mount like the runtime's snapshot directory.
+
+Cilium is a graduated CNCF project. Isovalent, which leads it, is now part
+of Cisco, so it carries the same kind of single-vendor risk recorded for
+CRI-O, and the same answer: the CNI is a standard interface, and switching
+changes the cluster's add-ons, not the design.
 
 ## Upgrades
 
@@ -531,8 +601,9 @@ kexec and dm-verity need no binary: `crucible-init` calls
 `kexec_file_load`, and the kernel sets up the verity root from
 `dm-mod.create=`. kubeadm's preflight checks look for host tools such as
 `nsenter`, `ip`, `iptables`, `ethtool` and `socat`. Most of those checks
-are warnings, and a CNI that runs entirely in containers needs few of the
-tools. The list should be pinned for each Kubernetes version.
+are warnings. Cilium runs entirely in containers and replaces kube-proxy,
+so the host needs no iptables. The list should be pinned for each
+Kubernetes version.
 
 What musl means for the tools on the root:
 
@@ -750,8 +821,6 @@ leaked token from reaching any other cluster.
   [Agent sandboxing](#agent-sandboxing).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or BGP on bare metal.
-- **The CNI.** Not chosen. Cilium is owned by Cisco and Calico by Tigera,
-  so the vendor question that shaped the runtime choice applies here too.
 - **Machine acceptance.** What a site's acceptance policy can match on
   (serials, EKs, an allowlist from a purchase order), and what happens to
   machines whose TPM has no EK certificate.
@@ -768,7 +837,8 @@ leaked token from reaching any other cluster.
 
 1. Build the image with mkosi, and write `crucible-init` (both stages and
    the service supervisor) and the node agent, with only first boot and
-   kubeadm init and join. Test it against the Fake provider and local VMs.
+   kubeadm init and join, and Cilium without kube-proxy. Test it against
+   the Fake provider and local VMs.
    Its exit criteria include running Rook/Ceph, an iSCSI CSI driver with
    multipath, and LVM thin provisioning.
 2. Add the `selfManaged` API, the bootstrap token issuer, Replace
@@ -781,8 +851,8 @@ leaked token from reaching any other cluster.
    steps.
 4. Add Hetzner as the first real provider, once someone asks for it.
 5. Add Kine and bare metal: the boot server (proxyDHCP and HTTPS), install
-   mode, Redfish and in-band IPMI, TPM attestation, the `Machine` kind, and
-   the etcd restore drill.
+   mode, the site survey and its preflight checks, Redfish and in-band
+   IPMI, TPM attestation, the `Machine` kind, and the etcd restore drill.
 6. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
    port-forward through CRI-O, Agent Sandbox warm pools and how fast they
    start, and the admission policy. Choose krun or Kata on the results.
