@@ -3,36 +3,39 @@ module hyperspike.io/crucible
 go 1.27.0
 
 require (
+	github.com/aws/aws-sdk-go-v2 v1.49.1
+	github.com/aws/aws-sdk-go-v2/config v1.33.30
+	github.com/aws/aws-sdk-go-v2/service/ec2 v1.354.0
+	github.com/aws/aws-sdk-go-v2/service/eks v1.107.1
+	github.com/aws/aws-sdk-go-v2/service/eventbridge v1.56.1
+	github.com/aws/aws-sdk-go-v2/service/iam v1.71.0
+	github.com/aws/aws-sdk-go-v2/service/sqs v1.54.1
+	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1
+	github.com/aws/smithy-go v1.30.0
+	github.com/go-logr/logr v1.4.3
 	github.com/onsi/ginkgo/v2 v2.27.4
 	github.com/onsi/gomega v1.39.0
+	k8s.io/api v0.37.0
 	k8s.io/apimachinery v0.37.0
 	k8s.io/client-go v0.37.0
 	sigs.k8s.io/controller-runtime v0.25.0
+	sigs.k8s.io/yaml v1.6.0
 )
 
 require (
 	cel.dev/expr v0.25.1 // indirect
 	github.com/Masterminds/semver/v3 v3.4.0 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
-	github.com/aws/aws-sdk-go-v2 v1.49.1 // indirect
-	github.com/aws/aws-sdk-go-v2/config v1.33.30 // indirect
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.11 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.13 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/configsources v1.5.16 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/endpoints/v2 v2.8.16 // indirect
 	github.com/aws/aws-sdk-go-v2/internal/v4a v1.5.16 // indirect
-	github.com/aws/aws-sdk-go-v2/service/ec2 v1.354.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/eks v1.107.1 // indirect
-	github.com/aws/aws-sdk-go-v2/service/eventbridge v1.56.1 // indirect
-	github.com/aws/aws-sdk-go-v2/service/iam v1.71.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/accept-encoding v1.13.28 // indirect
 	github.com/aws/aws-sdk-go-v2/service/internal/presigned-url v1.14.16 // indirect
 	github.com/aws/aws-sdk-go-v2/service/signin v1.15.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sqs v1.54.1 // indirect
 	github.com/aws/aws-sdk-go-v2/service/sso v1.40.0 // indirect
 	github.com/aws/aws-sdk-go-v2/service/ssooidc v1.45.0 // indirect
-	github.com/aws/aws-sdk-go-v2/service/sts v1.56.1 // indirect
-	github.com/aws/smithy-go v1.30.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/blang/semver/v4 v4.0.0 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
@@ -43,7 +46,6 @@ require (
 	github.com/felixge/httpsnoop v1.0.4 // indirect
 	github.com/fsnotify/fsnotify v1.9.0 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.1 // indirect
-	github.com/go-logr/logr v1.4.3 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
 	github.com/go-logr/zapr v1.3.0 // indirect
 	github.com/go-openapi/jsonpointer v1.0.0 // indirect
@@ -110,7 +112,6 @@ require (
 	google.golang.org/protobuf v1.36.12-0.20260120151049-f2248ac996af // indirect
 	gopkg.in/evanphx/json-patch.v4 v4.13.0 // indirect
 	gopkg.in/inf.v0 v0.9.1 // indirect
-	k8s.io/api v0.37.0 // indirect
 	k8s.io/apiextensions-apiserver v0.37.0 // indirect
 	k8s.io/apiserver v0.37.0 // indirect
 	k8s.io/component-base v0.37.0 // indirect
@@ -122,5 +123,4 @@ require (
 	sigs.k8s.io/json v0.0.0-20250730193827-2d320260d730 // indirect
 	sigs.k8s.io/randfill v1.0.0 // indirect
 	sigs.k8s.io/structured-merge-diff/v6 v6.4.2 // indirect
-	sigs.k8s.io/yaml v1.6.0 // indirect
 )

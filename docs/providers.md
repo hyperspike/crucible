@@ -60,7 +60,7 @@ SDK's interfaces (or a local emulator), covering adoption by tag and every
 | Provider | Network | Cluster | NodePool | Identity | Seed launcher |
 | --- | --- | --- | --- | --- | --- |
 | Fake | yes | yes | yes | yes | in-process |
-| AWS | | | | | |
+| AWS | yes | yes | yes | yes | not yet |
 | GCP | | | | | |
 | Azure | | | | | |
 | DigitalOcean | | | | n/a | |

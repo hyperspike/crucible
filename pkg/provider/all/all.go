@@ -11,5 +11,6 @@ package all
 
 import (
 	// Each provider registers itself with provider.Register in init.
+	_ "hyperspike.io/crucible/pkg/provider/aws"
 	_ "hyperspike.io/crucible/pkg/provider/fake"
 )

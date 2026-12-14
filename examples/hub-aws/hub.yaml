@@ -40,6 +40,8 @@ spec:
   version: "1.37"
   networkRef:
     name: hub
+  aws:
+    karpenter: {}
 ---
 apiVersion: crucible.hyperspike.io/v1alpha1
 kind: NodePool
@@ -72,3 +74,21 @@ spec:
   aws:
     policyARNs:
       - arn:aws:iam::111111111111:policy/crucible-operator
+---
+# Karpenter's controller, through EKS Pod Identity.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: karpenter
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  serviceAccount:
+    namespace: kube-system
+    name: karpenter
+  aws:
+    builtinPolicies:
+      - Karpenter

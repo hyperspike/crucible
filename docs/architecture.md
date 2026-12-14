@@ -109,18 +109,22 @@ Done:
 - The CLI: `crucible bootstrap` and `crucible seed`.
 - The Fake provider and an in-process launcher, which the tests use to run
   the whole flow (create, adopt, delete, seed lifecycle).
+- The AWS provider: VPC, EKS without add-ons, managed node groups, IAM with
+  Pod Identity, and Karpenter's AWS resources. See [AWS](aws.md).
 
 Next:
 
-- [ ] The first real provider. AWS (EKS, VPC, IAM with Pod Identity) is the
-  one the seed design was drawn for.
+- [ ] Installing what EKS add-ons would have: the seed applies a CNI,
+  CoreDNS and the EKS Pod Identity agent before crucible-operator, which
+  can't get credentials until the agent runs.
 - [ ] The AWS seed: a Lambda handler around `seed.Run`, and the seed AMI.
 - [ ] `crucible account init`: installing the seed function and its role in a
   workload account, and the hub's invoke-only role.
 - [ ] Packaging crucible-operator's and argocd-agent's manifests into the seed
   (today `crucible seed` reads them from files).
-- [ ] Karpenter: installing it, and its Identity, on clusters whose provider
-  supports it.
+- [ ] Karpenter: installing it on clusters whose provider supports it. On
+  AWS, its node role, interruption queue and controller policy already
+  exist (`spec.aws.karpenter`, the `Karpenter` built-in policy).
 - [ ] Release: images, the operator's install manifests, and a pivot
   component that installs crucible-operator on the hub.
 

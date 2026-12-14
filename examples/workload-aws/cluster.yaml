@@ -44,6 +44,10 @@ spec:
   hub:
     principal: agent.hub.example.com:8443
     mode: Autonomous
+  # Karpenter's node role, access entry, interruption queue and discovery
+  # tags. Its controller's permissions are the karpenter Identity below.
+  aws:
+    karpenter: {}
 ---
 apiVersion: crucible.hyperspike.io/v1alpha1
 kind: NodePool
@@ -88,5 +92,6 @@ spec:
     namespace: kube-system
     name: karpenter
   aws:
-    policyARNs:
-      - arn:aws:iam::222222222222:policy/karpenter-controller
+    # crucible writes Karpenter's controller policy, scoped to this cluster.
+    builtinPolicies:
+      - Karpenter
