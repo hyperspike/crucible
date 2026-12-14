@@ -74,8 +74,9 @@ At boot, `crucible-init` runs first from the initramfs (stage 1). It sets
 up the dm-verity root from the hash on the kernel command line, mounts it
 read-only and switches root into it, then runs again from the new root as
 PID 1 (stage 2; see [init](#init)). The root holds `crucible-init`, the node
-agent, containerd, kubelet and kubeadm at fixed versions. Persistent
-state (`/var/lib/kubelet`, `/var/lib/containerd`, `/var/lib/etcd`) lives on
+agent, `crucible-devd`, the container runtime, kubelet and kubeadm at fixed
+versions. Persistent state (`/var/lib/kubelet`, the runtime's state,
+`/var/lib/etcd`) lives on
 a separate partition. Everything else is either part of the image or is
 regenerated at boot.
 
@@ -94,7 +95,7 @@ line, so A/B still works. It needs the storage drivers built into the
 kernel rather than as modules, which is worth it for the images crucible
 controls.
 
-One image version pins the kernel, containerd and the Kubernetes minor
+One image version pins the kernel, the container runtime and the Kubernetes minor
 version together. Upgrading Kubernetes means rolling out a new image.
 
 ## Bootstrapping
@@ -186,9 +187,10 @@ so nothing that parses input from the network runs in it.
   - mount `/proc`, `/sys`, `/dev`, the cgroup v2 hierarchy and `/var`;
   - reap orphaned processes;
   - start and supervise a fixed list of services, compiled in rather than
-    read from unit files: udev, the node agent, containerd and kubelet;
-  - put each service in its own cgroup, and delegate a subtree to
-    containerd and kubelet;
+    read from unit files: `crucible-devd`, the node agent, the container
+    runtime and kubelet;
+  - put each service in its own cgroup, and delegate a subtree to the
+    container runtime and kubelet;
   - keep each service's output in a ring buffer;
   - shut down, reboot, kexec and soft-reboot.
 
@@ -200,11 +202,11 @@ change to the node.
 
 Without systemd:
 
-- kubelet and containerd use the `cgroupfs` cgroup driver, not `systemd`.
+- kubelet and the container runtime use the `cgroupfs` cgroup driver, not
+  `systemd`.
 - Logs come from `crucible-init`'s ring buffer, streamed by the agent, not
   from journald.
-- Device events come from a standalone udev daemon (systemd-udevd runs
-  without systemd as PID 1, or eudev).
+- Device events go to `crucible-devd`, not udev (see [Devices](#devices)).
 - Networking and time sync are the agent's, not networkd's or timesyncd's.
 
 ## The node agent
@@ -235,6 +237,119 @@ The agent's server certificate is signed by a **machine CA**, separate
 from the Kubernetes CA, so a leaked kubelet credential can't call the
 agent, and the reverse. The agent gets its certificate at join time. Only
 the cluster's crucible-operator holds a client certificate.
+
+## Devices
+
+Device events go to `crucible-devd`, a small Rust service. `crucible-init`
+starts it before the agent, because NIC drivers may be modules and the agent
+needs the network to fetch the machine config. It is a service of its own,
+not part of the agent, so that an agent restart never leaves a gap in device
+handling. Its input comes from the kernel, not the network.
+
+It:
+
+- listens on the kernel's uevent netlink socket;
+- at startup, writes `add` to every `/sys/**/uevent` file, so the kernel
+  replays an event for each device present at boot, and one code path
+  handles both boot and hotplug;
+- loads modules: it looks up a device's `MODALIAS` in `modules.alias`,
+  resolves dependencies from `modules.dep`, and calls `finit_module`
+  itself, so the image needs neither `modprobe` nor kmod;
+- creates the `/dev/disk/by-*` symlinks: `by-partuuid` and `by-partlabel`
+  from the GPT, `by-id` from sysfs (NVMe and SCSI serials, WWIDs), and
+  `by-uuid` and `by-label` from a small superblock reader for the
+  filesystems the image supports (ext4, xfs, vfat);
+- applies a small, compiled-in set of ownership and permission rules, such
+  as `/dev/kvm` for krun.
+
+It leaves to the kernel what the kernel already does: devtmpfs creates
+device nodes, and the kernel loads firmware from `/lib/firmware` itself.
+Network interfaces keep the kernel's names; the machine config names them
+by MAC address where that matters.
+
+The risk is **compatibility with udev's consumers**. Some CSI node plugins
+run `udevadm` in their containers or read udev's database under `/run/udev`
+(lsblk reads it too). LVM, multipath and Rook/Ceph's `ceph-volume` depend
+on udev's events and database. `crucible-devd` can write the parts of
+`/run/udev/data` those tools read, and re-send processed events on udev's
+netlink group. How much of that it needs is settled by testing the storage
+drivers crucible targets (Hetzner's CSI driver, Rook/Ceph) before it is
+built.
+
+If that turns out to be too much to write, the fallback is to package
+**eudev** for the pools that need it, as a separate image variant, the way
+krun would be (see [Container runtime](#container-runtime)). eudev is C and
+links libkmod and libblkid dynamically, so it brings a dynamic loader back
+into that variant's root. It also has a small maintainer base. It's a
+fallback, not the plan.
+
+## Container runtime
+
+Status: under consideration. Nothing in this section is decided.
+
+**A fully static root.** If every binary on the root is statically linked,
+the image has no shared libc, no `ld.so` and no `/lib`. There is no libc to
+patch separately, and nothing for `LD_PRELOAD` to hook.
+
+| Binary | Language | How it's static |
+| --- | --- | --- |
+| `crucible-init`, `crucible-agent`, `crucible-devd` | Rust | Built for `*-unknown-linux-musl` |
+| kubelet, kubeadm, CNI plugins | Go | Upstream builds with `CGO_ENABLED=0` |
+| CRI-O or containerd | Go | CRI-O's static release bundles (to confirm for the pinned version), or containerd's `containerd-static` release |
+| crun | C | crun's static releases, or built against musl |
+| `mount`, `mkfs.ext4`, `mkfs.xfs` | C | util-linux, e2fsprogs and xfsprogs built against musl |
+
+kexec, dm-verity and module loading need no binary at all: `crucible-init`
+calls `kexec_file_load`, the kernel sets up the verity root from
+`dm-mod.create=`, and `crucible-devd` calls `finit_module`. kubeadm's
+preflight checks look for host tools such as `nsenter`, `ip`, `iptables`,
+`ethtool` and `socat`. Most of those checks are warnings, and a CNI that
+runs entirely in containers needs few of the tools. The list should be
+pinned for each Kubernetes version.
+
+The C binaries use musl, not static glibc, whose NSS and `dlopen` don't
+work when it's linked statically. The Rust binaries use mimalloc or
+jemalloc rather than musl's allocator, which is slow under heavy threading.
+A static binary can still run from `/var`, so `/var` is mounted `noexec`
+except for the runtime's snapshot directory.
+
+**crun** as the OCI runtime, instead of runc. It starts containers faster
+and uses less memory, and it's built for cgroup v2, which suits
+`cgroupfs`. It would be built without systemd support. It's GPLv2+, so
+the image offers its source, as it already must for the kernel. youki, an
+OCI runtime in Rust (a CNCF sandbox project), is one to look at again as it
+matures.
+
+**CRI-O or containerd:**
+
+- **CRI-O** implements only the CRI, so there's less on the node. Its minor
+  versions follow Kubernetes', which fits an image that pins the Kubernetes
+  minor. crun is its default runtime. Its pod monitor, conmon-rs, is
+  written in Rust. Its drop-in config files are easy for the agent to
+  render.
+- **containerd** is what EKS, GKE and AKS run. It has more extensions,
+  such as the lazy-pulling snapshotters stargz, nydus and SOCI, and more
+  vendors behind it.
+
+CRI-O, crun, conmon-rs and libkrun all come largely from one vendor's
+`containers` organization. That's a risk to record, not a blocker: CRI-O is
+a graduated CNCF project, and the CRI is a standard interface, so switching
+runtimes later changes the image and kubelet's runtime endpoint, not the
+design. The lean is CRI-O.
+
+**krun** as an optional RuntimeClass. krun is crun built with libkrun, and
+it runs each container in a KVM microVM. It needs `/dev/kvm`, which bare
+metal has and most cloud VMs don't without nested virtualization, so it's
+enabled per pool. crun loads libkrun and libkrunfw as shared libraries,
+which a static root can't do, so krun pools would use a separate image
+variant that adds a dynamic loader and those two libraries. libkrun's
+documentation describes the guest and the VMM as one security context (to
+confirm against the current docs). crun-krun keeps the container's
+namespaces, cgroups and seccomp profile around the VMM, so krun adds a
+layer rather than replacing the container sandbox. A NodePool would select
+the variant and list `runtimeClasses: [krun]`. crucible-operator would then
+create the `RuntimeClass` with a node selector, so krun pods only land on
+those pools. It isn't in the first version.
 
 ## API sketch
 
@@ -293,14 +408,20 @@ leaked token from reaching any other cluster.
   can reach.
 - **The agent API's schema.** Which calls the agent offers, which roles
   can call which of them, and how the API is versioned across images.
+- **udev compatibility.** How much of udev's database and event format
+  `crucible-devd` has to reproduce for the CSI drivers crucible targets,
+  and whether any pool needs the eudev variant instead.
+- **The container runtime.** CRI-O or containerd, crun, and whether krun
+  and image variants are worth their cost. See
+  [Container runtime](#container-runtime).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or a VIP on bare metal.
 
 ## Phasing
 
 1. Build the image with mkosi, and write `crucible-init` (both stages and
-   the service supervisor) and the node agent, with only first boot and
-   kubeadm init and join. Test it against the Fake provider and local VMs.
+   the service supervisor), `crucible-devd` and the node agent, with only
+   first boot and kubeadm init and join. Test it against the Fake provider and local VMs.
 2. Add the `selfManaged` API, the bootstrap token issuer, and Replace
    rollouts.
 3. Add the agent's gRPC API and machine CA, then InPlace upgrades: slot
