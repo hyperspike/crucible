@@ -1,20 +1,20 @@
 # Self-managed clusters (design)
 
 Status: proposal. Nothing here is built yet. The managed path (EKS, GKE, AKS,
-DOKS, LKE) comes first.
+DOKS) comes first.
 
 This document covers two things: which clouds crucible supports next, and
 how it will run Kubernetes where no cloud runs the control plane for it. The
 answer to the second is a small kubeadm-based distribution of crucible's
-own: an immutable OS image, kubeadm, and a node agent, all reconciled by the
-cluster's own crucible-operator.
+own: an immutable OS image with its own init, kubeadm, and a node agent, all
+reconciled by the cluster's own crucible-operator.
 
 ## Providers
 
 | Provider | Kind | Plan |
 | --- | --- | --- |
-| AWS, GCP, Azure | managed | done |
-| DigitalOcean, Linode | managed | next |
+| AWS, GCP, Azure, DigitalOcean | managed | done |
+| Linode | self-managed | once self-managed works; standard LKE can't join a VPC |
 | Scaleway, OVHcloud | managed | if users ask |
 | Hetzner | self-managed | if users ask; the first self-managed target |
 | Bare metal, on-prem | self-managed | after Hetzner |
@@ -22,8 +22,8 @@ cluster's own crucible-operator.
 Not planned: Oracle Cloud (OKE). Not used as dependencies: Talos, k3s and
 RKE2. crucible's distribution borrows ideas from all three (see below), but
 it shouldn't rest on a project whose stewardship it can't count on.
-kubeadm, etcd, kine and the systemd tooling are community projects with no
-single vendor.
+kubeadm, etcd and kine are community projects with no single vendor, and
+the parts crucible writes itself (init and the node agent) are its own.
 
 ## Why a distribution of our own
 
@@ -47,10 +47,12 @@ agent and the operator logic, which is what this document describes.
 
 | From | Idea | In crucible |
 | --- | --- | --- |
-| Talos | No SSH; nodes managed only through an API | The node agent is the only way in |
+| Talos | No SSH; nodes managed only through an API | The node agent's gRPC API is the only way in |
+| Talos | Its own PID 1 instead of a general-purpose init | `crucible-init`, in Rust, with the gRPC agent kept out of PID 1 |
 | Talos | One declarative config document per node | A machine config rendered from the Cluster or NodePool and delivered as user-data |
-| Talos | Read-only root that the initramfs pivots into | A UKI with a dm-verity root; only `/var` persists |
-| Talos | A/B images, rollback, kexec into new kernels | systemd-sysupdate, boot assessment, `systemctl kexec` |
+| Talos | Read-only root that the initramfs pivots into | A UKI with a dm-verity root that `crucible-init` switches into; only `/var` persists |
+| Talos | A/B images, rollback, kexec into new kernels | The agent writes the inactive slot; systemd-boot's boot counting; kexec from `crucible-init` |
+| Talos | A machine CA separate from the Kubernetes CA (trustd) | Agent certificates signed by a machine CA, issued at join |
 | k3s | kine as the datastore | `datastore: Kine`, through kubeadm's external etcd support |
 | k3s | Joins pinned to the cluster CA | kubeadm bootstrap tokens with `caCertHashes`, short-lived and per pool |
 | k3s | Upgrades driven from inside the cluster | The cluster's own operator drives every upgrade |
@@ -68,18 +70,29 @@ The OS is one file: a **unified kernel image (UKI)** built with **mkosi**.
 It contains the kernel, the initramfs, the kernel command line and the
 dm-verity root hash, and it is signed for Secure Boot.
 
-At boot, the initramfs checks the root filesystem against the hash in the
-UKI, mounts it read-only and switches root into it. The root holds
-containerd, kubelet, kubeadm and the node agent at fixed versions. Persistent
+At boot, `crucible-init` runs first from the initramfs (stage 1). It sets
+up the dm-verity root from the hash on the kernel command line, mounts it
+read-only and switches root into it, then runs again from the new root as
+PID 1 (stage 2; see [init](#init)). The root holds `crucible-init`, the node
+agent, containerd, kubelet and kubeadm at fixed versions. Persistent
 state (`/var/lib/kubelet`, `/var/lib/containerd`, `/var/lib/etcd`) lives on
 a separate partition. Everything else is either part of the image or is
 regenerated at boot.
 
-Partitions are A/B. **systemd-sysupdate** writes a new version to the
-inactive slot. **systemd-boot's automatic boot assessment** gives the new
-entry a fixed number of tries; the node agent marks the boot good only once
-kubelet is Ready. If that never happens, the next boot falls back to the old
-slot, so a bad image rolls itself back without anyone logging in.
+Partitions are A/B. The node agent writes a new version to the inactive
+slot, after checking the image's signature. The bootloader is
+**systemd-boot**, which is only a UEFI program and doesn't need systemd as
+PID 1. Its **automatic boot assessment** gives the new entry a fixed number
+of tries, counted in the entry's file name. The node agent marks the boot
+good, by renaming that file, only once kubelet is Ready. If that never
+happens, the next boot falls back to the old slot, so a bad image rolls
+itself back without anyone logging in.
+
+The kernel can also set up the verity root itself, from `dm-mod.create=` on
+the command line, with no initramfs at all. Each UKI carries its own command
+line, so A/B still works. It needs the storage drivers built into the
+kernel rather than as modules, which is worth it for the images crucible
+controls.
 
 One image version pins the kernel, containerd and the Kubernetes minor
 version together. Upgrading Kubernetes means rolling out a new image.
@@ -131,12 +144,13 @@ at a time (or `maxUnavailable` at a time for workers):
 3. Apply the change, using the pool's strategy:
    - **Replace**: create a new machine from the new image and config, wait
      for it to be Ready, then delete the old one.
-   - **InPlace**: set the node's target version. The node agent runs
-     systemd-sysupdate, then:
+   - **InPlace**: the operator calls the node agent's `Upgrade`. The agent
+     writes the inactive slot, then asks `crucible-init` for one of:
      - **kexec** into the new UKI if the kernel changed. This skips
        firmware and POST, so the reboot takes seconds.
-     - **soft-reboot** if only userspace changed. It switches to the new
-       root without restarting the kernel. It needs systemd 254 or later.
+     - **soft-reboot** if only userspace changed. `crucible-init` stops
+       every service, switches root into the new slot and re-executes
+       itself, without restarting the kernel.
      - **a full reboot** where kexec is unreliable, or when the pool says
        so.
 4. Wait for kubelet to be Ready and for the agent to mark the boot good.
@@ -155,21 +169,72 @@ person. Each provider declares which strategies it supports.
 kexec is unreliable with some GPUs, NICs and firmware, which is why
 the reboot method is a per-pool setting.
 
+## Init
+
+![The processes on a self-managed node](img/self-managed-node.png)
+
+A node runs no general-purpose init. PID 1 is `crucible-init`, written in
+Rust, and it does as little as it can. If PID 1 exits, the kernel panics,
+so nothing that parses input from the network runs in it.
+
+`crucible-init` is one binary with two stages:
+
+- **Stage 1**, in the initramfs: set up the dm-verity root, mount it
+  read-only, and switch root into it. With `dm-mod.create=` this stage is
+  skipped.
+- **Stage 2**, as PID 1 in the real root:
+  - mount `/proc`, `/sys`, `/dev`, the cgroup v2 hierarchy and `/var`;
+  - reap orphaned processes;
+  - start and supervise a fixed list of services, compiled in rather than
+    read from unit files: udev, the node agent, containerd and kubelet;
+  - put each service in its own cgroup, and delegate a subtree to
+    containerd and kubelet;
+  - keep each service's output in a ring buffer;
+  - shut down, reboot, kexec and soft-reboot.
+
+Its only API is a Unix socket that only root can open. The socket offers
+service status, start, stop and restart, log streaming, and reboot with a
+mode (full, kexec or soft). It accepts nothing from the network. The list
+of services is fixed, so a change to it is a new image, like any other
+change to the node.
+
+Without systemd:
+
+- kubelet and containerd use the `cgroupfs` cgroup driver, not `systemd`.
+- Logs come from `crucible-init`'s ring buffer, streamed by the agent, not
+  from journald.
+- Device events come from a standalone udev daemon (systemd-udevd runs
+  without systemd as PID 1, or eudev).
+- Networking and time sync are the agent's, not networkd's or timesyncd's.
+
 ## The node agent
 
-A small daemon in the image runs as a systemd unit, not as a pod, so it
-works before kubelet does and while kubelet is broken. It:
+`crucible-agent` is a separate process, also in Rust, which `crucible-init`
+starts first and restarts if it exits. A crash in the agent costs a few
+seconds of its API, never the node. It:
 
+- brings up networking and time sync, then fetches the machine config from
+  user-data;
 - applies the machine config at first boot and runs kubeadm;
-- carries out upgrades (sysupdate, then kexec, soft-reboot or reboot) when
-  the operator asks;
+- serves a **gRPC API over mTLS** (with tonic) to the cluster's
+  crucible-operator;
+- writes new images to the inactive slot, and asks `crucible-init` to
+  kexec, soft-reboot or reboot;
 - marks a boot good once kubelet is Ready;
-- reports the image version and boot slot through the Node object.
+- streams service logs from `crucible-init`;
+- reports the image version and boot slot on the Node object, so
+  `kubectl` shows them.
 
-It is the only way into a node. Its API is the Node object: the operator
-writes the target version as an annotation, and the agent reports through a
-node condition. That avoids opening a port and needs no credentials beyond
-the kubelet's own.
+It is the only way into a node. Its API is gRPC rather than annotations on
+the Node object, because the cases where an API matters most are the ones
+where Kubernetes isn't working: the first boot, and a control plane being
+recovered. The agent's API works whether or not kubelet and the API
+server do.
+
+The agent's server certificate is signed by a **machine CA**, separate
+from the Kubernetes CA, so a leaked kubelet credential can't call the
+agent, and the reverse. The agent gets its certificate at join time. Only
+the cluster's crucible-operator holds a client certificate.
 
 ## API sketch
 
@@ -221,19 +286,25 @@ leaked token from reaching any other cluster.
 - **Image distribution.** Where to publish images, how to sign them, and
   whether each provider imports them as cloud images (Hetzner snapshots) or
   boots them some other way (iPXE on bare metal).
-- **The agent's API.** Node annotations are simple. A per-machine CRD
-  would give the agent a status of its own and a cleaner history.
+- **Issuing agent certificates.** Who signs the agent's certificate at
+  join time: crucible-operator, through a CSR the agent presents with its
+  bootstrap token, or a small signer on the control-plane nodes, like
+  Talos's trustd. The machine CA's key has to live somewhere the operator
+  can reach.
+- **The agent API's schema.** Which calls the agent offers, which roles
+  can call which of them, and how the API is versioned across images.
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or a VIP on bare metal.
 
 ## Phasing
 
-1. Build the image with mkosi and write the node agent, with only first boot
-   and kubeadm init and join. Test it against the Fake provider and local
-   VMs.
+1. Build the image with mkosi, and write `crucible-init` (both stages and
+   the service supervisor) and the node agent, with only first boot and
+   kubeadm init and join. Test it against the Fake provider and local VMs.
 2. Add the `selfManaged` API, the bootstrap token issuer, and Replace
    rollouts.
-3. Add InPlace upgrades with sysupdate, kexec and soft-reboot, and the boot
+3. Add the agent's gRPC API and machine CA, then InPlace upgrades: slot
+   writes, kexec and soft-reboot in `crucible-init`, and the boot
    assessment.
 4. Add Hetzner as the first real provider, once someone asks for it.
 5. Add Kine and bare metal.
