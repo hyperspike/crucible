@@ -124,13 +124,16 @@ Done:
   control plane and isolated workers, and node pools. Each cluster gets an
   API token of its own, which the seed writes into it. See
   [DigitalOcean](digitalocean.md).
+- The AWS seed function: the seed image serves Lambda invocations, and the
+  hub invokes it until the seed is done, past Lambda's 15-minute limit. See
+  [AWS](aws.md#the-seed-function).
 
 Next:
 
 - [ ] Installing what EKS add-ons would have: the seed applies a CNI,
   CoreDNS and the EKS Pod Identity agent before crucible-operator, which
   can't get credentials until the agent runs.
-- [ ] The AWS seed: a Lambda handler around `seed.Run`, and the seed AMI.
+- [ ] The AWS seed AMI, for `method: Instance`.
 - [ ] The GCP seed: a Cloud Run job around `seed.Run`, and the seed image.
 - [ ] The Azure seed: a Container Apps job around `seed.Run`, and the seed
   image.

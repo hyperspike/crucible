@@ -137,6 +137,18 @@ docker-build: ## Build docker image with the manager.
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
 
+# SEED_IMG is the seed image; SEED_MANIFESTS is a directory holding the
+# install.yaml (crucible-operator) and agent.yaml (argocd-agent) it carries.
+SEED_IMG ?= crucible-seed:latest
+SEED_MANIFESTS ?= dist/seed
+.PHONY: seed-image
+seed-image: ## Build the seed image (the crucible CLI and the manifests in SEED_MANIFESTS).
+	@test -f $(SEED_MANIFESTS)/install.yaml && test -f $(SEED_MANIFESTS)/agent.yaml || \
+		{ echo "$(SEED_MANIFESTS) needs install.yaml and agent.yaml (set SEED_MANIFESTS)"; exit 1; }
+	$(CONTAINER_TOOL) build -f Dockerfile.seed $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) \
+		--build-arg VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo dev) \
+		--build-context manifests=$(SEED_MANIFESTS) -t ${SEED_IMG} .
+
 # PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
 # architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
 # - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/

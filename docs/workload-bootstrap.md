@@ -47,7 +47,7 @@ crucible-operator carries it out.
 | Phase | Meaning |
 | --- | --- |
 | `Pending` | Not launched yet. The Ready condition says why, for example `InvalidManifests`. |
-| `Launched` | The seed is running in the workload account. |
+| `Launched` | The seed is running in the workload account. If the hub's crucible-operator restarts meanwhile, it launches the seed again, and the new run adopts what the old one made. |
 | `Joined` | The seed finished: the cluster exists and its agent connected. The hub is cleaning up. |
 | `Complete` | Done. The Seed is kept as a record. |
 | `Failed` | The seed reported an error; the message is in the Ready condition. |
@@ -63,7 +63,9 @@ run made.
 | `Function` | Lambda | Cloud Run job | Container Apps job | none |
 | `Instance` | EC2 from the seed AMI | Compute Engine from the seed image | VM from the seed image | Droplet from the seed image |
 
-Prefer `Function`: the hub only needs permission to invoke it. See
+Only AWS's `Function` is written so far; see
+[AWS](aws.md#the-seed-function) for installing it. Prefer `Function`: the
+hub only needs permission to invoke it. See
 [Architecture](architecture.md#why-seeds).
 
 On DigitalOcean, which has no workload identity, the workload
