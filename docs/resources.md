@@ -44,7 +44,7 @@ create.
 | `Network` | VPC (AWS, GCP, DigitalOcean, Linode), VNet (Azure), and subnets | `cidr`, `zones` |
 | `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS, LKE | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags; see [AWS](aws.md#karpenter)) |
 | `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
-| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies` such as `Karpenter`), `gcp` or `azure` permissions. DigitalOcean and Linode report it as unsupported. |
+| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies` such as `Karpenter`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` permissions. DigitalOcean and Linode report it as unsupported. |
 
 ## Seed
 

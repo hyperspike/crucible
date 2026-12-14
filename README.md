@@ -29,8 +29,9 @@ nodes.
 ## Status
 
 Early. The API, the generic reconciler, the seed, the Seed controller and the
-CLI are in place and tested against an in-memory fake cloud. No real cloud
-provider is implemented yet. See [Status](docs/architecture.md#status).
+CLI are in place and tested against an in-memory fake cloud. The AWS and
+Google Cloud providers are implemented; their seed launchers are not yet. See
+[Status](docs/architecture.md#status).
 
 ## Docs
 
@@ -39,6 +40,8 @@ provider is implemented yet. See [Status](docs/architecture.md#status).
 - [Bootstrapping a hub](docs/hub-bootstrap.md)
 - [Bootstrapping a workload cluster](docs/workload-bootstrap.md)
 - [Resources](docs/resources.md): the kinds and how they fit together
+- [AWS](docs/aws.md) and [Google Cloud](docs/gcp.md): what crucible creates
+  on each cloud
 - [Writing a provider](docs/providers.md)
 
 ## Try it

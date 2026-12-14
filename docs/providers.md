@@ -61,7 +61,7 @@ SDK's interfaces (or a local emulator), covering adoption by tag and every
 | --- | --- | --- | --- | --- | --- |
 | Fake | yes | yes | yes | yes | in-process |
 | AWS | yes | yes | yes | yes | not yet |
-| GCP | | | | | |
+| GCP | yes | yes | yes | yes | not yet |
 | Azure | | | | | |
 | DigitalOcean | | | | n/a | |
 | Linode | | | | n/a | |
