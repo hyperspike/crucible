@@ -318,9 +318,37 @@ kexec and dm-verity need no binary: `crucible-init` calls
 are warnings, and a CNI that runs entirely in containers needs few of the
 tools. The list should be pinned for each Kubernetes version.
 
-The Rust binaries use mimalloc or jemalloc rather than musl's allocator,
-which is slow under heavy threading. `/var` is mounted `noexec` except for
-the runtime's snapshot directory.
+What musl means for the tools on the root:
+
+- **Allocation.** musl's allocator is slow under heavy multithreaded
+  allocation, and nothing on the root but the agent allocates that way.
+  The Go binaries have their own allocator. The C tools are short-lived,
+  single-threaded, or allocate rarely (multipathd and dmeventd check paths
+  every few seconds). The agent (tokio, tonic, rustls) links mimalloc. If
+  multipathd ever shows allocator contention, musl lets a shared library
+  replace `malloc` for that one daemon.
+- **Thread stacks.** musl gives new threads 128 KiB of stack, where glibc
+  gives 8 MiB. Multithreaded C daemons that don't set a size can overflow
+  on a deep path under load, so multipathd and dmeventd are built with an
+  explicit default (`-Wl,-z,stack-size=`), which musl honours. Go and Rust
+  set their own thread stacks.
+- **lvm2's memory locking.** lvm2 reserves and locks memory while a device
+  is suspended. That code was written with glibc in mind; Alpine and Talos
+  run it on musl, and phase 1 tests snapshots and resizes under memory
+  pressure, not just creation.
+- **DNS.** musl's resolver gained TCP fallback in 1.2.4, and treats search
+  domains a little differently from glibc. The image pins musl 1.2.4 or
+  later. The Go binaries use Go's own resolver.
+- **GPUs.** NVIDIA's userspace libraries and container toolkit are built
+  only for glibc. GPU pools would carry a glibc runtime for them alone, kept
+  apart from the rest of the root, much as Talos ships glibc as a separate
+  extension for NVIDIA. This is the one place an image variant comes back.
+- **Binaries drivers copy onto the host.** A few CSI drivers and storage
+  agents copy their own glibc binaries to the host and run them there.
+  Those won't run on a musl root, and `/var` is mounted `noexec` except
+  for the runtime's snapshot directory, which blocks them anyway. Drivers
+  that run the host's own tools through `nsenter`, as most iSCSI drivers do
+  with `iscsiadm`, work.
 
 **crun** as the OCI runtime, instead of runc. It starts containers faster
 and uses less memory, and it's built for cgroup v2, which suits
@@ -417,6 +445,9 @@ leaked token from reaching any other cluster.
   can reach.
 - **The agent API's schema.** Which calls the agent offers, which roles
   can call which of them, and how the API is versioned across images.
+- **GPU pools.** How the glibc runtime for NVIDIA's libraries is shipped
+  (an image variant, or a signed extension mounted next to the root) and
+  kept apart from the musl root.
 - **Storage daemons in containers or on the root.** Talos runs multipathd
   and iscsid as extension services in containers. Supervising them
   directly from `crucible-init` is simpler; running them in containers
