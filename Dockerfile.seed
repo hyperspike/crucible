@@ -1,7 +1,7 @@
 # The seed image: the crucible CLI, with crucible-operator's and
 # argocd-agent's install manifests at the paths `crucible seed` reads by
 # default. One image serves every seed function; on AWS it is the Lambda
-# function's container image.
+# function's container image, on GCP the Cloud Run job's.
 #
 # The manifests come from a named build context, so they never enter the
 # main one:

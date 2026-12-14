@@ -165,6 +165,85 @@ it effectively owns the project. That's the other reason for each cluster to
 have a project of its own. [`examples/hub-gcp/hub.yaml`](../examples/hub-gcp/hub.yaml)
 grants all five to crucible-operator's Identity.
 
+## The seed job
+
+On GCP a hub bootstraps a workload cluster by running a Cloud Run job
+installed in the workload project (`method: Function`). The job runs the
+seed image (`make seed-image`), which is `crucible seed` plus the
+crucible-operator and argocd-agent manifests it installs. Its service account
+holds the rights to create the cluster. The hub's identity can only run the
+job and read its executions.
+
+### Installing it in a workload project
+
+`crucible account init` will do this; until then, by hand, in the workload
+project (`example-prod` here):
+
+1. Enable the Cloud Run Admin API, and push the seed image to Artifact
+   Registry.
+2. Make a service account for the seed, and grant it the five roles in the
+   table above. It creates crucible-operator's Identity, so it needs
+   everything crucible-operator does.
+3. Create the job from the image:
+
+   ```sh
+   gcloud run jobs create crucible-seed --project example-prod --region us-central1 \
+     --image us-central1-docker.pkg.dev/example-prod/crucible/seed:latest \
+     --service-account crucible-seed@example-prod.iam.gserviceaccount.com \
+     --tasks 1 --max-retries 1
+   ```
+
+   Give it one container. A retry is safe, because the seed adopts what the
+   failed attempt made, but each one restarts the wait for the cluster, so
+   keep retries few.
+4. Let the hub run it and watch it, by granting two roles on the job to the
+   hub's crucible-operator, whose Workload Identity principal is in the
+   hub's project (`example-hub`, number `123456789012`):
+   `roles/run.jobsExecutorWithOverrides` to run it with the payload, and
+   `roles/run.viewer` to read its executions, which the first role can't.
+
+   ```sh
+   HUB=principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-hub.svc.id.goog/subject/ns/crucible-system/sa/crucible-controller-manager
+   for role in roles/run.jobsExecutorWithOverrides roles/run.viewer; do
+     gcloud run jobs add-iam-policy-binding crucible-seed --project example-prod --region us-central1 \
+       --role "$role" --member "$HUB"
+   done
+   ```
+
+The bindings are on the job, not the project, so the hub can't run anything
+else there, nor change the job. For tighter still, a custom role with only
+`run.jobs.run`, `run.jobs.runWithOverrides` and `run.executions.get` does
+the same.
+
+### On the hub
+
+The hub's ProviderConfig for the workload project names that project, and
+uses the hub's own identity (`WorkloadIdentity`, the default). The launcher
+checks that the job is in `spec.gcp.project`. `spec.function` is the job's
+name in the ProviderConfig's region, or its full name,
+`projects/<project>/locations/<region>/jobs/<job>`. See
+[`examples/workload-gcp/`](../examples/workload-gcp/).
+
+### How a seed runs
+
+The hub runs the job once, overriding four things: the payload, in the
+`CRUCIBLE_SEED_PAYLOAD` environment variable; the Seed's UID, in
+`CRUCIBLE_SEED_UID`; one task; and a task timeout of two hours. A Cloud Run task can run far longer than a GKE cluster takes to
+create, so unlike Lambda on AWS, one execution carries the whole seed.
+
+The Seed's `status.launchID` is the execution's full name, and the hub polls
+that execution until it completes. If it fails, the Seed is `Failed` with
+the execution's error and a link to its logs. If the hub's crucible-operator
+restarts meanwhile, it carries on polling the same execution. Before
+running the job, the hub looks for an execution carrying the Seed's UID and
+adopts it, so launching twice starts one execution. Only if the execution is
+gone does the hub run the job again.
+
+The payload is the workload cluster's own manifests, which hold no secrets
+on GCP. Anyone who can read the job's executions can read them. Cloud Run
+caps an environment variable at 32 KB, which is plenty for one cluster's
+manifests; a Seed whose payload is larger fails to launch and says so.
+
 ## Creating a cluster
 
 GKE won't create a Standard cluster without a node pool, so crucible creates
@@ -179,7 +258,8 @@ zones: enough for `minSize`, and at least one. A regional cluster has three
 zones, so `maxSize` must be at least three.
 
 With `endpointAccess: Private` the control plane has no public endpoint, and
-the seed must run inside the VPC to reach it. GKE clusters always have a
+the seed must run inside the VPC to reach it. The seed job can't, because the
+seed makes the VPC, so a seeded cluster can't be `Private` yet. GKE clusters always have a
 private endpoint, so `Public` and `PublicAndPrivate` are the same.
 
 ## Deleting
@@ -195,7 +275,9 @@ With `deletionPolicy: Delete`:
 
 ## Not yet
 
-- The seed launcher: a Cloud Run job around `seed.Run`, and the seed image.
+- `method: Instance`: a Compute Engine VM from a seed image. Only `Function`
+  is supported.
+- Seeding a cluster with `endpointAccess: Private`.
 - Workload nodes beyond GKE's own autoscaler. There is no Karpenter on GCP
   to set up; node auto-provisioning isn't configured.
 - A Google service account for workloads whose APIs don't accept federated

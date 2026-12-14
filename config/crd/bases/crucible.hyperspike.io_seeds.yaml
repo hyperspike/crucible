@@ -62,8 +62,11 @@ spec:
                 minLength: 1
                 type: string
               function:
-                description: function is the seed function's name or ARN, for method
-                  Function.
+                description: |-
+                  function is the seed function, for method Function: a Lambda
+                  function's name or ARN on AWS, or a Cloud Run job's name or full
+                  name (projects/<project>/locations/<region>/jobs/<job>) on GCP. A
+                  name alone is in the ProviderConfig's region.
                 type: string
               image:
                 description: image is the seed VM image (an AMI ID on AWS), for method
@@ -180,7 +183,8 @@ spec:
               launchID:
                 description: |-
                   launchID identifies the running seed: the seed function's ARN on
-                  AWS, or an instance ID.
+                  AWS, the Cloud Run job execution's full name on GCP, or an instance
+                  ID.
                 type: string
               observedGeneration:
                 description: observedGeneration is the generation of the spec last

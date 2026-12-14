@@ -49,6 +49,7 @@ func TestParseExamples(t *testing.T) {
 		{"../../examples/hub-azure/hub.yaml", hub},
 		{"../../examples/hub-digitalocean/hub.yaml", hub},
 		{"../../examples/workload-aws/cluster.yaml", prodUse1},
+		{"../../examples/workload-gcp/cluster.yaml", "prod-usc1"},
 		{"../../examples/fake/hub.yaml", hub},
 	} {
 		b, err := Parse(readExample(t, tc.path))

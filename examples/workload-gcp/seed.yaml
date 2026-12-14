@@ -1,0 +1,29 @@
+# Applied on the hub. The hub's crucible-operator runs the seed job in the
+# workload project (example-prod) with prod-usc1's manifests. The hub's
+# ProviderConfig for that project uses the hub's own identity, which may
+# run that job and nothing else.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-usc1-seed
+spec:
+  provider: GCP
+  region: us-central1
+  gcp:
+    project: example-prod
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Seed
+metadata:
+  name: prod-usc1
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-usc1-seed
+  method: Function
+  # A Cloud Run job: its name in the ProviderConfig's region, or
+  # projects/<project>/locations/<region>/jobs/<job>.
+  function: crucible-seed
+  manifests:
+    name: prod-usc1-manifests
+  cluster: prod-usc1
