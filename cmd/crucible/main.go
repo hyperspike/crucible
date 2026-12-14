@@ -40,7 +40,8 @@ Usage:
   crucible bootstrap -f <file|dir> --cluster <name> [flags]   create a hub from outside
   crucible seed --payload <file|-> [flags]                    run a seed (inside a seed instance or function)
                                                              (on AWS Lambda, serve the function's invocations;
-                                                             in a Cloud Run job, read $CRUCIBLE_SEED_PAYLOAD)
+                                                             in a Cloud Run or Container Apps job, read
+                                                             $CRUCIBLE_SEED_PAYLOAD)
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -198,8 +199,9 @@ func runSeed(ctx context.Context, args []string) error {
 		return nil
 	}
 	var raw []byte
-	// A seed job (a Cloud Run job on GCP) gets its payload in the
-	// environment; --payload, given explicitly, still wins.
+	// A seed job (a Cloud Run job on GCP, a Container Apps job on Azure)
+	// gets its payload in the environment; --payload, given explicitly,
+	// still wins.
 	env, fromEnv := os.LookupEnv(seed.PayloadEnv)
 	fs.Visit(func(f *flag.Flag) {
 		if f.Name == "payload" {

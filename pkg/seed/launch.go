@@ -20,7 +20,8 @@ type Payload struct {
 
 // PayloadEnv is the environment variable a seed job reads its payload
 // from, when the cloud runs jobs with environment overrides rather than
-// invoking a function with an event (a Cloud Run job, on GCP).
+// invoking a function with an event (a Cloud Run job on GCP, a Container
+// Apps job on Azure).
 const PayloadEnv = "CRUCIBLE_SEED_PAYLOAD"
 
 // Marshal encodes the payload.

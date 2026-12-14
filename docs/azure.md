@@ -198,6 +198,104 @@ crucible-operator to hold Role Based Access Control Administrator there too.
 [`examples/hub-azure/hub.yaml`](../examples/hub-azure/hub.yaml) grants all
 five to crucible-operator's Identity.
 
+## The seed job
+
+On Azure a hub bootstraps a workload cluster by starting a Container Apps
+job installed in the workload subscription (`method: Function`). The job
+runs the seed image (`make seed-image`), which is `crucible seed` plus the
+crucible-operator and argocd-agent manifests it installs. Its managed
+identity holds the rights to create the cluster. The hub's identity can only
+read the job, start it and read its executions.
+
+### Installing it in a workload subscription
+
+`crucible account init` will do this; until then, by hand, in the workload
+subscription. Here the job lives in resource group `crucible-seed`, and the
+cluster gets `prod-eus2`:
+
+1. Register `Microsoft.App`, create a Container Apps environment, and push
+   the seed image to a container registry.
+2. Create the cluster's resource group, and a user-assigned managed identity
+   for the seed. Grant that identity the five roles in the table above on
+   the cluster's resource group, since it creates crucible-operator's
+   Identity and needs everything crucible-operator does. Also grant it
+   `AcrPull` on the registry.
+3. Create the job:
+
+   ```sh
+   SEED_ID=$(az identity show -g crucible-seed -n crucible-seed --query id -o tsv)
+   SEED_CLIENT=$(az identity show -g crucible-seed -n crucible-seed --query clientId -o tsv)
+   az containerapp job create --name crucible-seed --resource-group crucible-seed \
+     --environment crucible-seed --trigger-type Manual \
+     --replica-timeout 7200 --replica-retry-limit 1 --parallelism 1 --replica-completion-count 1 \
+     --image example.azurecr.io/crucible/seed:latest \
+     --registry-server example.azurecr.io --registry-identity "$SEED_ID" \
+     --mi-user-assigned "$SEED_ID" --env-vars AZURE_CLIENT_ID="$SEED_CLIENT" \
+     --cpu 0.5 --memory 1Gi
+   ```
+
+   `AZURE_CLIENT_ID` tells the seed which of the job's identities to use.
+   Give the job one container and a manual trigger. Its replica timeout must
+   be at least an hour, because Container Apps can't change it per execution.
+   Two hours is a safe choice. A retry is safe, because the seed adopts what
+   the failed attempt made. Each retry restarts the wait for the cluster,
+   though, so keep retries few.
+4. Let the hub start the job and watch it. Give the hub's crucible-operator
+   (the managed identity `hub-crucible-operator` in the hub's resource
+   group) a custom role with exactly these actions, assigned on the job:
+
+   ```sh
+   az role definition create --role-definition '{
+     "Name": "crucible seed launcher",
+     "Actions": ["Microsoft.App/jobs/read", "Microsoft.App/jobs/start/action", "Microsoft.App/jobs/executions/read"],
+     "AssignableScopes": ["/subscriptions/<workload subscription>/resourceGroups/crucible-seed"]
+   }'
+   HUB=$(az identity show -g crucible -n hub-crucible-operator --query principalId -o tsv)
+   az role assignment create --role "crucible seed launcher" --assignee-object-id "$HUB" \
+     --assignee-principal-type ServicePrincipal \
+     --scope "$(az containerapp job show -g crucible-seed -n crucible-seed --query id -o tsv)"
+   ```
+
+On Azure, unlike on GCP, the hub can start the job with a different image.
+An execution's template carries its whole container, and Azure RBAC has no
+action that allows only environment overrides. A compromised hub could
+therefore run any code as the seed's identity. What bounds it is the
+identity's own scope, so grant the seed's roles on the cluster's resource
+group and nowhere wider. The hub can also read the job's environment
+variables, so keep secrets out of them.
+
+### On the hub
+
+The hub's ProviderConfig for the workload subscription names that
+subscription and its tenant, and uses the hub's own identity
+(`WorkloadIdentity`, the default). Its `resourceGroup` is where a job named
+without a group is found. The launcher checks that the job is in
+`spec.azure.subscriptionID`. `spec.function` is the job's name, or its
+resource ID,
+`/subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>`.
+See [`examples/workload-azure/`](../examples/workload-azure/).
+
+### How a seed runs
+
+Before starting, the hub reads the job and checks it can carry a seed: a
+manual trigger, one replica, one container, and a replica timeout of at least
+an hour. It then starts the job once, with the job's own container plus two
+environment variables: the payload, in `CRUCIBLE_SEED_PAYLOAD`, and the
+Seed's UID, in `CRUCIBLE_SEED_UID`. One execution carries the whole seed.
+
+The Seed's `status.launchID` is the execution's resource ID, and the hub
+polls that execution until it ends. If it fails or is stopped, the Seed is
+`Failed`. Container Apps keeps no error on the execution, so look in the
+environment's Log Analytics workspace for the seed's output. If the hub's
+crucible-operator restarts meanwhile, it carries on polling the same
+execution. Before starting the job, the hub looks for an execution carrying
+the Seed's UID and adopts it, so launching twice starts one execution. Only
+if the execution is gone (Azure keeps a job's recent executions) does the
+hub start the job again.
+
+The payload is the workload cluster's own manifests, which hold no secrets
+on Azure. Anyone who can read the job's executions can read them.
+
 ## Creating a cluster
 
 AKS won't create a cluster without a system agent pool, so crucible creates
@@ -233,8 +331,6 @@ with its federated credential.
 
 ## Not yet
 
-- The seed launcher: a Container Apps job around `seed.Run`, and the seed
-  image.
 - Node Auto Provisioning (AKS's Karpenter) for workload nodes.
 - Zones: agent pools aren't pinned to availability zones, and the NAT gateway
   is regional rather than zone-redundant.

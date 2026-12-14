@@ -1,0 +1,88 @@
+# A workload cluster's own resources. They live in the hub's infra repo
+# under clusters/prod-eus2/, and reach the workload cluster two ways:
+#
+#   - once, inside the Seed's payload (kustomization.yaml packs this file
+#     into the ConfigMap the Seed names), so the seed can create them;
+#   - from then on, through argocd-agent, so the workload cluster's own
+#     crucible-operator reconciles them.
+#
+# The hub never applies these to itself. The cluster has a resource group
+# of its own: crucible-operator can grant any role in it.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: prod-eus2
+spec:
+  provider: Azure
+  region: eastus2
+  azure:
+    subscriptionID: 00000000-0000-0000-0000-000000000002
+    tenantID: 00000000-0000-0000-0000-0000000000aa
+    resourceGroup: prod-eus2
+  credentials:
+    # The seed ignores this and uses its job's managed identity; once the
+    # cluster manages itself, crucible-operator uses Azure workload
+    # identity.
+    source: WorkloadIdentity
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: prod-eus2
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-eus2
+  cidr: 10.30.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: prod-eus2
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-eus2
+  role: Workload
+  version: "1.37"
+  networkRef:
+    name: prod-eus2
+  hub:
+    principal: agent.hub.example.com:8443
+    mode: Autonomous
+---
+# Agent pool names are at most 12 lowercase letters and digits.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-eus2
+  clusterRef:
+    name: prod-eus2
+  instanceType: Standard_D4s_v5
+  minSize: 2
+  maxSize: 4
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: prod-eus2
+  clusterRef:
+    name: prod-eus2
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  azure:
+    roleAssignments:
+      - role: Azure Kubernetes Service Contributor Role
+      - role: Network Contributor
+      - role: Managed Identity Contributor
+      - role: Managed Identity Operator
+      - role: Role Based Access Control Administrator

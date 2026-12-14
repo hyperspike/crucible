@@ -90,20 +90,9 @@ func New(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provider.Creden
 		return nil, fmt.Errorf("providerConfig %s: spec.azure is required for Azure", pc.Name)
 	}
 	cfg := pc.Spec.Azure
-	var (
-		cred azcore.TokenCredential
-		err  error
-	)
-	switch creds.Source {
-	case v1alpha1.CredentialsSecret:
-		return nil, fmt.Errorf("providerConfig %s: Azure does not take a client secret from a Secret; use WorkloadIdentity or Environment", pc.Name)
-	case v1alpha1.CredentialsEnvironment:
-		cred, err = azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{TenantID: cfg.TenantID})
-	default:
-		cred, err = azidentity.NewWorkloadIdentityCredential(&azidentity.WorkloadIdentityCredentialOptions{TenantID: cfg.TenantID})
-	}
+	cred, err := credential(pc, creds)
 	if err != nil {
-		return nil, fmt.Errorf("azure credentials: %w", err)
+		return nil, err
 	}
 	p, err := newSDKProvider(cfg.SubscriptionID, cred)
 	if err != nil {
@@ -117,6 +106,28 @@ func New(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provider.Creden
 		return nil, fmt.Errorf("providerConfig %s: resource group %s: %w", pc.Name, p.resourceGroup, err)
 	}
 	return p, nil
+}
+
+// credential is the Azure credential for a ProviderConfig's credentials
+// source. The caller checks spec.azure is set.
+func credential(pc *v1alpha1.ProviderConfig, creds provider.Credentials) (azcore.TokenCredential, error) {
+	tenant := pc.Spec.Azure.TenantID
+	var (
+		cred azcore.TokenCredential
+		err  error
+	)
+	switch creds.Source {
+	case v1alpha1.CredentialsSecret:
+		return nil, fmt.Errorf("providerConfig %s: Azure does not take a client secret from a Secret; use WorkloadIdentity or Environment", pc.Name)
+	case v1alpha1.CredentialsEnvironment:
+		cred, err = azidentity.NewDefaultAzureCredential(&azidentity.DefaultAzureCredentialOptions{TenantID: tenant})
+	default:
+		cred, err = azidentity.NewWorkloadIdentityCredential(&azidentity.WorkloadIdentityCredentialOptions{TenantID: tenant})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("azure credentials: %w", err)
+	}
+	return cred, nil
 }
 
 // Networks implements provider.Provider.

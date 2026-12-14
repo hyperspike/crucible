@@ -59,6 +59,8 @@ seed closes that gap:
   compromised hub can do is ask for a cluster that matches a spec. On GCP
   the same is a **Cloud Run job** in the workload project, which the hub
   can run, with its payload as an override, and watch, and nothing else.
+  On Azure it is a **Container Apps job**. There the hub could also change
+  the job's image, so the seed identity's scope is what bounds it.
 - The alternative is an **instance from the crucible seed AMI**, which runs
   `crucible seed` and terminates. Launching an instance with a role needs
   `iam:PassRole`, which gives the hub that role's power, so prefer the
@@ -132,6 +134,9 @@ Done:
 - The GCP seed job: the seed image runs as a Cloud Run job, which the hub
   runs once per seed with the payload as an override. See
   [Google Cloud](gcp.md#the-seed-job).
+- The Azure seed job: the seed image runs as a Container Apps job, which the
+  hub starts once per seed with the payload in its environment. See
+  [Azure](azure.md#the-seed-job).
 
 Next:
 
@@ -139,8 +144,6 @@ Next:
   CoreDNS and the EKS Pod Identity agent before crucible-operator, which
   can't get credentials until the agent runs.
 - [ ] The AWS seed AMI, for `method: Instance`.
-- [ ] The Azure seed: a Container Apps job around `seed.Run`, and the seed
-  image.
 - [ ] The DigitalOcean seed: a Droplet from the seed image, and a way for
   the hub's Seed to hand it the cluster's token.
 - [ ] `crucible account init`: installing the seed function and its role in a
