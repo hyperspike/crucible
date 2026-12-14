@@ -1,0 +1,69 @@
+# A hub on DOKS. DigitalOcean has no workload identity, so the hub's
+# crucible-operator authenticates with a token of its own, which the
+# bootstrap writes into the hub as the Secret below. Make two tokens: one
+# to bootstrap with, and a custom-scoped one (Kubernetes and VPC) for the
+# hub alone, so it can be revoked without touching anything else.
+#
+#   export DIGITALOCEAN_ACCESS_TOKEN=...      # the bootstrap's token
+#   crucible bootstrap -f examples/hub-digitalocean --cluster hub \
+#     --operator dist/install.yaml --cluster-token-file hub-token
+#
+# then commit this file to the hub's infra repo, so Argo CD (installed by
+# pivot) owns it and the hub's crucible-operator reconciles it from then on.
+# The token itself never goes in git.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: hub
+spec:
+  provider: DigitalOcean
+  region: nyc3
+  credentials:
+    # The bootstrap CLI ignores this and uses DIGITALOCEAN_ACCESS_TOKEN;
+    # it writes --cluster-token-file here for the hub's crucible-operator.
+    source: Secret
+    secretRef:
+      namespace: crucible-system
+      name: digitalocean-token
+      key: token
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  # Nodes get addresses here and reach the internet through the VPC's NAT
+  # gateway. Pods and Services use DOKS's own ranges outside it.
+  cidr: 10.100.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  role: Hub
+  version: "1.37"
+  networkRef:
+    name: hub
+---
+# There are no Identities on DigitalOcean: crucible-operator runs with the
+# token above.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  instanceType: s-4vcpu-8gb
+  minSize: 2
+  maxSize: 4

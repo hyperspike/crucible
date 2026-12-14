@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -111,6 +112,13 @@ type Plan struct {
 	Cluster        *v1alpha1.Cluster
 	Identities     []*v1alpha1.Identity
 	NodePools      []*v1alpha1.NodePool
+
+	// Credentials is the Secret the new cluster's crucible-operator reads
+	// its API token from, when the ProviderConfig's credentials.source is
+	// Secret (DigitalOcean, Linode). Run fills it in from
+	// Options.ClusterToken. It is not one of Objects, so it is never
+	// rendered for git.
+	Credentials *corev1.Secret
 }
 
 // Plan picks out the cluster called name and what it depends on. All of

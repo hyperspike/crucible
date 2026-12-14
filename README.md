@@ -30,8 +30,8 @@ nodes.
 
 Early. The API, the generic reconciler, the seed, the Seed controller and the
 CLI are in place and tested against an in-memory fake cloud. The AWS, Google
-Cloud and Azure providers are implemented; their seed launchers are not yet.
-See
+Cloud, Azure and DigitalOcean providers are implemented; their seed launchers
+are not yet. See
 [Status](docs/architecture.md#status).
 
 ## Docs
@@ -41,8 +41,9 @@ See
 - [Bootstrapping a hub](docs/hub-bootstrap.md)
 - [Bootstrapping a workload cluster](docs/workload-bootstrap.md)
 - [Resources](docs/resources.md): the kinds and how they fit together
-- [AWS](docs/aws.md), [Google Cloud](docs/gcp.md) and [Azure](docs/azure.md):
-  what crucible creates on each cloud
+- [AWS](docs/aws.md), [Google Cloud](docs/gcp.md), [Azure](docs/azure.md)
+  and [DigitalOcean](docs/digitalocean.md): what crucible creates on each
+  cloud
 - [Writing a provider](docs/providers.md)
 
 ## Try it

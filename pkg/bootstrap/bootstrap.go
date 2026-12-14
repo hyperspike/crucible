@@ -35,6 +35,11 @@ type Options struct {
 	PollInterval time.Duration
 	// Timeout bounds the wait for each resource. Default 30m.
 	Timeout time.Duration
+	// ClusterToken is the hub's own API token, for a ProviderConfig whose
+	// credentials.source is Secret (DigitalOcean, Linode). It is written
+	// to the hub as that Secret. Use a token made for the hub alone, not
+	// the one Hub itself runs with.
+	ClusterToken string
 	// Log receives progress. Default: discarded.
 	Log logr.Logger
 	// Provider overrides how the provider is built, for tests. nil builds
@@ -86,6 +91,7 @@ func Hub(ctx context.Context, manifests []byte, cluster string, opts Options) (*
 		Installer:    opts.Installer,
 		PollInterval: opts.PollInterval,
 		Timeout:      opts.Timeout,
+		ClusterToken: opts.ClusterToken,
 		Log:          opts.Log,
 	})
 	if run == nil {

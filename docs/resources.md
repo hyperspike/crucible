@@ -7,13 +7,14 @@ All kinds are in `crucible.hyperspike.io/v1alpha1`.
 ## ProviderConfig
 
 Cluster-scoped. A cloud account (`provider`, `region`, and `aws.accountID`,
-`gcp.project` or `azure.subscriptionID`/`tenantID`/`resourceGroup`) and the
+`gcp.project` or `azure.subscriptionID`/`tenantID`/`resourceGroup`; nothing
+more on DigitalOcean) and the
 credentials crucible uses there:
 
 | `credentials.source` | Used by |
 | --- | --- |
 | `WorkloadIdentity` (default) | crucible-operator once a cluster manages itself: EKS Pod Identity, GKE or Azure Workload Identity |
-| `Secret` | DigitalOcean and Linode, which have no workload identity: an API token in `credentials.secretRef` |
+| `Secret` | DigitalOcean and Linode, which have no workload identity, and must use it: an API token in `credentials.secretRef`. The seed writes the cluster's own token there (`--cluster-token-file`). |
 | `Environment` | the CLI and seeds: the SDK's default chain |
 
 Its Ready condition says whether the credentials resolve and the provider is

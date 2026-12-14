@@ -17,6 +17,9 @@ import (
 const (
 	hub      = "hub"
 	prodUse1 = "prod-use1"
+	// testSecret holds a cluster's API token, and testToken is the token.
+	testSecret = "cloud-token"
+	testToken  = "cluster-token"
 )
 
 func readExample(t *testing.T, path string) []byte {
@@ -44,6 +47,7 @@ func TestParseExamples(t *testing.T) {
 		{"../../examples/hub-aws/hub.yaml", hub},
 		{"../../examples/hub-gcp/hub.yaml", hub},
 		{"../../examples/hub-azure/hub.yaml", hub},
+		{"../../examples/hub-digitalocean/hub.yaml", hub},
 		{"../../examples/workload-aws/cluster.yaml", prodUse1},
 		{"../../examples/fake/hub.yaml", hub},
 	} {
@@ -155,5 +159,54 @@ func TestPayloadRoundTrip(t *testing.T) {
 	}
 	if got.Cluster != prodUse1 || len(b.Identities) != 2 {
 		t.Fatalf("got %+v with %d identities", got, len(b.Identities))
+	}
+}
+
+// TestRunClusterToken: a ProviderConfig that reads its token from a
+// Secret needs the cluster's own token before anything is created, and
+// one that doesn't refuses a token it would silently drop.
+func TestRunClusterToken(t *testing.T) {
+	ctx := context.Background()
+	withSecret := func(t *testing.T) *Bundle {
+		t.Helper()
+		b, err := Parse(readExample(t, "../../examples/fake/hub.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.ProviderConfigs[0].Spec.Credentials = v1alpha1.Credentials{
+			Source:    v1alpha1.CredentialsSecret,
+			SecretRef: &v1alpha1.SecretKeyReference{Namespace: DefaultNamespace, Name: testSecret, Key: "token"},
+		}
+		return b
+	}
+
+	cloud := fake.NewCloud()
+	_, err := Run(ctx, withSecret(t), hub, fakeOpts(cloud))
+	if err == nil || !strings.Contains(err.Error(), "needs the cluster's own API token") {
+		t.Fatalf("got %v, want a missing token error", err)
+	}
+	if cloud.Len() != 0 {
+		t.Fatalf("created %d resources without a cluster token", cloud.Len())
+	}
+
+	opts := fakeOpts(cloud)
+	opts.ClusterToken = testToken
+	res, err := Run(ctx, withSecret(t), hub, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := res.Plan.Credentials
+	if s == nil || s.Namespace != DefaultNamespace || s.Name != testSecret || string(s.Data["token"]) != testToken {
+		t.Fatalf("credentials Secret %+v", s)
+	}
+	for _, obj := range res.Plan.Objects() {
+		if obj.GetObjectKind().GroupVersionKind().Kind == "Secret" || obj == s {
+			t.Fatal("the credentials Secret is one of the plan's objects, so it would be rendered for git")
+		}
+	}
+
+	b, _ := Parse(readExample(t, "../../examples/fake/hub.yaml"))
+	if _, err := Run(ctx, b, hub, opts); err == nil || !strings.Contains(err.Error(), "doesn't take its credentials from a Secret") {
+		t.Fatalf("got %v, want a refused token", err)
 	}
 }
