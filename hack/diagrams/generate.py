@@ -502,9 +502,35 @@ def self_managed_baremetal():
     return d
 
 
+def self_managed_network_devices():
+    d = Diagram("self-managed-network-devices", "Clusters sharing a site's network devices")
+    d.group("site", 20, 20, 960, 360, ACCOUNT)
+    a = d.box("<b>cluster A</b><br>crucible-operator<br>mode: Apply", 40, 80, 200, 90,
+              WORKLOAD, icons=["controller"])
+    d.group("router or switch (RouterOS, UniFi)", 320, 60, 340, 290, CLOUD)
+    ea = d.box("entries tagged <b>cluster=a</b><br>BGP peers, switch ports, DNS", 340, 105,
+               300, 60, CR)
+    eb = d.box("entries tagged <b>cluster=b</b>", 340, 190, 300, 60, CR)
+    d.box("<b>untagged</b>: the administrator's own<br>configuration, never touched", 340,
+          275, 300, 60, EXTERNAL)
+    b = d.box("<b>cluster B</b><br>crucible-operator<br>mode: Render", 720, 80, 240, 90,
+              WORKLOAD, icons=["controller"])
+    admin = d.box("<b>administrator</b><br>reviews and applies", 720, 250, 240, 70, EXTERNAL,
+                  icons=["user"])
+
+    d.edge(a, ea, "its own,<br>by tag", exit=(1, 0.6), entry=(0, 0.5))
+    d.edge(b, admin, "rendered script<br>(ConfigMap)", exit=(0.5, 1), entry=(0.5, 0))
+    d.edge(admin, eb, "applies", exit=(0, 0.5), entry=(1, 0.5), points=[(690, 285), (690, 220)])
+    d.note("Every entry crucible makes carries its ownership tags in a comment. A cluster finds "
+           "entries only by its own tags, and never changes or deletes one without them. Each "
+           "cluster has its own device user, so the device's log shows who changed what.",
+           20, 395, 960, 55)
+    return d
+
+
 DIAGRAMS = [architecture, hub_bootstrap, workload_bootstrap, resources, self_managed_boot,
             self_managed_bootstrap, self_managed_upgrade, self_managed_node,
-            self_managed_baremetal]
+            self_managed_baremetal, self_managed_network_devices]
 
 
 def drawio_binary():

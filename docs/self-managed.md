@@ -289,7 +289,7 @@ collects facts about its network in install mode and records them on the
 | Fact | What depends on it |
 | --- | --- |
 | NICs, link speed, the LACP partner | Bond setup, and whether the switch side matches |
-| LLDP neighbours: the switch and port each NIC is plugged into | Bond and VLAN checks, and configuring switch ports at all |
+| LLDP neighbours: the switch and port each NIC is plugged into | Bond and VLAN checks, and configuring switch ports at all (see [Network devices](#network-devices)) |
 | Path MTU, and whether jumbo frames get through | Cilium's MTU, and whether a tunnel fits |
 | Whether nodes share a layer-2 network or are routed | L2 announcements and kube-vip's ARP mode, or BGP |
 | BGP routers and their ASN | Cilium's BGP peering, and whether native routing is possible |
@@ -323,6 +323,101 @@ questions the install depends on.
   server holding the images. RKE2's airgap bundle, in the borrowed ideas,
   becomes a requirement here: one versioned bundle of the kernel, root and
   container images.
+
+## Network devices
+
+Status: proposal.
+
+![Clusters sharing a site's network devices](img/self-managed-network-devices.png)
+
+On-prem, a cluster depends on the site's routers and switches, and some of
+their configuration is per cluster:
+
+- **Switch ports** for its machines: VLAN membership, LACP and MTU. The
+  site survey's LLDP data says which port each NIC is on.
+- **BGP peers** for Cilium: LoadBalancer addresses, and pod CIDRs with
+  native routing.
+- **Network boot across subnets:** a DHCP relay, or boot options on the
+  router's DHCP server.
+- **DNS records** for the API address, and static DHCP leases.
+
+crucible can configure these on **MikroTik** and **Ubiquiti** devices.
+
+### Shared devices, not owned ones
+
+A site's router isn't one cluster's resource. Several clusters, and
+everything else at the site, depend on it, which strains the rule that a
+cluster changes only its own resources. Neither platform can scope a
+credential to particular configuration entries: RouterOS user groups grant
+capabilities (read, write, API) over the whole device, and UniFi's admin
+roles are coarse. A cluster holding router credentials can change the
+whole router, the same exposure as an all-powerful DigitalOcean token.
+
+So crucible treats a device's configuration entries the way it treats
+cloud resources, and adds a mode in which it changes nothing at all:
+
+1. **Entries are owned by tag.** Every entry crucible creates carries a
+   comment with crucible's ownership tags (`managed-by`, `cluster`,
+   `resource`). A cluster's Observe finds entries only by its own tags,
+   never by name. It never changes or deletes an entry without them, so
+   the administrator's own configuration, and other clusters' entries,
+   are out of reach.
+2. **Render by default; apply when the site allows it.** In `Render` mode,
+   crucible writes the changes it wants (a RouterOS script, or a list of
+   UniFi changes) to a ConfigMap, and an administrator applies them. In
+   `Apply` mode it makes them itself. A site opts into `Apply` per device,
+   knowing what the credential can reach.
+3. **Standard protocols carry what they can.** An administrator sets a site
+   up once: BGP accepting peers from the node subnets (where the router can
+   take a range of peer addresses), a DHCP relay towards the boot server,
+   LLDP on the switch ports, and a management VLAN for BMCs. crucible
+   renders that setup too, but applies it only once, by hand. After it,
+   the per-cluster changes are few.
+4. **Deletion follows `deletionPolicy`**, which defaults to `Orphan`, as
+   for every other managed kind.
+
+Each cluster uses its own device user, so the device's log shows which
+cluster changed what, and a site can revoke one cluster without touching
+the others.
+
+### The kind
+
+```yaml
+kind: NetworkDevice
+spec:
+  platform: RouterOS        # RouterOS | UniFi
+  address: https://10.0.0.1
+  credentialsSecretRef: {name: router-cluster-a}
+  mode: Render              # Render | Apply
+  roles: [Router, Switch, DHCP, DNS]
+status:
+  version: 7.16.2
+  renderedRef: {name: router-changes}   # the ConfigMap in Render mode
+  conditions: [...]
+```
+
+The cluster's operator reconciles its own entries on each device (BGP
+peers, switch ports, DHCP relay and options, DNS records) with the same
+Observe, Create, Update and Delete pattern as the cloud providers, from
+the Cluster, NodePools and Machines that need them.
+
+### Platforms
+
+- **MikroTik RouterOS v7.** RouterOS 7 has a REST API over HTTPS, and
+  every configuration object has a `comment` field for the ownership tags.
+  It covers everything above: bridge VLAN filtering and bonding for switch
+  ports, BGP connections, the DHCP server's options and relay, and static
+  DNS. RouterOS 6 has only the older API protocol and isn't supported.
+  MikroTik comes first, because its API is complete and stable.
+- **Ubiquiti UniFi.** UniFi devices are configured through the UniFi
+  Network application, not one by one. Its official Network API has, as
+  of writing, covered less than the older unofficial controller API that
+  most automation (the Terraform providers, for example) uses, so its
+  current coverage needs checking before crucible depends on it. UniFi
+  switch port profiles cover VLANs and aggregation, and its DHCP settings
+  cover network boot options. BGP on UniFi gateways is newer and is
+  configured by uploading an FRR configuration. Ubiquiti's EdgeRouters run
+  a different system (EdgeOS) and aren't covered.
 
 ## Datastore
 
@@ -830,6 +925,14 @@ leaked token from reaching any other cluster.
 - **Restoring a dead control plane.** Who runs the restore when nothing in
   the cluster is running: the `crucible node` CLI, or a seed launched with
   a restore action.
+- **Addresses across clusters at a site.** The site survey stops a cluster
+  from taking an address already in use, but two clusters installing at
+  once can still race for the same free range. Either the site declares a
+  range per cluster, or crucible keeps a site-wide allocation somewhere
+  both can see, which no single cluster owns.
+- **UniFi's API.** Whether its official Network API covers switch ports,
+  DHCP options and BGP well enough, or crucible needs the unofficial
+  controller API.
 - **Rotating the CAs.** The Kubernetes CA and the machine CA both expire,
   in ten years, and rotating either touches every node.
 
@@ -853,6 +956,8 @@ leaked token from reaching any other cluster.
 5. Add Kine and bare metal: the boot server (proxyDHCP and HTTPS), install
    mode, the site survey and its preflight checks, Redfish and in-band
    IPMI, TPM attestation, the `Machine` kind, and the etcd restore drill.
-6. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
+6. Add network devices: MikroTik in Render mode, then Apply, then UniFi
+   once its API is checked.
+7. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
    port-forward through CRI-O, Agent Sandbox warm pools and how fast they
    start, and the admission policy. Choose krun or Kata on the results.
