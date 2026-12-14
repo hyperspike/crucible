@@ -324,8 +324,7 @@ def self_managed_boot():
     roots = d.group("root partitions", 40, 210, 360, 110, GIT)
     d.box("<b>root A</b><br>read-only, dm-verity", 55, 245, 160, 60, CR)
     root_b = d.box("<b>root B</b><br>read-only, dm-verity", 225, 245, 160, 60, CR)
-    sysupdate = d.box("<b>systemd-sysupdate</b><br>writes the inactive slot", 40, 340, 360, 55,
-                      SEED)
+    writer = d.box("<b>crucible-agent</b><br>writes the inactive slot", 40, 340, 360, 55, SEED)
     d.box("<b>/var</b> (persistent)<br>kubelet, containerd and etcd state", 40, 415, 360, 60,
           WORKLOAD)
 
@@ -334,10 +333,11 @@ def self_managed_boot():
                EXTERNAL)
     s2 = d.box("<b>systemd-boot</b><br>newest entry with boot tries left", 500, 125, 360, 55,
                HUB)
-    s3 = d.box("<b>initramfs</b><br>checks the root against the UKI's hash", 500, 210, 360, 55,
-               HUB)
-    s4 = d.box("<b>switch_root</b><br>into the read-only root", 500, 295, 360, 55, HUB)
-    s5 = d.box("<b>node agent</b><br>kubelet Ready → marks the boot good", 500, 380, 360, 55,
+    s3 = d.box("<b>crucible-init, stage 1</b> (initramfs)<br>sets up the dm-verity root",
+               500, 210, 360, 55, HUB)
+    s4 = d.box("<b>crucible-init, stage 2</b> (PID 1)<br>switch_root, then services",
+               500, 295, 360, 55, HUB)
+    s5 = d.box("<b>crucible-agent</b><br>kubelet Ready → marks the boot good", 500, 380, 360, 55,
                WORKLOAD, icons=["controller"])
 
     d.edge(s1, s2, exit=(0.5, 1), entry=(0.5, 0))
@@ -346,7 +346,7 @@ def self_managed_boot():
     d.edge(s4, s5, exit=(0.5, 1), entry=(0.5, 0))
     d.edge(s2, esp, "boots a UKI", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
     d.edge(s4, roots, "mounts", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
-    d.edge(sysupdate, root_b, "writes B", exit=(0.75, 0), entry=(0.5, 1))
+    d.edge(writer, root_b, "writes B", exit=(0.75, 0), entry=(0.5, 1))
     d.edge(s5, s2, "never Ready: the tries run out<br>and the previous slot boots",
            style=DASHED + "strokeColor=#b85450;fontColor=#b85450;", exit=(1, 0.5),
            entry=(1, 0.5), points=[(920, 407), (920, 152)])
@@ -401,10 +401,10 @@ def self_managed_upgrade():
     d.box("create a machine from the new image and config", 40, 185, 520, 55, CLOUD)
     r2 = d.box("wait for it to be Ready, then delete the old one", 40, 260, 520, 55, CLOUD)
     inp = d.group("InPlace (bare metal, dedicated)", 630, 140, 440, 190, GIT)
-    d.box("<b>node agent</b>: systemd-sysupdate<br>writes the inactive slot", 650, 185, 400,
+    d.box("<b>crucible-agent</b> (gRPC Upgrade)<br>writes the inactive slot", 650, 185, 400,
           55, SEED, icons=["controller"])
-    i2 = d.box("<b>kexec</b> (new kernel) · <b>soft-reboot</b><br>(userspace only) · "
-               "<b>full reboot</b>", 650, 260, 400, 55, SEED)
+    i2 = d.box("<b>crucible-init</b>: <b>kexec</b> (new kernel) ·<br><b>soft-reboot</b> "
+               "(userspace only) · <b>full reboot</b>", 650, 260, 400, 55, HUB)
 
     n4 = d.box("<b>kubelet Ready</b><br>agent marks the boot good", 360, 380, 320, 60, WORKLOAD)
     n5 = d.box("<b>uncordon</b><br>then the next node", 760, 380, 310, 60, WORKLOAD)
@@ -427,8 +427,38 @@ def self_managed_upgrade():
     return d
 
 
+def self_managed_node():
+    d = Diagram("self-managed-node", "The processes on a self-managed node")
+    op = d.box("<b>crucible-operator</b><br>the cluster's own, in a pod", 40, 20, 300, 60,
+               WORKLOAD, icons=["controller"])
+    d.group("node", 20, 110, 840, 440, GIT, icons=["node"])
+    agent = d.box("<b>crucible-agent</b> (Rust)<br>gRPC: machine config, kubeadm,<br>"
+                  "slot writes, boot marking, logs", 40, 170, 300, 100, SEED)
+    udev = d.box("<b>udev</b>", 380, 190, 120, 60, WORKLOAD)
+    ctrd = d.box("<b>containerd</b>", 520, 190, 150, 60, WORKLOAD)
+    kubelet = d.box("<b>kubelet</b><br>cgroupfs driver", 690, 190, 150, 60, WORKLOAD)
+    init = d.box("<b>crucible-init</b> (PID 1, Rust)<br>mounts, reaps, supervises a fixed list "
+                 "of services, reboots, kexec, soft-reboot · nothing from the network",
+                 40, 340, 800, 70, HUB)
+    d.box("<b>kernel</b> · read-only dm-verity root · persistent /var", 40, 460, 800, 60,
+          CLOUD)
+
+    d.edge(op, agent, "gRPC over mTLS<br>(machine CA)", style=PULL, exit=(0.5, 1),
+           entry=(0.5, 0))
+    d.edge(agent, init, "Unix socket: reboot mode,<br>service status, logs", style=DASHED,
+           exit=(0.8, 1), entry=(0.3, 0))
+    d.edge(init, agent, "starts,<br>restarts", exit=(0.1, 0), entry=(0.2667, 1))
+    d.edge(init, udev, exit=(0.5, 0), entry=(0.5, 1))
+    d.edge(init, ctrd, exit=(0.69375, 0), entry=(0.5, 1))
+    d.edge(init, kubelet, "supervises", exit=(0.90625, 0), entry=(0.5, 1))
+    d.note("PID 1 never parses network input: if it exits, the kernel panics. The agent can "
+           "crash and be restarted without taking the node down, and its API works whether or "
+           "not Kubernetes does.", 20, 565, 840, 40)
+    return d
+
+
 DIAGRAMS = [architecture, hub_bootstrap, workload_bootstrap, resources, self_managed_boot,
-            self_managed_bootstrap, self_managed_upgrade]
+            self_managed_bootstrap, self_managed_upgrade, self_managed_node]
 
 
 def drawio_binary():
