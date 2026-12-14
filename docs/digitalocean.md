@@ -148,7 +148,8 @@ With `deletionPolicy: Delete`:
 
 - The seed launcher: a Droplet from the seed image, which runs `crucible
   seed` and is deleted when it's done. The hub's Seed has to give it the
-  cluster's token.
+  cluster's token. DigitalOcean Functions are too short-lived and too small
+  to run a seed; see [Architecture](architecture.md#why-seeds).
 - Pod and Service ranges of your choosing: DOKS's defaults are used.
 - Assigning resources to a DigitalOcean project: they land in the team's
   default project.

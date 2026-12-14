@@ -62,10 +62,13 @@ seed closes that gap:
 - The alternative is an **instance from the crucible seed AMI**, which runs
   `crucible seed` and terminates. Launching an instance with a role needs
   `iam:PassRole`, which gives the hub that role's power, so prefer the
-  function wherever the cloud has one. DigitalOcean has no functions to
-  install a seed as, and its token scopes cover a whole team: there the
-  seed is an instance, and the token the hub launches it with can change
-  anything in that team. Each cluster still gets a token of its own, which
+  function wherever the cloud has one. DigitalOcean Functions can't hold
+  a seed: a function runs for at most 15 minutes, which a DOKS cluster and
+  its install often outlast, it can't run a container image, and its built
+  package is capped at 48 MB, half the size of `crucible`. Its token scopes
+  also cover a whole team, so a function wouldn't narrow what the seed can
+  do. There the seed is an instance, and the token the hub launches it
+  with can change anything in that team. Each cluster still gets a token of its own, which
   the seed writes into it, so one cluster's token can be revoked without
   breaking the others.
 - The seed returns only after the workload's agent has connected to the
