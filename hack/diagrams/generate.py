@@ -314,45 +314,48 @@ def resources():
 def self_managed_boot():
     d = Diagram("self-managed-boot", "A self-managed node's image and boot")
 
-    # The disk, on the left: A/B slots for the UKI and the root, one
+    # The disk, on the left: A/B slots for the kernel and the root, one
     # persistent partition.
     d.group("node disk", 20, 20, 400, 470, GIT)
     esp = d.group("EFI system partition", 40, 60, 360, 130, GIT)
-    d.box("<b>UKI A</b> (booted)<br>kernel, initramfs,<br>cmdline, verity hash", 55, 100,
+    d.box("<b>kernel A</b> (booted)<br>EFI stub; built-in<br>initramfs, cmdline", 55, 100,
           160, 75, CR)
-    d.box("<b>UKI B</b> (new)<br>signed for<br>Secure Boot", 225, 100, 160, 75, CR)
+    d.box("<b>kernel B</b> (new)<br>signed for<br>Secure Boot", 225, 100, 160, 75, CR)
     roots = d.group("root partitions", 40, 210, 360, 110, GIT)
     d.box("<b>root A</b><br>read-only, dm-verity", 55, 245, 160, 60, CR)
     root_b = d.box("<b>root B</b><br>read-only, dm-verity", 225, 245, 160, 60, CR)
-    writer = d.box("<b>crucible-agent</b><br>writes the inactive slot", 40, 340, 360, 55, SEED)
+    writer = d.box("<b>crucible-agent</b><br>writes the inactive slot, sets BootNext", 40, 340,
+                   360, 55, SEED)
     d.box("<b>/var</b> (persistent)<br>kubelet, runtime and etcd state", 40, 415, 360, 60,
           WORKLOAD)
 
     # The boot, on the right, top to bottom.
-    s1 = d.box("<b>firmware</b><br>Secure Boot checks the UKI's signature", 500, 40, 360, 55,
+    s1 = d.box("<b>UEFI boot manager</b><br>BootNext (once), else BootOrder", 500, 40, 360, 55,
                EXTERNAL)
-    s2 = d.box("<b>systemd-boot</b><br>newest entry with boot tries left", 500, 125, 360, 55,
-               HUB)
+    s2 = d.box("<b>Secure Boot</b><br>the firmware checks the kernel's signature", 500, 125,
+               360, 55, EXTERNAL)
     s3 = d.box("<b>crucible-init, stage 1</b> (initramfs)<br>sets up the dm-verity root",
                500, 210, 360, 55, HUB)
     s4 = d.box("<b>crucible-init, stage 2</b> (PID 1)<br>switch_root, then services",
                500, 295, 360, 55, HUB)
-    s5 = d.box("<b>crucible-agent</b><br>kubelet Ready → marks the boot good", 500, 380, 360, 55,
+    s5 = d.box("<b>crucible-agent</b><br>kubelet Ready → slot first in BootOrder", 500, 380,
+               360, 55,
                WORKLOAD, icons=["controller"])
 
     d.edge(s1, s2, exit=(0.5, 1), entry=(0.5, 0))
     d.edge(s2, s3, exit=(0.5, 1), entry=(0.5, 0))
     d.edge(s3, s4, exit=(0.5, 1), entry=(0.5, 0))
     d.edge(s4, s5, exit=(0.5, 1), entry=(0.5, 0))
-    d.edge(s2, esp, "boots a UKI", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
+    d.edge(s1, esp, "boots a kernel", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
     d.edge(s4, roots, "mounts", style=DASHED, exit=(0, 0.5), entry=(1, 0.5))
     d.edge(writer, root_b, "writes B", exit=(0.75, 0), entry=(0.5, 1))
-    d.edge(s5, s2, "never Ready: the tries run out<br>and the previous slot boots",
+    d.edge(s5, s1, "never Ready: panic<br>or watchdog reboot;<br>BootNext is spent,<br>"
+           "BootOrder boots<br>the old slot",
            style=DASHED + "strokeColor=#b85450;fontColor=#b85450;", exit=(1, 0.5),
-           entry=(1, 0.5), points=[(920, 407), (920, 152)])
-    d.note("The OS is one signed file and a read-only root; only /var persists. An upgrade "
-           "writes the inactive slot, and a boot that never reaches Ready rolls itself back "
-           "with no one logging in.", 20, 505, 900, 40)
+           entry=(1, 0.5), points=[(960, 407), (960, 67)])
+    d.note("No bootloader: the firmware starts a signed kernel directly. An upgrade writes the "
+           "inactive slot and tries it once with BootNext; a boot that never reaches Ready "
+           "rolls itself back with no one logging in.", 20, 505, 900, 40)
     return d
 
 
