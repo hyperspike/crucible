@@ -6,7 +6,7 @@ import (
 )
 
 // NetworkSpec defines the private network a cluster runs in: a VPC on
-// AWS, GCP, DigitalOcean and Linode, a virtual network on Azure.
+// AWS, GCP and DigitalOcean, a virtual network on Azure.
 type NetworkSpec struct {
 	ManagedSpec `json:",inline"`
 
@@ -17,7 +17,7 @@ type NetworkSpec struct {
 
 	// zones to spread subnets across. Empty lets the provider choose: three
 	// zones where the region has them. Ignored by providers whose subnets
-	// are regional (GCP, Azure, DigitalOcean, Linode).
+	// are regional (GCP, Azure, DigitalOcean).
 	// +kubebuilder:validation:MaxItems=6
 	// +listType=set
 	// +optional

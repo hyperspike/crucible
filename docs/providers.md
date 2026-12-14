@@ -45,6 +45,10 @@ register a `seed.Launcher` with `seed.RegisterLauncher`.
 - **Return `provider.ErrUnsupported`** for something the cloud can't do, such
   as an Identity on DigitalOcean. The resource gets a clear condition instead
   of a retry loop.
+- **A cloud without workload identity reads a token from a Secret.** The
+  seed writes the cluster's own token there (`seed.Options.ClusterToken`),
+  so the provider only has to accept `credentials.source: Secret` and refuse
+  `WorkloadIdentity`.
 - **Kubeconfig uses short-lived credentials**: an EKS token, a GKE access
   token. Nothing long-lived is written down.
 
@@ -63,5 +67,4 @@ SDK's interfaces (or a local emulator), covering adoption by tag and every
 | AWS | yes | yes | yes | yes | not yet |
 | GCP | yes | yes | yes | yes | not yet |
 | Azure | yes | yes | yes | yes | not yet |
-| DigitalOcean | | | | n/a | |
-| Linode | | | | n/a | |
+| DigitalOcean | yes | yes | yes | n/a | not yet |

@@ -33,6 +33,8 @@ const FieldOwner = "crucible-seed"
 //
 //  1. Operator: crucible-operator's install manifests (CRDs, RBAC,
 //     Deployment).
+//     Then, for a ProviderConfig that takes an API token from a Secret,
+//     the plan's Credentials, in the namespace the manifests just made.
 //  2. Agent: for a Workload cluster, the argocd-agent manifests that
 //     connect it to the hub's principal. Hubs get Argo CD from pivot.
 //  3. The plan's own objects, so crucible-operator adopts the resources
@@ -80,6 +82,11 @@ func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) 
 	if pending, err = applyYAML(ctx, c, k.Operator, pending); err != nil {
 		return fmt.Errorf("crucible-operator: %w", err)
 	}
+	if plan.Credentials != nil {
+		if err := applyObject(ctx, c, plan.Credentials); err != nil {
+			return fmt.Errorf("cluster credentials: %w", err)
+		}
+	}
 	if plan.Cluster.Spec.Role == v1alpha1.RoleWorkload {
 		if len(k.Agent) == 0 {
 			return fmt.Errorf("cluster %s is a Workload cluster, but there are no argocd-agent manifests", plan.Cluster.Name)
@@ -121,6 +128,20 @@ func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) 
 		if err != nil {
 			return fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
 		}
+	}
+	return nil
+}
+
+// applyObject server-side applies one typed object, which must have its
+// apiVersion and kind set.
+func applyObject(ctx context.Context, c client.Client, obj client.Object) error {
+	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return err
+	}
+	u := &unstructured.Unstructured{Object: m}
+	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership); err != nil {
+		return fmt.Errorf("apply %s %s/%s: %w", u.GetKind(), u.GetNamespace(), u.GetName(), err)
 	}
 	return nil
 }

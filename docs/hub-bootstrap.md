@@ -10,15 +10,22 @@ cluster you create by hand.
 
 Write the hub's resources: a ProviderConfig, a Network, a Cluster with
 `role: Hub`, at least one NodePool, and the Identity crucible-operator runs
-as. [`examples/hub-aws/hub.yaml`](../examples/hub-aws/hub.yaml),
-[`examples/hub-gcp/hub.yaml`](../examples/hub-gcp/hub.yaml) and
-[`examples/hub-azure/hub.yaml`](../examples/hub-azure/hub.yaml) are complete
-examples on AWS, Google Cloud and Azure.
+as (none on DigitalOcean). [`examples/hub-aws/hub.yaml`](../examples/hub-aws/hub.yaml),
+[`examples/hub-gcp/hub.yaml`](../examples/hub-gcp/hub.yaml),
+[`examples/hub-azure/hub.yaml`](../examples/hub-azure/hub.yaml) and
+[`examples/hub-digitalocean/hub.yaml`](../examples/hub-digitalocean/hub.yaml)
+are complete examples on AWS, Google Cloud, Azure and DigitalOcean.
 
 The ProviderConfig's `credentials.source` is what crucible-operator uses
 **after** the handoff, usually `WorkloadIdentity`. The bootstrap ignores it
-and uses your own credentials (your AWS profile, `gcloud` or `az` login and
-so on).
+and uses your own credentials (your AWS profile, `gcloud` or `az` login,
+`DIGITALOCEAN_ACCESS_TOKEN` and so on).
+
+On DigitalOcean there is no workload identity: `credentials.source` is
+`Secret`, and the hub needs an API token of its own, separate from the one
+you bootstrap with. Pass it with `--cluster-token-file`; the bootstrap writes
+it to the hub as the Secret `credentials.secretRef` names, and it never goes
+in git. See [DigitalOcean](digitalocean.md#credentials).
 
 ## 2. Bootstrap
 
@@ -33,8 +40,10 @@ This:
    minutes);
 2. writes `hub.kubeconfig` (or `--kubeconfig-out`), and the hub's own
    resources, ready for git, to `hub.crucible.yaml` (or `--manifests-out`);
-3. installs crucible-operator from `--operator`, and applies the hub's own
-   resources to it, so the operator adopts what was just created.
+3. installs crucible-operator from `--operator`, writes the hub's token from
+   `--cluster-token-file` if its ProviderConfig reads one from a Secret, and
+   applies the hub's own resources to it, so the operator adopts what was
+   just created.
 
 It's safe to run again if it's interrupted: every step finds what an earlier
 run made by its tags.

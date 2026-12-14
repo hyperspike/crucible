@@ -131,8 +131,8 @@ type IdentityStatus struct {
 // ServiceAccount's principal through Workload Identity Federation for
 // GKE, or an Azure managed identity through a federated credential.
 // crucible-operator and Karpenter run with these.
-// DigitalOcean and Linode have no workload identity, and report the
-// Identity as unsupported.
+// DigitalOcean has no workload identity, and reports the Identity as
+// unsupported.
 type Identity struct {
 	metav1.TypeMeta `json:",inline"`
 

@@ -16,6 +16,8 @@
   project.
 - [Azure](azure.md): what crucible creates on Azure, Entra-only AKS, and
   how a ServiceAccount gets its managed identity.
+- [DigitalOcean](digitalocean.md): what crucible creates on DigitalOcean,
+  DOKS with isolated workers, and the API token each cluster gets.
 - [Writing a provider](providers.md): the interface a cloud implements.
 - [Self-managed clusters](self-managed.md) (design): the provider roadmap,
   and the kubeadm-based distribution crucible will run where no cloud runs

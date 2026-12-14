@@ -60,9 +60,12 @@ seed closes that gap:
 - The alternative is an **instance from the crucible seed AMI**, which runs
   `crucible seed` and terminates. Launching an instance with a role needs
   `iam:PassRole`, which gives the hub that role's power, so prefer the
-  function wherever the cloud has one. DigitalOcean and Linode have no
-  functions or scoped tokens: there the seed is an instance, and the token
-  the hub holds is all-powerful in that account.
+  function wherever the cloud has one. DigitalOcean has no functions to
+  install a seed as, and its token scopes cover a whole team: there the
+  seed is an instance, and the token the hub launches it with can change
+  anything in that team. Each cluster still gets a token of its own, which
+  the seed writes into it, so one cluster's token can be revoked without
+  breaking the others.
 - The seed returns only after the workload's agent has connected to the
   hub's principal. The hub then cleans the seed up and marks the `Seed`
   Complete.
@@ -117,6 +120,10 @@ Done:
 - The Azure provider: VNet with a NAT gateway, AKS with Entra ID only and
   Azure CNI Overlay, system agent pools, and managed identities federated
   with ServiceAccounts. See [Azure](azure.md).
+- The DigitalOcean provider: a VPC with a NAT gateway, DOKS with an HA
+  control plane and isolated workers, and node pools. Each cluster gets an
+  API token of its own, which the seed writes into it. See
+  [DigitalOcean](digitalocean.md).
 
 Next:
 
@@ -127,6 +134,8 @@ Next:
 - [ ] The GCP seed: a Cloud Run job around `seed.Run`, and the seed image.
 - [ ] The Azure seed: a Container Apps job around `seed.Run`, and the seed
   image.
+- [ ] The DigitalOcean seed: a Droplet from the seed image, and a way for
+  the hub's Seed to hand it the cluster's token.
 - [ ] `crucible account init`: installing the seed function and its role in a
   workload account, and the hub's invoke-only role.
 - [ ] Packaging crucible-operator's and argocd-agent's manifests into the seed
@@ -136,6 +145,12 @@ Next:
   exist (`spec.aws.karpenter`, the `Karpenter` built-in policy).
 - [ ] Release: images, the operator's install manifests, and a pivot
   component that installs crucible-operator on the hub.
+
+Not supported:
+
+- **Linode.** Standard LKE clusters can't join a VPC; only LKE Enterprise
+  can, at a per-cluster fee, through a beta API. Linode comes back once
+  crucible can run self-hosted control planes, which don't need LKE.
 
 ## Open questions
 

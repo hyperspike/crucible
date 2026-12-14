@@ -58,10 +58,16 @@ run made.
 
 ## Seed methods
 
-| Method | AWS | Google Cloud | Azure | DigitalOcean, Linode |
+| Method | AWS | Google Cloud | Azure | DigitalOcean |
 | --- | --- | --- | --- | --- |
 | `Function` | Lambda | Cloud Run job | Container Apps job | none |
-| `Instance` | EC2 from the seed AMI | Compute Engine from the seed image | VM from the seed image | Droplet or Linode from the seed image |
+| `Instance` | EC2 from the seed AMI | Compute Engine from the seed image | VM from the seed image | Droplet from the seed image |
 
 Prefer `Function`: the hub only needs permission to invoke it. See
 [Architecture](architecture.md#why-seeds).
+
+On DigitalOcean, which has no workload identity, the workload
+cluster's ProviderConfig reads an API token from a Secret, and the seed needs
+that cluster's own token to write there (`crucible seed
+--cluster-token-file`). It refuses to start without one. How the hub's Seed
+hands it over is part of the Instance launcher, which isn't written yet.

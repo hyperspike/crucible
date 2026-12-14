@@ -5,8 +5,8 @@ symlink to this file; edit this one.
 
 ## What this is
 
-crucible bootstraps Kubernetes clusters on AWS, GCP, Azure, DigitalOcean and
-Linode, then hands each cluster its own cloud resources to reconcile. It is a
+crucible bootstraps Kubernetes clusters on AWS, GCP, Azure and DigitalOcean,
+then hands each cluster its own cloud resources to reconcile. It is a
 Kubebuilder (controller-runtime) operator plus a CLI, module
 `hyperspike.io/crucible`, API group `crucible.hyperspike.io/v1alpha1`. It is
 the provisioning half of [pivot](https://github.com/hyperspike/pivot)'s
