@@ -29,6 +29,9 @@ spec:
       labels:
         control-plane: controller-manager
         app.kubernetes.io/name: crucible
+        # Azure workload identity's webhook only gives credentials to pods
+        # that ask; elsewhere the label does nothing.
+        azure.workload.identity/use: "true"
     spec:
       # TODO(user): Uncomment the following code to configure the nodeAffinity expression
       # according to the platforms which are supported by your solution.

@@ -12,6 +12,13 @@ rules:
   verbs:
   - get
 - apiGroups:
+  - ""
+  resources:
+  - serviceaccounts
+  verbs:
+  - get
+  - patch
+- apiGroups:
   - crucible.hyperspike.io
   resources:
   - clusters

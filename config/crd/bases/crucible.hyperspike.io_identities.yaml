@@ -31,7 +31,8 @@ spec:
           Identity is a cloud identity bound to a ServiceAccount in a Cluster:
           an IAM role through EKS Pod Identity, project roles granted to the
           ServiceAccount's principal through Workload Identity Federation for
-          GKE, or an Azure managed identity through a federated credential. crucible-operator and Karpenter run with these.
+          GKE, or an Azure managed identity through a federated credential.
+          crucible-operator and Karpenter run with these.
           DigitalOcean and Linode have no workload identity, and report the
           Identity as unsupported.
         properties:
@@ -86,18 +87,23 @@ spec:
                 description: azure permissions, for an Azure Cluster.
                 properties:
                   roleAssignments:
-                    description: roleAssignments granted to the managed identity.
+                    description: |-
+                      roleAssignments granted to the managed identity. crucible owns the
+                      identity's role assignments in the subscription: one made by hand
+                      is removed on the next reconcile.
                     items:
                       description: AzureRoleAssignment grants a role at a scope.
                       properties:
                         role:
-                          description: role is the role definition's name or ID.
+                          description: |-
+                            role is the role definition's name, such as "DNS Zone Contributor",
+                            its ID (a GUID), or its full resource ID.
                           minLength: 1
                           type: string
                         scope:
                           description: |-
-                            scope is the resource ID the role applies to. Empty means the
-                            ProviderConfig's resource group.
+                            scope is the resource ID the role applies to, such as a DNS zone's.
+                            Empty means the ProviderConfig's resource group.
                           type: string
                       required:
                       - role
@@ -254,6 +260,14 @@ spec:
                   principal (principal://iam.googleapis.com/...) or a managed
                   identity's client ID.
                 type: string
+              serviceAccountAnnotations:
+                additionalProperties:
+                  type: string
+                description: |-
+                  serviceAccountAnnotations are what the ServiceAccount must carry for
+                  its pods to use this identity, such as Azure workload identity's
+                  client ID. crucible adds them to the ServiceAccount once it exists.
+                type: object
             type: object
         required:
         - spec

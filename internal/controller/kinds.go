@@ -13,7 +13,12 @@ import (
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
+	"hyperspike.io/crucible/pkg/seed"
 )
+
+// FieldOwner is the server-side apply field manager crucible-operator
+// writes as.
+const FieldOwner = "crucible-operator"
 
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=networks;clusters;nodepools;identities,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=networks/status;clusters/status;nodepools/status;identities/status,verbs=get;update;patch
@@ -21,6 +26,7 @@ import (
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=providerconfigs,verbs=get;list;watch
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=providerconfigs/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;patch
 
 // NetworkReconciler returns the Network reconciler.
 func NetworkReconciler(c client.Client, p *Providers) *ManagedReconciler[*v1alpha1.Network] {
@@ -59,6 +65,8 @@ func NodePoolReconciler(c client.Client, p *Providers) *ManagedReconciler[*v1alp
 
 // IdentityReconciler returns the Identity reconciler. An Identity waits
 // for its Cluster, whose OIDC issuer or Pod Identity agent it binds to.
+// Once the cloud identity exists, its ServiceAccount gets the annotations
+// the provider asks for, if any (Azure's client ID).
 func IdentityReconciler(c client.Client, p *Providers) *ManagedReconciler[*v1alpha1.Identity] {
 	return &ManagedReconciler[*v1alpha1.Identity]{
 		Client: c, Providers: p, Kind: "identity",
@@ -66,6 +74,9 @@ func IdentityReconciler(c client.Client, p *Providers) *ManagedReconciler[*v1alp
 		External: func(p provider.Provider) provider.ExternalClient[*v1alpha1.Identity] { return p.Identities() },
 		Dependencies: func(ctx context.Context, c client.Client, obj *v1alpha1.Identity) error {
 			return requireReady(ctx, c, &v1alpha1.Cluster{}, obj.Namespace, obj.Spec.ClusterRef.Name)
+		},
+		AfterEnsure: func(ctx context.Context, c client.Client, obj *v1alpha1.Identity) error {
+			return seed.AnnotateServiceAccount(ctx, c, obj, FieldOwner)
 		},
 	}
 }

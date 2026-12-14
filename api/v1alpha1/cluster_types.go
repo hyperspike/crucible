@@ -86,6 +86,10 @@ type ClusterSpec struct {
 	// aws settings, for a Cluster on AWS.
 	// +optional
 	AWS *AWSCluster `json:"aws,omitempty"`
+
+	// azure settings, for a Cluster on Azure.
+	// +optional
+	Azure *AzureCluster `json:"azure,omitempty"`
 }
 
 // AWSCluster holds EKS-specific settings.
@@ -157,6 +161,66 @@ type GCPClusterStatus struct {
 	WorkloadPool string `json:"workloadPool,omitempty"`
 }
 
+// Default address ranges of an AKS cluster's pods and Services.
+const (
+	DefaultAzurePodCIDR     = "10.244.0.0/16"
+	DefaultAzureServiceCIDR = "10.245.0.0/16"
+)
+
+// AzureCluster holds AKS-specific settings.
+//
+// AKS clusters use Azure CNI Overlay: pods get addresses from podCIDR,
+// not from the Network, so neither range may overlap the Network's cidr.
+// Both are fixed once the cluster exists.
+type AzureCluster struct {
+	// podCIDR is the range pod addresses come from. Each node takes a /24
+	// of it.
+	// +kubebuilder:default="10.244.0.0/16"
+	// +optional
+	PodCIDR string `json:"podCIDR,omitempty"`
+
+	// serviceCIDR is the range Service addresses come from. The cluster's
+	// DNS Service gets its tenth address.
+	// +kubebuilder:default="10.245.0.0/16"
+	// +optional
+	ServiceCIDR string `json:"serviceCIDR,omitempty"`
+}
+
+// PodRange is the pod range, or its default when unset.
+func (a *AzureCluster) PodRange() string {
+	if a == nil || a.PodCIDR == "" {
+		return DefaultAzurePodCIDR
+	}
+	return a.PodCIDR
+}
+
+// ServiceRange is the Service range, or its default when unset.
+func (a *AzureCluster) ServiceRange() string {
+	if a == nil || a.ServiceCIDR == "" {
+		return DefaultAzureServiceCIDR
+	}
+	return a.ServiceCIDR
+}
+
+// AzureClusterStatus is what an AKS cluster's workloads need to know
+// about it.
+type AzureClusterStatus struct {
+	// oidcIssuerURL is the cluster's service account token issuer. Azure
+	// workload identity federates managed identities with it.
+	// +optional
+	OIDCIssuerURL string `json:"oidcIssuerURL,omitempty"`
+
+	// nodeResourceGroup is the resource group AKS keeps the cluster's
+	// nodes, load balancers and disks in.
+	// +optional
+	NodeResourceGroup string `json:"nodeResourceGroup,omitempty"`
+
+	// kubeletIdentityClientID is the client ID of the managed identity
+	// the cluster's kubelets pull images with.
+	// +optional
+	KubeletIdentityClientID string `json:"kubeletIdentityClientID,omitempty"`
+}
+
 // ClusterStatus defines the observed state of Cluster.
 type ClusterStatus struct {
 	ManagedStatus `json:",inline"`
@@ -177,6 +241,10 @@ type ClusterStatus struct {
 	// gcp is what the GKE cluster's workloads need to know about it.
 	// +optional
 	GCP *GCPClusterStatus `json:"gcp,omitempty"`
+
+	// azure is what the AKS cluster's workloads need to know about it.
+	// +optional
+	Azure *AzureClusterStatus `json:"azure,omitempty"`
 }
 
 // +kubebuilder:object:root=true

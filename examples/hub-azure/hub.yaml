@@ -1,0 +1,92 @@
+# A hub on AKS. Bootstrap it once from outside:
+#
+#   az login
+#   crucible bootstrap -f examples/hub-azure --cluster hub --operator dist/install.yaml
+#
+# then commit this file to the hub's infra repo, so Argo CD (installed by
+# pivot) owns it and the hub's crucible-operator reconciles it from then on.
+#
+# Everything is created in one resource group, which crucible creates if it
+# doesn't exist. Give the hub a resource group of its own.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: hub
+spec:
+  provider: Azure
+  region: eastus2
+  azure:
+    subscriptionID: 00000000-0000-0000-0000-000000000001
+    tenantID: 00000000-0000-0000-0000-0000000000aa
+    resourceGroup: crucible
+  credentials:
+    # The bootstrap CLI ignores this and uses your Azure CLI login (or
+    # AZURE_* environment variables); once the hub manages itself,
+    # crucible-operator uses Azure workload identity.
+    source: WorkloadIdentity
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Network
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  # Nodes get 10.0.0.0/17. Pods (10.244.0.0/16) and Services
+  # (10.245.0.0/16) are outside the network, with Azure CNI Overlay.
+  cidr: 10.0.0.0/16
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  role: Hub
+  version: "1.37"
+  networkRef:
+    name: hub
+---
+# Agent pool names are at most 12 lowercase letters and digits.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  instanceType: Standard_D4s_v5
+  minSize: 2
+  maxSize: 4
+---
+# What crucible-operator may do once the hub manages itself, in its
+# resource group: run AKS and its network, keep the cluster's managed
+# identities, and grant Identities their roles. Granting roles is as
+# powerful as owning the resource group, which is another reason for the
+# hub to have one of its own.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Identity
+metadata:
+  name: crucible-operator
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: hub
+  clusterRef:
+    name: hub
+  serviceAccount:
+    namespace: crucible-system
+    name: crucible-controller-manager
+  azure:
+    roleAssignments:
+      - role: Azure Kubernetes Service Contributor Role
+      - role: Network Contributor
+      - role: Managed Identity Contributor
+      - role: Managed Identity Operator
+      - role: Role Based Access Control Administrator

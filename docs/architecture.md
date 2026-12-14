@@ -114,6 +114,9 @@ Done:
 - The GCP provider: VPC with Cloud NAT, regional GKE with private nodes,
   node pools, and project roles for Workload Identity principals. See
   [Google Cloud](gcp.md).
+- The Azure provider: VNet with a NAT gateway, AKS with Entra ID only and
+  Azure CNI Overlay, system agent pools, and managed identities federated
+  with ServiceAccounts. See [Azure](azure.md).
 
 Next:
 
@@ -122,6 +125,8 @@ Next:
   can't get credentials until the agent runs.
 - [ ] The AWS seed: a Lambda handler around `seed.Run`, and the seed AMI.
 - [ ] The GCP seed: a Cloud Run job around `seed.Run`, and the seed image.
+- [ ] The Azure seed: a Container Apps job around `seed.Run`, and the seed
+  image.
 - [ ] `crucible account init`: installing the seed function and its role in a
   workload account, and the hub's invoke-only role.
 - [ ] Packaging crucible-operator's and argocd-agent's manifests into the seed

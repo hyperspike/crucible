@@ -80,8 +80,8 @@ spec:
               zones:
                 description: |-
                   zones to spread subnets across. Empty lets the provider choose: three
-                  zones where the region has them. Ignored by providers whose networks
-                  are regional (GCP, DigitalOcean, Linode).
+                  zones where the region has them. Ignored by providers whose subnets
+                  are regional (GCP, Azure, DigitalOcean, Linode).
                 items:
                   type: string
                 maxItems: 6
