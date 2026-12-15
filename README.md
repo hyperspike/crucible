@@ -18,9 +18,9 @@ workload cluster. Nothing outside a cluster can change it.
   `crucible bootstrap`.
 - **Workload clusters** are declared in the hub's `infra` repo. The hub
   launches a short-lived **seed** in the workload's cloud account (a Lambda
-  function or an instance from an AMI on AWS). The seed creates the cluster,
-  installs crucible-operator and argocd-agent on it, and exits. The hub never
-  holds credentials that can change the workload cluster.
+  function on AWS, for example). The seed creates the cluster, installs
+  crucible-operator and argocd-agent on it, and exits. The hub never holds
+  credentials that can change the workload cluster.
 
 crucible owns only the cluster shell. Karpenter (or the cloud's autoscaler)
 owns every node outside the system pool, so the two never manage the same
@@ -30,9 +30,11 @@ nodes.
 
 Early. The API, the generic reconciler, the seed, the Seed controller and the
 CLI are in place and tested against an in-memory fake cloud. The AWS, Google
-Cloud, Azure and DigitalOcean providers are implemented; their seed launchers
-are not yet. See
-[Status](docs/architecture.md#status).
+Cloud, Azure and DigitalOcean providers are implemented, each with a seed
+launcher: a Lambda function on AWS, a Cloud Run job on Google Cloud, a
+Container Apps job on Azure and a Droplet on DigitalOcean. See
+[Status](docs/architecture.md#status) for what is done and what is still to
+come.
 
 ## Docs
 
