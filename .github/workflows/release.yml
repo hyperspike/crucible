@@ -153,19 +153,25 @@ jobs:
         run: make helm-verify VERSION="$GITHUB_REF_NAME"
 
       # helm push sends the .prov next to the chart as its provenance layer.
-      # The digest it prints is what pivot pins.
+      # pivot pins the chart by its archive's digest, which the .prov signs
+      # and which stays the same wherever the chart is copied; the manifest
+      # digest helm push prints is only ghcr.io's.
       - name: Push the chart
         env:
           HELM_REGISTRY: ghcr.io
           HELM_REGISTRY_USER: ${{ github.actor }}
           HELM_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -o pipefail
           owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
           make helm-registry-login
           make helm-push VERSION="$GITHUB_REF_NAME" CHART_REPO="oci://ghcr.io/$owner/charts" 2>&1 | tee push.log
           digest=$(awk '$1 == "Digest:" { print $2 }' push.log)
           [ -n "$digest" ] || { echo "::error::helm push printed no digest"; exit 1; }
-          echo "Chart digest: $digest" >>"$GITHUB_STEP_SUMMARY"
+          {
+            echo "Chart manifest: \`$digest\`"
+            echo "Chart archive (what pivot pins): \`sha256:$(sha256sum dist/crucible-*.tgz | cut -d' ' -f1)\`"
+          } >>"$GITHUB_STEP_SUMMARY"
 
       - name: Attach the chart to the release
         env:
