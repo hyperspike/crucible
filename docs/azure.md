@@ -202,66 +202,56 @@ five to crucible-operator's Identity.
 
 On Azure a hub bootstraps a workload cluster by starting a Container Apps
 job installed in the workload subscription (`method: Function`). The job
-runs the seed image (`make seed-image`), which is `crucible seed` plus the
-crucible-operator and argocd-agent manifests it installs. Its managed
+runs the seed image (`make seed-image`), which is `crucible seed` plus what
+it installs: crucible-operator and argocd-agent. Its managed
 identity holds the rights to create the cluster. The hub's identity can only
 read the job, start it and read its executions.
 
 ### Installing it in a workload subscription
 
-`crucible account init` will do this; until then, by hand, in the workload
-subscription. Here the job lives in resource group `crucible-seed`, and the
-cluster gets `prod-eus2`:
+Register `Microsoft.App` in the workload subscription and push the seed
+image to a container registry, then, with credentials that own the
+subscription:
 
-1. Register `Microsoft.App`, create a Container Apps environment, and push
-   the seed image to a container registry.
-2. Create the cluster's resource group, and a user-assigned managed identity
-   for the seed. Grant that identity the five roles in the table above on
-   the cluster's resource group, since it creates crucible-operator's
-   Identity and needs everything crucible-operator does. Also grant it
-   `AcrPull` on the registry.
-3. Make the seed's key with `crucible keygen --private-key-out seed.key`,
-   which prints the public key for each Seed's `publicKey`. The hub seals
-   the workload's argocd-agent key to it. The job keeps the private key as
-   a Container Apps secret.
-4. Create the job:
+```sh
+HUB=$(az identity show -g crucible -n hub-crucible-operator --query principalId -o tsv)
+crucible account init azure --subscription <workload subscription> --region eastus2 \
+  --cluster-group prod-eus2 \
+  --image example.azurecr.io/crucible/seed:v0.1.0 \
+  --registry "$(az acr show -n example --query id -o tsv)" \
+  --hub-principal "$HUB"
+```
 
-   ```sh
-   SEED_ID=$(az identity show -g crucible-seed -n crucible-seed --query id -o tsv)
-   SEED_CLIENT=$(az identity show -g crucible-seed -n crucible-seed --query clientId -o tsv)
-   az containerapp job create --name crucible-seed --resource-group crucible-seed \
-     --environment crucible-seed --trigger-type Manual \
-     --replica-timeout 7200 --replica-retry-limit 1 --parallelism 1 --replica-completion-count 1 \
-     --image example.azurecr.io/crucible/seed:latest \
-     --registry-server example.azurecr.io --registry-identity "$SEED_ID" \
-     --mi-user-assigned "$SEED_ID" \
-     --secrets seed-key="$(cat seed.key)" \
-     --env-vars AZURE_CLIENT_ID="$SEED_CLIENT" CRUCIBLE_SEED_KEY=secretref:seed-key \
-     --cpu 0.5 --memory 1Gi
-   rm seed.key
-   ```
+`--hub-principal` is the principal ID of the hub's crucible-operator, the
+managed identity `hub-crucible-operator` in the hub's resource group.
+`--cluster-group` names the resource groups the seed creates clusters in,
+comma-separated. `account init` creates, or brings in line, in the resource
+group `crucible-seed` (`--resource-group`):
 
-   `AZURE_CLIENT_ID` tells the seed which of the job's identities to use.
-   Give the job one container and a manual trigger. Its replica timeout must
-   be at least an hour, because Container Apps can't change it per execution.
-   Two hours is a safe choice. A retry is safe, because the seed adopts what
-   the failed attempt made. Each retry restarts the wait for the cluster,
-   though, so keep retries few.
-5. Let the hub start the job and watch it. Give the hub's crucible-operator
-   (the managed identity `hub-crucible-operator` in the hub's resource
-   group) a custom role with exactly these actions, assigned on the job:
+- the cluster resource groups, if they're missing;
+- the managed identity `crucible-seed`, with the five roles in the table
+  above on each cluster resource group, since it creates crucible-operator's
+  Identity and needs everything crucible-operator does, and `AcrPull` on
+  `--registry`;
+- a Container Apps environment `crucible-seed`, unless `--environment`
+  names one;
+- the job `crucible-seed`: a manual trigger, one replica, one retry, a
+  replica timeout of two hours (Container Apps can't change it per
+  execution), the image pulled with the seed's identity, `AZURE_CLIENT_ID`
+  set so the seed uses that identity, and the seed's private key as a job
+  secret, in `CRUCIBLE_SEED_KEY`. The hub seals the workload's argocd-agent
+  key to its public half. A retry is safe, because the seed adopts what the
+  failed attempt made, but each one restarts the wait for the cluster, so
+  retries are few;
+- a custom role, `crucible seed launcher <job>`, with exactly
+  `Microsoft.App/jobs/read`, `Microsoft.App/jobs/start/action` and
+  `Microsoft.App/jobs/executions/read`, assigned to the hub on the job, and
+  to no one else there.
 
-   ```sh
-   az role definition create --role-definition '{
-     "Name": "crucible seed launcher",
-     "Actions": ["Microsoft.App/jobs/read", "Microsoft.App/jobs/start/action", "Microsoft.App/jobs/executions/read"],
-     "AssignableScopes": ["/subscriptions/<workload subscription>/resourceGroups/crucible-seed"]
-   }'
-   HUB=$(az identity show -g crucible -n hub-crucible-operator --query principalId -o tsv)
-   az role assignment create --role "crucible seed launcher" --assignee-object-id "$HUB" \
-     --assignee-principal-type ServicePrincipal \
-     --scope "$(az containerapp job show -g crucible-seed -n crucible-seed --query id -o tsv)"
-   ```
+It prints the job's resource ID and the seed's public key for each Seed.
+Run it again to change the image or the hub: it keeps the seed key, so
+existing Seeds keep working. It won't adopt an identity, environment or job
+of that name that it didn't make.
 
 On Azure, unlike on GCP, the hub can start the job with a different image.
 An execution's template carries its whole container, and Azure RBAC has no
@@ -283,7 +273,7 @@ without a group is found. The launcher checks that the job is in
 `spec.azure.subscriptionID`. `spec.function` is the job's name, or its
 resource ID,
 `/subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>`.
-`spec.publicKey` is the public key from step 3. See
+`spec.publicKey` is the public key `account init` printed. See
 [`examples/workload-azure/`](../examples/workload-azure/).
 
 ### How a seed runs

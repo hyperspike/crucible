@@ -2,13 +2,13 @@
 //
 //	crucible bootstrap -f hub/ --cluster hub --operator dist/install.yaml
 //	crucible seed --payload payload.json
-//	crucible account init aws --region us-east-1 --image <ecr-image> --hub-role <arn>
+//	crucible account init aws|gcp|azure [flags]
 //	crucible keygen --private-key-out seed.key
 //
 // bootstrap is run once, from outside, to create a hub. seed is the
 // entrypoint of a seed instance or function, which a hub launches in a
 // workload account to create a workload cluster. account init installs
-// the seed function in a workload account; keygen makes a seed key for a
+// the seed function or job in a workload account, project or subscription; keygen makes a seed key for a
 // seed installed by hand.
 package main
 
@@ -49,7 +49,7 @@ Usage:
                                                              in a Cloud Run or Container Apps job, read
                                                              $CRUCIBLE_SEED_PAYLOAD; in a DigitalOcean seed
                                                              Droplet, --droplet reads its user data)
-  crucible account init <provider> [flags]                    install the seed function in a workload account
+  crucible account init <provider> [flags]                    install the seed in a workload account (aws, gcp, azure)
   crucible keygen [flags]                                     make a seed key: the private key for the seed,
                                                              the public key for its Seeds
   crucible version

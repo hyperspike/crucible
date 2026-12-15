@@ -159,14 +159,15 @@ Done:
   (with the Argo CD it drives) for each agent mode, and the add-ons from
   pinned upstream versions, and the seed image carries them. A tag `v*`
   publishes both images, `install.yaml`, the seed's manifests and the CLI.
-- `crucible account init aws`: the seed function, its role, its key, and
-  the hub's invoke-only permission. See
-  [AWS](aws.md#installing-it-in-a-workload-account).
+- `crucible account init`: the seed function or job, its identity, its key,
+  and the hub's launch-only permission, on AWS, GCP and Azure. See
+  [AWS](aws.md#installing-it-in-a-workload-account),
+  [GCP](gcp.md#installing-it-in-a-workload-project) and
+  [Azure](azure.md#installing-it-in-a-workload-subscription).
 
 Next:
 
 - [ ] The AWS seed AMI, for `method: Instance`.
-- [ ] `crucible account init` for GCP and Azure. On AWS it's done.
 - [ ] Rotating the agent's client certificate before it expires, a year
   after the seed.
 - [ ] A pivot component that installs crucible-operator on the hub, and

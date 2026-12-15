@@ -381,7 +381,9 @@ func retryPropagation(ctx context.Context, fn func() error) error {
 
 func isPropagation(err error) bool {
 	switch errorCode(err) {
-	case "PrincipalNotFound", "CustomKubeletIdentityMissingPermissionError", "InvalidPrincipalId":
+	// RoleDefinitionDoesNotExist: a custom role defined a moment ago, as
+	// account init's launcher role is, isn't assignable yet either.
+	case "PrincipalNotFound", "CustomKubeletIdentityMissingPermissionError", "InvalidPrincipalId", "RoleDefinitionDoesNotExist":
 		return true
 	}
 	if statusCode(err) != http.StatusBadRequest {
