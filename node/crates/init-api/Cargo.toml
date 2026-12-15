@@ -1,0 +1,9 @@
+[package]
+name = "crucible-init-api"
+description = "The line protocol of crucible-init's control socket"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

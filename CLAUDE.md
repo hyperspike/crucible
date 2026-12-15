@@ -57,6 +57,12 @@ another cluster's cloud resources.
 - `cmd/main.go` — crucible-operator. `cmd/crucible/` — the CLI: `bootstrap`
   (a hub, from outside) and `seed` (the entrypoint of a seed instance or
   function).
+- `node/` — the OS of self-managed nodes, in Rust (see
+  `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
+  agent, `crates/init-api` the socket between them. `Dockerfile` builds the
+  kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM.
+  Keep `crates/init` small, with only `libc` and `nix` as dependencies: if
+  it exits, the kernel panics. Nothing in it may read from the network.
 - `test/integration/` — a hub and a workload API server (envtest): the
   hub's Seed controller runs a whole seed into the workload. Part of
   `make test`.
@@ -77,6 +83,8 @@ make seed-manifests  # dist/seed: what the seed image carries (needs helm, netwo
 make helm-chart      # regenerate the Helm chart in dist/chart (needs kubebuilder)
 make test            # envtest + unit tests
 make lint            # golangci-lint
+make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
+make node-test       # build the node image and boot it in a VM (needs Docker)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```

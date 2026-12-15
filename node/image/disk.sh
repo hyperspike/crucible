@@ -1,0 +1,45 @@
+#!/bin/sh
+# Makes a bootable disk of an image, as an installer would lay it out:
+# disk.sh <image dir> <kernel> <disk>. It needs no root and no loop devices.
+set -eu
+image=$1 kernel=$2 disk=$3
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+uuid() { echo "$1" | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12})$/\1-\2-\3-\4-\5/'; }
+hash=$(cat "$image/root.hash")
+mib=1048576
+esp=256 root=1024 verity=16 var=512
+for part in "root.erofs $root" "root.verity $verity"; do
+	# shellcheck disable=SC2086 # a name and a size
+	set -- $part
+	if [ "$(stat -c %s "$image/$1")" -gt $(($2 * mib)) ]; then
+		echo "$1 doesn't fit its $2 MiB partition" >&2
+		exit 1
+	fi
+done
+
+rm -f "$disk"
+truncate -s $(((1 + esp + root + verity + var + 1) * mib)) "$disk"
+# The type codes are the Discoverable Partitions Specification's.
+sgdisk --clear \
+	-n "1:1M:+${esp}M" -t 1:ef00 -c 1:crucible-esp \
+	-n "2:0:+${root}M" -t 2:4f68bce3-e8cd-4db1-96e7-fbcaf984b709 -c 2:crucible-root-a \
+	-u "2:$(uuid "$(echo "$hash" | cut -c1-32)")" \
+	-n "3:0:+${verity}M" -t 3:2c7357ed-ebd2-46d9-aec1-23d437ec2bf5 -c 3:crucible-verity-a \
+	-u "3:$(uuid "$(echo "$hash" | cut -c33-64)")" \
+	-n "4:0:+${var}M" -t 4:4d21b016-b534-45c2-a9fb-5c16e091fd2d -c 4:crucible-var \
+	"$disk" >/dev/null
+
+put() { dd if="$1" of="$disk" bs=1M seek="$2" conv=notrunc,sparse status=none; }
+
+truncate -s ${esp}M "$work/esp"
+mkfs.vfat -F 32 -n CRUCIBLE "$work/esp" >/dev/null
+mmd -i "$work/esp" ::/EFI ::/EFI/BOOT
+mcopy -i "$work/esp" "$kernel" ::/EFI/BOOT/BOOTX64.EFI
+put "$work/esp" 1
+put "$image/root.erofs" $((1 + esp))
+put "$image/root.verity" $((1 + esp + root))
+truncate -s ${var}M "$work/var"
+mkfs.ext4 -q -L crucible-var "$work/var"
+put "$work/var" $((1 + esp + root + verity))
