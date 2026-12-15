@@ -132,13 +132,13 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 
 	l.runs.mu.Lock()
 	defer l.runs.mu.Unlock()
-	if _, ok := l.runs.m[s.UID]; ok {
+	if _, ok := l.runs.m[seed.LaunchKey(s)]; ok {
 		return fn.String(), nil
 	}
 	// The seed outlives the reconcile that launched it.
 	runCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), l.deadline)
 	run := &lambdaRun{cancel: cancel, done: make(chan struct{})}
-	l.runs.m[s.UID] = run
+	l.runs.m[seed.LaunchKey(s)] = run
 	client := l.newClient(fn.Region)
 	go func() {
 		defer cancel()
@@ -227,7 +227,7 @@ func functionError(out *lambda.InvokeOutput) string {
 // Poll implements seed.Launcher.
 func (l *Launcher) Poll(_ context.Context, s *v1alpha1.Seed) (seed.LaunchState, string, error) {
 	l.runs.mu.Lock()
-	run, ok := l.runs.m[s.UID]
+	run, ok := l.runs.m[seed.LaunchKey(s)]
 	l.runs.mu.Unlock()
 	if !ok {
 		return seed.LaunchLost, "", nil
@@ -245,9 +245,9 @@ func (l *Launcher) Poll(_ context.Context, s *v1alpha1.Seed) (seed.LaunchState, 
 func (l *Launcher) Cleanup(_ context.Context, s *v1alpha1.Seed) error {
 	l.runs.mu.Lock()
 	defer l.runs.mu.Unlock()
-	if run, ok := l.runs.m[s.UID]; ok {
+	if run, ok := l.runs.m[seed.LaunchKey(s)]; ok {
 		run.cancel()
-		delete(l.runs.m, s.UID)
+		delete(l.runs.m, seed.LaunchKey(s))
 	}
 	return nil
 }

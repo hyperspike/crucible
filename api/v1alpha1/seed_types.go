@@ -22,7 +22,7 @@ const (
 )
 
 // SeedPhase is where a Seed is in its life.
-// +kubebuilder:validation:Enum=Pending;Launched;Joined;Complete;Failed
+// +kubebuilder:validation:Enum=Pending;Launched;Joined;Complete;Renewing;Failed
 type SeedPhase string
 
 const (
@@ -36,6 +36,11 @@ const (
 	// SeedComplete: the workload cluster's own crucible-operator reports
 	// its Cluster Ready, and the seed's cloud resources are cleaned up.
 	SeedComplete SeedPhase = "Complete"
+	// SeedRenewing: the workload is Complete, and the hub has launched the
+	// seed again to renew its argocd-agent's client certificate. Nothing
+	// else in the workload changes; the seed returns to Complete either
+	// way.
+	SeedRenewing SeedPhase = "Renewing"
 	// SeedFailed: the seed reported an error. The message is in the Ready
 	// condition.
 	SeedFailed SeedPhase = "Failed"
@@ -125,11 +130,53 @@ type SeedStatus struct {
 	// +optional
 	LaunchID string `json:"launchID,omitempty"`
 
-	// conditions: Ready is True once the phase is Complete.
+	// agentCertificate is the workload argocd-agent's client certificate,
+	// as the hub last issued it to a seed that succeeded.
+	// +optional
+	AgentCertificate *SeedAgentCertificate `json:"agentCertificate,omitempty"`
+
+	// conditions: Ready is True once the phase is Complete, and stays True
+	// while the agent's certificate is renewed. AgentCertificateReady is
+	// False while a renewal is failing.
 	// +listType=map
 	// +listMapKey=type
 	// +optional
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// AnnotationRenewAgent on a Complete Seed asks the hub to renew the
+// workload agent's certificate now, rather than when it's due: set it to
+// a new value, such as the time, each time.
+const AnnotationRenewAgent = "crucible.hyperspike.io/renew-agent"
+
+// SeedAgentCertificate is the workload argocd-agent's client certificate.
+type SeedAgentCertificate struct {
+	// notAfter is when the certificate a seed last delivered expires. The
+	// hub renews it before then, by launching the seed again.
+	// +optional
+	NotAfter *metav1.Time `json:"notAfter,omitempty"`
+
+	// pendingNotAfter is when the certificate in the running launch
+	// expires. It becomes notAfter once that launch succeeds.
+	// +optional
+	PendingNotAfter *metav1.Time `json:"pendingNotAfter,omitempty"`
+
+	// renewals counts the certificates issued after the first. Each
+	// renewal is a launch of its own, told apart by this count.
+	// +optional
+	Renewals int32 `json:"renewals,omitempty"`
+
+	// renewRequest is the value of the Seed's
+	// crucible.hyperspike.io/renew-agent annotation the last renewal was
+	// made for. Setting the annotation to a new value renews the
+	// certificate now.
+	// +optional
+	RenewRequest string `json:"renewRequest,omitempty"`
+
+	// lastAttempt is when the hub last launched a renewal, whether or not
+	// it succeeded. A failed renewal is tried again an hour later.
+	// +optional
+	LastAttempt *metav1.Time `json:"lastAttempt,omitempty"`
 }
 
 // +kubebuilder:object:root=true

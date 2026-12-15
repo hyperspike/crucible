@@ -127,6 +127,12 @@ type Options struct {
 	Poll time.Duration
 	// AgentCA is the hub's argocd-agent CA; empty means DefaultAgentCA.
 	AgentCA types.NamespacedName
+	// RenewBefore is how long before a workload agent's certificate
+	// expires the hub renews it; 0 means DefaultRenewBefore.
+	RenewBefore time.Duration
+	// RenewRetry is how soon a failed renewal is tried again; 0 means
+	// DefaultRenewRetry.
+	RenewRetry time.Duration
 }
 
 // Setup registers every crucible controller with mgr.
@@ -153,7 +159,10 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	if err := withPoll(IdentityReconciler(c, p), poll).SetupWithManager(mgr); err != nil {
 		return err
 	}
-	return (&SeedReconciler{Client: c, Providers: p, PollInterval: poll, AgentCA: agentCA}).SetupWithManager(mgr)
+	return (&SeedReconciler{
+		Client: c, Providers: p, PollInterval: poll, AgentCA: agentCA,
+		RenewBefore: opts.RenewBefore, RenewRetry: opts.RenewRetry,
+	}).SetupWithManager(mgr)
 }
 
 func withPoll[T v1alpha1.Managed](r *ManagedReconciler[T], poll time.Duration) *ManagedReconciler[T] {

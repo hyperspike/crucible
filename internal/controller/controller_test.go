@@ -12,6 +12,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"hyperspike.io/crucible/api/v1alpha1"
@@ -208,6 +209,45 @@ var _ = Describe("Seed", func() {
 		// The hub made the namespace its principal keeps the agent's
 		// Applications in.
 		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: workload}, &corev1.Namespace{})).To(Succeed())
+	})
+
+	It("renews the agent's certificate on request, and stays Ready when that fails", func() {
+		ns := newNamespace()
+		s := seedFor(ns, workloadManifests(ns))
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			g.Expect(s.Status.Phase).To(Equal(v1alpha1.SeedComplete), "conditions: %+v", s.Status.Conditions)
+		}, timeout).Should(Succeed())
+		cert := s.Status.AgentCertificate
+		Expect(cert).NotTo(BeNil())
+		Expect(cert.NotAfter).NotTo(BeNil())
+		Expect(cert.NotAfter.Time).To(BeTemporally("~", time.Now().Add(365*24*time.Hour), time.Hour))
+		Expect(cert.PendingNotAfter).To(BeNil())
+		Expect(meta.IsStatusConditionTrue(s.Status.Conditions, v1alpha1.ConditionAgentCertificateReady)).To(BeTrue())
+
+		// This suite's seeds have no installer, so the renewal fails: the
+		// workload stays Ready, and the failure shows on its own condition.
+		patch := client.MergeFrom(s.DeepCopy())
+		s.Annotations = map[string]string{v1alpha1.AnnotationRenewAgent: "now"}
+		Expect(k8sClient.Patch(ctx, s, patch)).To(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			g.Expect(s.Status.AgentCertificate.Renewals).To(BeEquivalentTo(1))
+			g.Expect(s.Status.Phase).To(Equal(v1alpha1.SeedComplete))
+			c := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionAgentCertificateReady)
+			g.Expect(c).NotTo(BeNil())
+			g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(c.Message).To(ContainSubstring("can't renew"))
+		}, timeout).Should(Succeed())
+		Expect(meta.IsStatusConditionTrue(s.Status.Conditions, v1alpha1.ConditionReady)).To(BeTrue())
+		Expect(s.Status.AgentCertificate.RenewRequest).To(Equal("now"))
+		Expect(s.Status.AgentCertificate.NotAfter.Time).To(Equal(cert.NotAfter.Time))
+		Expect(s.Status.AgentCertificate.PendingNotAfter).To(BeNil())
+		// The same request isn't retried at once.
+		Consistently(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			g.Expect(s.Status.AgentCertificate.Renewals).To(BeEquivalentTo(1))
+		}, 500*time.Millisecond).Should(Succeed())
 	})
 
 	It("fails a seed whose public key isn't the seed's", func() {

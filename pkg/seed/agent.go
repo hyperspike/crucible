@@ -277,6 +277,23 @@ func (i *AgentIssuer) Issue(name string) (*AgentCredentials, error) {
 
 // secrets are the Secrets argocd-agent reads on the workload
 // cluster.
+// NotAfter is when the certificate expires.
+func (c *AgentCredentials) NotAfter() (time.Time, error) {
+	block, _ := pem.Decode(c.Cert)
+	if block == nil {
+		return time.Time{}, errors.New("the agent's certificate is not PEM")
+	}
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("the agent's certificate: %w", err)
+	}
+	return cert.NotAfter, nil
+}
+
+// AgentDeploymentLabel selects argocd-agent's own Deployment: the one
+// that reads the client certificate when it starts.
+const AgentDeploymentLabel = "app.kubernetes.io/name=argocd-agent-agent"
+
 func (c *AgentCredentials) secrets() []*corev1.Secret {
 	return []*corev1.Secret{
 		{

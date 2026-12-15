@@ -159,6 +159,10 @@ Done:
   (with the Argo CD it drives) for each agent mode, and the add-ons from
   pinned upstream versions, and the seed image carries them. A tag `v*`
   publishes both images, `install.yaml`, the seed's manifests and the CLI.
+- Agent certificate renewal: thirty days before a workload agent's
+  certificate expires, or when asked, the hub launches the seed again to
+  deliver a new one and restart the agent. See
+  [Renewing the agent's certificate](workload-bootstrap.md#renewing-the-agents-certificate).
 - `crucible account init`: the seed function or job, its identity, its key,
   and the hub's launch-only permission, on AWS, GCP and Azure. See
   [AWS](aws.md#installing-it-in-a-workload-account),
@@ -168,8 +172,6 @@ Done:
 Next:
 
 - [ ] The AWS seed AMI, for `method: Instance`.
-- [ ] Rotating the agent's client certificate before it expires, a year
-  after the seed.
 - [ ] A pivot component that installs crucible-operator on the hub, and
   sets up the principal for crucible's agents.
 

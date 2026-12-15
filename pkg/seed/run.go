@@ -2,6 +2,7 @@ package seed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -43,7 +44,9 @@ type Options struct {
 	// Agent is the payload's argocd-agent credentials, for a Workload
 	// cluster. Payload.RunOptions opens them.
 	Agent *AgentCredentials
-	Log   logr.Logger
+	// RenewAgent runs the seed in renewal mode: see Payload.RenewAgent.
+	RenewAgent bool
+	Log        logr.Logger
 }
 
 // Result is what Run made.
@@ -64,6 +67,9 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 	if err != nil {
 		return nil, err
 	}
+	if opts.RenewAgent {
+		return renewAgent(ctx, plan, opts)
+	}
 	// Checked before anything is created: without the token, the cluster
 	// would come up unable to reconcile itself.
 	if plan.Credentials, err = clusterCredentials(plan.ProviderConfig, opts.ClusterToken); err != nil {
@@ -81,15 +87,9 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 	if opts.Timeout == 0 {
 		opts.Timeout = 30 * time.Minute
 	}
-	newProvider := opts.Provider
-	if newProvider == nil {
-		newProvider = func(ctx context.Context, cfg *v1alpha1.ProviderConfig) (provider.Provider, error) {
-			return provider.New(ctx, cfg, provider.Credentials{Source: v1alpha1.CredentialsEnvironment})
-		}
-	}
-	prov, err := newProvider(ctx, plan.ProviderConfig)
+	prov, err := newProvider(ctx, plan, opts)
 	if err != nil {
-		return nil, fmt.Errorf("provider: %w", err)
+		return nil, err
 	}
 
 	if err := ensureReady(ctx, prov.Networks(), plan.Network, opts); err != nil {
@@ -123,6 +123,66 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 		return res, fmt.Errorf("install on Cluster %s: %w", name, err)
 	}
 	return res, nil
+}
+
+// AgentRenewer is an Installer that can also renew a workload's
+// argocd-agent credentials in place.
+type AgentRenewer interface {
+	RenewAgent(ctx context.Context, kubeconfig []byte, plan *Plan) error
+}
+
+// renewAgent writes new agent credentials into a cluster the seed made
+// earlier and restarts the agent. It only observes the cluster: a renewal
+// must not create one, nor change one git now owns.
+func renewAgent(ctx context.Context, plan *Plan, opts Options) (*Result, error) {
+	name := plan.Cluster.Name
+	if opts.Agent == nil {
+		return nil, fmt.Errorf("cluster %s: a renewal without new agent credentials", name)
+	}
+	renewer, ok := opts.Installer.(AgentRenewer)
+	if !ok {
+		return nil, errors.New("this seed's installer can't renew agent credentials")
+	}
+	plan.Agent = opts.Agent
+	prov, err := newProvider(ctx, plan, opts)
+	if err != nil {
+		return nil, err
+	}
+	obs, err := prov.Clusters().Observe(ctx, plan.Cluster)
+	if err != nil {
+		return nil, fmt.Errorf("observe Cluster %s: %w", name, err)
+	}
+	if !obs.Exists || !obs.Ready {
+		return nil, fmt.Errorf("cluster %s isn't there and Ready (%s); a renewal doesn't create it", name, obs.Message)
+	}
+	if obs.ExternalID != "" {
+		plan.Cluster.Status.ExternalID = obs.ExternalID
+	}
+	kubeconfig, err := prov.Kubeconfig(ctx, plan.Cluster)
+	if err != nil {
+		return nil, fmt.Errorf("kubeconfig for Cluster %s: %w", name, err)
+	}
+	opts.Log.Info("renewing argocd-agent's credentials", "cluster", name)
+	if err := renewer.RenewAgent(ctx, kubeconfig, plan); err != nil {
+		return nil, fmt.Errorf("renew agent on Cluster %s: %w", name, err)
+	}
+	return &Result{Plan: plan, Kubeconfig: kubeconfig}, nil
+}
+
+// newProvider builds the plan's provider with opts.Provider, or with the
+// seed's own (Environment) credentials.
+func newProvider(ctx context.Context, plan *Plan, opts Options) (provider.Provider, error) {
+	f := opts.Provider
+	if f == nil {
+		f = func(ctx context.Context, cfg *v1alpha1.ProviderConfig) (provider.Provider, error) {
+			return provider.New(ctx, cfg, provider.Credentials{Source: v1alpha1.CredentialsEnvironment})
+		}
+	}
+	prov, err := f(ctx, plan.ProviderConfig)
+	if err != nil {
+		return nil, fmt.Errorf("provider: %w", err)
+	}
+	return prov, nil
 }
 
 // clusterCredentials is the Secret a cluster's operator reads its token

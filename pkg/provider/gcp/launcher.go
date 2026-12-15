@@ -114,7 +114,7 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 		return "", fmt.Errorf("payload is %d bytes, but a Cloud Run environment variable holds at most %d", len(raw), maxPayload)
 	}
 
-	if exec, err := l.findExecution(ctx, job, s.UID); err != nil || exec != "" {
+	if exec, err := l.findExecution(ctx, job, seed.LaunchKey(s)); err != nil || exec != "" {
 		return exec, err
 	}
 	op, err := l.api.RunJob(ctx, job, &run.GoogleCloudRunV2RunJobRequest{
@@ -124,7 +124,7 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 			ContainerOverrides: []*run.GoogleCloudRunV2ContainerOverride{{
 				Env: []*run.GoogleCloudRunV2EnvVar{
 					{Name: seed.PayloadEnv, Value: string(raw)},
-					{Name: seedUIDEnv, Value: string(s.UID)},
+					{Name: seedUIDEnv, Value: string(seed.LaunchKey(s))},
 				},
 			}},
 			// One seed is one task: two would race to create the same
@@ -143,7 +143,7 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 	if op.Error == nil {
 		// The job ran, but the operation doesn't name the execution yet:
 		// find it by the Seed's UID.
-		if found, ferr := l.findExecution(ctx, job, s.UID); ferr == nil && found != "" {
+		if found, ferr := l.findExecution(ctx, job, seed.LaunchKey(s)); ferr == nil && found != "" {
 			return found, nil
 		}
 	}

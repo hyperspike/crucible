@@ -23,7 +23,7 @@ kind: Deployment
 metadata:
   name: argocd-agent-agent
   namespace: argocd
-  labels: {crucible.test/mode: MODE}
+  labels: {crucible.test/mode: MODE, app.kubernetes.io/name: argocd-agent-agent}
 spec:
   selector: {matchLabels: {app: argocd-agent-agent}}
   template:

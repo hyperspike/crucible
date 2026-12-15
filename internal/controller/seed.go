@@ -37,31 +37,80 @@ type SeedReconciler struct {
 	// AgentCA is the hub's argocd-agent CA, a kubernetes.io/tls Secret.
 	// The hub issues each workload's agent a client certificate from it.
 	AgentCA types.NamespacedName
+	// RenewBefore is how long before the agent's certificate expires the
+	// hub launches the seed to renew it; 0 means DefaultRenewBefore.
+	RenewBefore time.Duration
+	// RenewRetry is how long after a renewal was launched the hub tries
+	// again if it failed; 0 means DefaultRenewRetry.
+	RenewRetry time.Duration
+	// now is the clock; tests set it.
+	now func() time.Time
 }
 
-// Reconcile moves a Seed through Pending, Launched, Joined and Complete.
+// Renewal timing defaults. Agent certificates last a year.
+const (
+	DefaultRenewBefore = 30 * 24 * time.Hour
+	DefaultRenewRetry  = time.Hour
+	// maxRequeue bounds how long a Complete Seed sleeps, so a changed
+	// RenewBefore takes effect within a day.
+	maxRequeue = 24 * time.Hour
+)
+
+func (r *SeedReconciler) clock() time.Time {
+	if r.now != nil {
+		return r.now()
+	}
+	return time.Now()
+}
+
+// Reconcile moves a Seed through Pending, Launched, Joined and Complete,
+// and from Complete through Renewing and back each time the agent's
+// certificate is due.
 func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	s := &v1alpha1.Seed{}
 	if err := r.Get(ctx, req.NamespacedName, s); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	switch s.Status.Phase {
-	case v1alpha1.SeedComplete, v1alpha1.SeedFailed:
+	case v1alpha1.SeedFailed:
 		// Terminal. To retry a failed seed, delete it and create it again.
 		return ctrl.Result{}, nil
+	case v1alpha1.SeedComplete:
+		wait := r.untilRenewal(s)
+		if wait > 0 {
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
+		// Recorded before anything is launched, so a launch is never made
+		// for a renewal the status doesn't know about.
+		cert := s.Status.AgentCertificate
+		cert.Renewals++
+		cert.LastAttempt = new(metav1.NewTime(r.clock()))
+		cert.RenewRequest = s.Annotations[v1alpha1.AnnotationRenewAgent]
+		s.Status.Phase, s.Status.LaunchID = v1alpha1.SeedRenewing, ""
+		return r.finishRenewal(ctx, s, metav1.ConditionTrue, "Renewing", "renewing the agent's certificate")
+	}
+	renewing := s.Status.Phase == v1alpha1.SeedRenewing
+	fail := func(reason, msg string) (ctrl.Result, error) {
+		if renewing {
+			return r.renewalFailed(ctx, s, nil, reason, msg)
+		}
+		return r.finish(ctx, s, metav1.ConditionFalse, reason, msg)
 	}
 
 	cfg := &v1alpha1.ProviderConfig{}
 	if err := r.Get(ctx, types.NamespacedName{Name: s.Spec.ProviderConfigRef.Name}, cfg); err != nil {
-		return r.finish(ctx, s, metav1.ConditionFalse, ReasonProviderError, err.Error())
+		return fail(ReasonProviderError, err.Error())
 	}
 	creds, err := r.Providers.Credentials(ctx, cfg)
 	if err != nil {
-		return r.finish(ctx, s, metav1.ConditionFalse, ReasonProviderError, err.Error())
+		return fail(ReasonProviderError, err.Error())
 	}
 	launcher, err := seed.NewLauncher(ctx, cfg, creds)
 	if err != nil {
-		return r.finish(ctx, s, metav1.ConditionFalse, ReasonProviderError, err.Error())
+		return fail(ReasonProviderError, err.Error())
+	}
+	if renewing {
+		return r.renew(ctx, s, launcher)
 	}
 
 	switch s.Status.Phase {
@@ -83,9 +132,10 @@ func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			s.Status.Phase = v1alpha1.SeedFailed
 			return r.finish(ctx, s, metav1.ConditionFalse, "SeedFailed", msg)
 		case seed.LaunchSucceeded:
-			// The seed returns only after the agent has registered with the
-			// principal, so success means the workload has joined.
+			// The seed returns once what it installed, the agent included,
+			// is running, so success means the workload has joined.
 			s.Status.Phase = v1alpha1.SeedJoined
+			promote(s)
 			return r.finish(ctx, s, metav1.ConditionFalse, "Joined", "the workload cluster manages itself; cleaning up the seed")
 		}
 		return r.finish(ctx, s, metav1.ConditionFalse, "Launched", "seed is running in the workload account")
@@ -95,9 +145,112 @@ func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 			return r.finish(ctx, s, metav1.ConditionFalse, "CleanupFailed", err.Error())
 		}
 		s.Status.Phase = v1alpha1.SeedComplete
+		if s.Status.AgentCertificate != nil {
+			setCertCondition(s, metav1.ConditionTrue, "Issued", "")
+		}
 		return r.finish(ctx, s, metav1.ConditionTrue, ReasonAvailable, "")
 	}
 	return ctrl.Result{}, fmt.Errorf("unknown phase %q", s.Status.Phase)
+}
+
+// untilRenewal is how long until a Complete Seed's agent certificate is
+// due for renewal, or 0 if it is due now. A Seed whose seed delivered no
+// certificate has nothing to renew and sleeps.
+func (r *SeedReconciler) untilRenewal(s *v1alpha1.Seed) time.Duration {
+	cert := s.Status.AgentCertificate
+	if cert == nil || cert.NotAfter == nil {
+		return maxRequeue
+	}
+	if req := s.Annotations[v1alpha1.AnnotationRenewAgent]; req != "" && req != cert.RenewRequest {
+		return 0
+	}
+	at := cert.NotAfter.Add(-orDefault(r.RenewBefore, DefaultRenewBefore))
+	if cert.LastAttempt != nil {
+		if retry := cert.LastAttempt.Add(orDefault(r.RenewRetry, DefaultRenewRetry)); retry.After(at) {
+			at = retry
+		}
+	}
+	wait := at.Sub(r.clock())
+	if wait <= 0 {
+		return 0
+	}
+	return min(wait, maxRequeue)
+}
+
+// renew launches the seed in renewal mode, and follows it back to
+// Complete. Whatever happens, the workload itself is unaffected, so Ready
+// stays True; AgentCertificateReady says how the renewal went.
+func (r *SeedReconciler) renew(ctx context.Context, s *v1alpha1.Seed, launcher seed.Launcher) (ctrl.Result, error) {
+	if s.Status.LaunchID != "" {
+		state, msg, err := launcher.Poll(ctx, s)
+		if err != nil {
+			return r.renewalFailed(ctx, s, launcher, "PollFailed", err.Error())
+		}
+		switch state {
+		case seed.LaunchRunning:
+			return r.finishRenewal(ctx, s, metav1.ConditionTrue, "Renewing", "renewing the agent's certificate")
+		case seed.LaunchFailed:
+			return r.renewalFailed(ctx, s, launcher, "RenewalFailed", msg)
+		case seed.LaunchSucceeded:
+			if err := launcher.Cleanup(ctx, s); err != nil {
+				return r.finishRenewal(ctx, s, metav1.ConditionTrue, "CleanupFailed", err.Error())
+			}
+			promote(s)
+			s.Status.Phase = v1alpha1.SeedComplete
+			return r.finishRenewal(ctx, s, metav1.ConditionTrue, "Renewed", "")
+		}
+		// LaunchLost: launch again, with a new certificate.
+	}
+	payload, err := r.payload(ctx, s)
+	if err != nil {
+		return r.renewalFailed(ctx, s, launcher, "InvalidManifests", err.Error())
+	}
+	payload.RenewAgent = true
+	if payload.Agent, err = r.agent(ctx, s); err != nil {
+		return r.renewalFailed(ctx, s, launcher, "AgentCredentials", err.Error())
+	}
+	id, err := launcher.Launch(ctx, s, payload)
+	if err != nil {
+		return r.renewalFailed(ctx, s, launcher, "LaunchFailed", err.Error())
+	}
+	s.Status.LaunchID = id
+	return r.finishRenewal(ctx, s, metav1.ConditionTrue, "Renewing", "renewing the agent's certificate")
+}
+
+// renewalFailed returns a renewing Seed to Complete, cleaning up the
+// launch if there is one. untilRenewal tries again after RenewRetry.
+func (r *SeedReconciler) renewalFailed(ctx context.Context, s *v1alpha1.Seed, launcher seed.Launcher, reason, msg string) (ctrl.Result, error) {
+	if launcher != nil && s.Status.LaunchID != "" {
+		if err := launcher.Cleanup(ctx, s); err != nil {
+			msg += "; cleaning up the launch failed too: " + err.Error()
+		}
+	}
+	s.Status.Phase, s.Status.LaunchID = v1alpha1.SeedComplete, ""
+	if cert := s.Status.AgentCertificate; cert != nil {
+		cert.PendingNotAfter = nil
+	}
+	return r.finishRenewal(ctx, s, metav1.ConditionFalse, reason, msg)
+}
+
+// promote records the certificate the launch that just succeeded
+// delivered.
+func promote(s *v1alpha1.Seed) {
+	if cert := s.Status.AgentCertificate; cert != nil && cert.PendingNotAfter != nil {
+		cert.NotAfter, cert.PendingNotAfter = cert.PendingNotAfter, nil
+	}
+}
+
+func setCertCondition(s *v1alpha1.Seed, status metav1.ConditionStatus, reason, msg string) {
+	meta.SetStatusCondition(&s.Status.Conditions, metav1.Condition{
+		Type: v1alpha1.ConditionAgentCertificateReady, Status: status, Reason: reason, Message: msg,
+		ObservedGeneration: s.Generation,
+	})
+}
+
+// finishRenewal writes a renewing Seed's status: Ready stays as it is.
+func (r *SeedReconciler) finishRenewal(ctx context.Context, s *v1alpha1.Seed, status metav1.ConditionStatus, reason, msg string) (ctrl.Result, error) {
+	setCertCondition(s, status, reason, msg)
+	return r.writeStatus(ctx, s)
 }
 
 // launch builds the payload and launches the seed. A Seed that fails to
@@ -168,9 +321,10 @@ func (r *SeedReconciler) payload(ctx context.Context, s *v1alpha1.Seed) (seed.Pa
 }
 
 // agent issues the workload's argocd-agent a client certificate from the
-// hub's CA, sealed to the seed, and makes the namespace the principal
-// keeps the agent's Applications in. A new launch gets a new certificate;
-// the seed overwrites the one an earlier launch wrote.
+// hub's CA, sealed to the seed, records when it expires as the Seed's
+// pending certificate, and makes the namespace the principal keeps the
+// agent's Applications in. A new launch gets a new certificate; the seed
+// overwrites the one an earlier launch wrote.
 func (r *SeedReconciler) agent(ctx context.Context, s *v1alpha1.Seed) (*seed.AgentPayload, error) {
 	ca := &corev1.Secret{}
 	if err := r.Providers.Reader.Get(ctx, r.AgentCA, ca); err != nil {
@@ -184,6 +338,14 @@ func (r *SeedReconciler) agent(ctx context.Context, s *v1alpha1.Seed) (*seed.Age
 	if err != nil {
 		return nil, err
 	}
+	notAfter, err := creds.NotAfter()
+	if err != nil {
+		return nil, err
+	}
+	if s.Status.AgentCertificate == nil {
+		s.Status.AgentCertificate = &v1alpha1.SeedAgentCertificate{}
+	}
+	s.Status.AgentCertificate.PendingNotAfter = new(metav1.NewTime(notAfter))
 	sealed, err := creds.Seal(s.Spec.Cluster, s.Spec.PublicKey)
 	if err != nil {
 		return nil, fmt.Errorf("spec.publicKey: %w", err)
@@ -203,6 +365,11 @@ func (r *SeedReconciler) finish(ctx context.Context, s *v1alpha1.Seed, ready met
 		Type: v1alpha1.ConditionReady, Status: ready, Reason: reason, Message: msg,
 		ObservedGeneration: s.Generation,
 	})
+	return r.writeStatus(ctx, s)
+}
+
+// writeStatus writes the Seed's status once, and says when to look again.
+func (r *SeedReconciler) writeStatus(ctx context.Context, s *v1alpha1.Seed) (ctrl.Result, error) {
 	s.Status.ObservedGeneration = s.Generation
 	if err := r.Status().Update(ctx, s); err != nil {
 		if apierrors.IsConflict(err) {
@@ -211,8 +378,10 @@ func (r *SeedReconciler) finish(ctx context.Context, s *v1alpha1.Seed, ready met
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	switch s.Status.Phase {
-	case v1alpha1.SeedComplete, v1alpha1.SeedFailed:
+	case v1alpha1.SeedFailed:
 		return ctrl.Result{}, nil
+	case v1alpha1.SeedComplete:
+		return ctrl.Result{RequeueAfter: max(r.untilRenewal(s), time.Second)}, nil
 	case v1alpha1.SeedJoined:
 		return ctrl.Result{RequeueAfter: time.Second}, nil
 	}
