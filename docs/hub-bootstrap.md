@@ -78,3 +78,26 @@ Commit `hub.crucible.yaml` into the `infra` repo, so Argo CD owns
 them from now on. A change to the hub's control plane version or system pool
 is then a commit, and crucible-operator on the hub carries it out with the
 hub's own Identity. Your credentials aren't needed after this.
+
+## crucible-operator's Helm chart
+
+`crucible bootstrap` installs crucible-operator from `install.yaml` once.
+From then on, deliver it with Argo CD like any other component, from the
+Helm chart each release publishes to `oci://ghcr.io/hyperspike/charts/crucible`
+(chart version `0.1.0` is release `v0.1.0`). pivot installs it from there.
+
+The chart is signed with the hyperspike chart key, the same key as
+forge-operator's and valkey-operator's charts; its public half is in
+[`KEYS`](../KEYS), fingerprint `55BF F4B5 AB35 D4F3 6BE2 AB6A 5B95 0B7F 0061 721A`.
+To check a chart yourself:
+
+```sh
+gpg --dearmor <KEYS >crucible.gpg
+helm pull oci://ghcr.io/hyperspike/charts/crucible --version 0.1.0 --verify --keyring crucible.gpg
+```
+
+Keep the release name `crucible` and the namespace `crucible-system`: the
+hub's Identity for crucible-operator binds the ServiceAccount
+`crucible-system/crucible-controller-manager`. Pass crucible-operator's
+flags, such as `--agent-ca-secret`, in `manager.args`, keeping
+`--leader-elect`.

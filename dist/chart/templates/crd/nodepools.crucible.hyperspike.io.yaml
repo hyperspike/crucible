@@ -1,0 +1,209 @@
+{{- if .Values.crd.enabled }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: nodepools.crucible.hyperspike.io
+spec:
+  group: crucible.hyperspike.io
+  names:
+    kind: NodePool
+    listKind: NodePoolList
+    plural: nodepools
+    singular: nodepool
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.clusterRef.name
+      name: Cluster
+      type: string
+    - jsonPath: .spec.instanceType
+      name: Type
+      type: string
+    - jsonPath: .status.nodes
+      name: Nodes
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: NodePool is a provider-managed group of system nodes.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the desired state of NodePool
+            properties:
+              clusterRef:
+                description: clusterRef names the Cluster the pool belongs to.
+                properties:
+                  name:
+                    description: name of the object.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              deletionPolicy:
+                default: Orphan
+                description: |-
+                  deletionPolicy says whether deleting this object deletes the cloud
+                  resource (Delete) or leaves it in place (Orphan, the default).
+                enum:
+                - Orphan
+                - Delete
+                type: string
+              instanceType:
+                description: |-
+                  instanceType is the provider's machine type, such as "m7g.large",
+                  "e2-standard-4" or "s-4vcpu-8gb".
+                minLength: 1
+                type: string
+              labels:
+                additionalProperties:
+                  type: string
+                description: labels are added to every node in the pool.
+                type: object
+              maxSize:
+                default: 3
+                description: maxSize is the most nodes the pool scales to.
+                format: int32
+                minimum: 1
+                type: integer
+              minSize:
+                default: 2
+                description: minSize is the fewest nodes the pool scales to.
+                format: int32
+                minimum: 0
+                type: integer
+              providerConfigRef:
+                description: |-
+                  providerConfigRef names the ProviderConfig whose cloud and
+                  credentials this resource is created with.
+                properties:
+                  name:
+                    description: name of the object.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              region:
+                description: region overrides the ProviderConfig's default region.
+                type: string
+            required:
+            - clusterRef
+            - instanceType
+            - providerConfigRef
+            type: object
+            x-kubernetes-validations:
+            - message: minSize must not exceed maxSize
+              rule: self.minSize <= self.maxSize
+          status:
+            description: status defines the observed state of NodePool
+            properties:
+              conditions:
+                description: 'conditions: Ready and Synced.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              externalID:
+                description: |-
+                  externalID is the cloud's identifier for the resource, such as a VPC
+                  ID or an EKS cluster ARN. It is recorded once the resource is created
+                  or adopted.
+                type: string
+              nodes:
+                description: nodes is how many nodes the provider reports in the pool.
+                format: int32
+                type: integer
+              observedGeneration:
+                description: observedGeneration is the generation of the spec last
+                  reconciled.
+                format: int64
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

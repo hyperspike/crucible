@@ -74,6 +74,7 @@ another cluster's cloud resources.
 make build           # manifests, generate, fmt, vet, then bin/manager
 make crucible        # bin/crucible, the CLI
 make seed-manifests  # dist/seed: what the seed image carries (needs helm, network)
+make helm-chart      # regenerate the Helm chart in dist/chart (needs kubebuilder)
 make test            # envtest + unit tests
 make lint            # golangci-lint
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
@@ -83,7 +84,10 @@ make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ## Conventions
 
 - After changing `api/v1alpha1` types or any `+kubebuilder` marker (RBAC
-  markers included), run `make manifests generate` and commit the results.
+  markers included), run `make manifests generate` and commit the results,
+  and `make helm-chart`: the chart in `dist/chart` carries the CRDs and RBAC
+  too, and CI fails when it's stale. Edit only its `Chart.yaml` and
+  `values.yaml` by hand; the templates are regenerated.
 - A provider's `Observe` finds resources only by `status.externalID` or by
   crucible's tags (`TagManagedBy`, `TagCluster`, `TagResource`), never by
   name alone. Adoption depends on it: the seed creates resources, and the

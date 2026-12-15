@@ -1,0 +1,43 @@
+name: Test Chart
+
+# The Helm chart in dist/chart is generated from config/default (make
+# helm-chart). This checks it's current and that it lints and renders.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+jobs:
+  chart:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
+      - name: Install Helm and Kubebuilder
+        run: |
+          make install-helm
+          go install sigs.k8s.io/kubebuilder/v4@v4.16.0
+
+      - name: The chart is current
+        run: |
+          make helm-chart KUBEBUILDER="$(go env GOPATH)/bin/kubebuilder"
+          git diff --exit-code -- dist/chart PROJECT || {
+            echo "::error::dist/chart is out of date: run make helm-chart and commit the result"
+            exit 1
+          }
+
+      - name: Lint and render
+        run: make helm-lint

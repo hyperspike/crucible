@@ -1,0 +1,241 @@
+{{- if .Values.crd.enabled }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: providerconfigs.crucible.hyperspike.io
+spec:
+  group: crucible.hyperspike.io
+  names:
+    kind: ProviderConfig
+    listKind: ProviderConfigList
+    plural: providerconfigs
+    shortNames:
+    - pc
+    singular: providerconfig
+  scope: Cluster
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.provider
+      name: Provider
+      type: string
+    - jsonPath: .spec.region
+      name: Region
+      type: string
+    - jsonPath: .spec.credentials.source
+      name: Credentials
+      type: string
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          ProviderConfig is a cloud account crucible creates resources in, and
+          the credentials it uses there. It is cluster-scoped: every managed
+          resource names one with spec.providerConfigRef.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec defines the cloud account
+            properties:
+              aws:
+                description: aws settings, required when provider is AWS.
+                properties:
+                  accountID:
+                    description: |-
+                      accountID the resources are created in. crucible refuses to act if
+                      the credentials belong to another account.
+                    pattern: ^[0-9]{12}$
+                    type: string
+                required:
+                - accountID
+                type: object
+              azure:
+                description: azure settings, required when provider is Azure.
+                properties:
+                  resourceGroup:
+                    description: |-
+                      resourceGroup the resources are created in. crucible creates it if
+                      it does not exist.
+                    minLength: 1
+                    type: string
+                  subscriptionID:
+                    description: subscriptionID the resources are created in.
+                    minLength: 1
+                    type: string
+                  tenantID:
+                    description: tenantID of the subscription.
+                    minLength: 1
+                    type: string
+                required:
+                - resourceGroup
+                - subscriptionID
+                - tenantID
+                type: object
+              credentials:
+                description: credentials says how to authenticate.
+                properties:
+                  secretRef:
+                    description: |-
+                      secretRef is the Secret key holding an API token, when source is
+                      Secret.
+                    properties:
+                      key:
+                        description: key in the Secret's data.
+                        minLength: 1
+                        type: string
+                      name:
+                        description: name of the Secret.
+                        minLength: 1
+                        type: string
+                      namespace:
+                        description: namespace of the Secret.
+                        minLength: 1
+                        type: string
+                    required:
+                    - key
+                    - name
+                    - namespace
+                    type: object
+                  source:
+                    default: WorkloadIdentity
+                    description: source of the credentials.
+                    enum:
+                    - WorkloadIdentity
+                    - Secret
+                    - Environment
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: secretRef is required when source is Secret
+                  rule: self.source != 'Secret' || has(self.secretRef)
+              gcp:
+                description: gcp settings, required when provider is GCP.
+                properties:
+                  project:
+                    description: project ID the resources are created in.
+                    minLength: 1
+                    type: string
+                required:
+                - project
+                type: object
+              provider:
+                description: provider is the cloud.
+                enum:
+                - AWS
+                - GCP
+                - Azure
+                - DigitalOcean
+                - Fake
+                type: string
+              region:
+                description: region is the default region for resources that use this
+                  config.
+                minLength: 1
+                type: string
+            required:
+            - provider
+            - region
+            type: object
+            x-kubernetes-validations:
+            - message: aws is required for provider AWS
+              rule: self.provider != 'AWS' || has(self.aws)
+            - message: gcp is required for provider GCP
+              rule: self.provider != 'GCP' || has(self.gcp)
+            - message: azure is required for provider Azure
+              rule: self.provider != 'Azure' || has(self.azure)
+            - message: 'DigitalOcean has no workload identity: set credentials.source
+                to Secret'
+              rule: self.provider != 'DigitalOcean' || (has(self.credentials) && self.credentials.source
+                != 'WorkloadIdentity')
+          status:
+            description: status defines the observed state of ProviderConfig
+            properties:
+              conditions:
+                description: 'conditions: Ready is True when the credentials resolve.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}
