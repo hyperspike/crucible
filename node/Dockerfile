@@ -94,7 +94,7 @@ FROM --platform=$BUILDPLATFORM ${ALPINE} AS kernel-objects
 ARG LINUX_VERSION=6.18.68
 ARG LINUX_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
 RUN apk add --no-cache bash bison clang gcc lld llvm flex make perl python3 musl-dev linux-headers \
-    elfutils-dev openssl-dev zstd diffutils findutils coreutils xz
+    elfutils-dev openssl-dev zstd diffutils findutils coreutils pahole xz
 WORKDIR /linux
 ADD https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz /tmp/linux.tar.xz
 RUN echo "${LINUX_SHA256}  /tmp/linux.tar.xz" | sha256sum -c - && tar xJf /tmp/linux.tar.xz --strip-components=1
