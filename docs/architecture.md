@@ -192,5 +192,5 @@ Not supported:
 - **Self-managed clusters and kine.** Clusters on machines no cloud runs a
   control plane for (Hetzner, bare metal), optionally backed by kine
   (pivot#209, section 4), will use a kubeadm-based distribution of crucible's
-  own. See [Self-managed clusters](self-managed.md). The managed path comes
-  first.
+  own, starting with bare metal. See
+  [Self-managed clusters](self-managed.md).

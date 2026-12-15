@@ -467,7 +467,7 @@ def self_managed_baremetal():
     # The site's side, on the left.
     d.group("boot server: the seed's, then the cluster's own", 20, 20, 380, 240, HUB)
     pdhcp = d.box("<b>proxyDHCP</b><br>network-boot options only", 40, 65, 340, 55, HUB)
-    http = d.box("<b>HTTPS</b><br>signed kernel, root images,<br>machine configs after "
+    http = d.box("<b>HTTPS</b><br>signed installer and node kernels,<br>root images, machine configs after "
                  "attestation", 40, 150, 340, 85, HUB)
     op = d.box("<b>crucible-operator</b><br>accepts machines, drives BMCs", 20, 300, 380, 60,
                WORKLOAD, icons=["controller"])
@@ -477,11 +477,11 @@ def self_managed_baremetal():
     d.group("bare-metal machine", 500, 20, 420, 470, GIT)
     bmc = d.box("<b>BMC</b> (Redfish, else IPMI)<br>one-time network boot, power cycle",
                 520, 65, 380, 55, EXTERNAL)
-    fw = d.box("<b>UEFI HTTP Boot</b><br>Secure Boot checks the kernel", 520, 150, 380, 55,
+    fw = d.box("<b>UEFI HTTP Boot</b><br>Secure Boot checks the installer kernel", 520, 150, 380, 55,
                EXTERNAL)
-    inst = d.box("<b>crucible-agent</b>, install mode<br>enrols BMC credentials in band (IPMI)",
+    inst = d.box("<b>installer</b>: crucible-agent in install mode<br>enrols BMC credentials in band (IPMI)",
                  520, 235, 380, 60, SEED)
-    disk = d.box("<b>disk</b><br>both slots written, BootOrder set", 520, 325, 380, 55, CR)
+    disk = d.box("<b>disk</b><br>first slot written, BootOrder set", 520, 325, 380, 55, CR)
     run = d.box("<b>reboot</b> into the installed node,<br>kubeadm join", 520, 410, 380, 60,
                 WORKLOAD, icons=["node"])
 
@@ -490,8 +490,8 @@ def self_managed_baremetal():
     d.edge(bmc, fw, "power cycle", exit=(0.5, 1), entry=(0.5, 0))
     d.edge(fw, pdhcp, "2. boot options", exit=(0, 0.3), entry=(1, 0.5),
            points=[(430, 166), (430, 92)], label_at=-0.2)
-    d.edge(fw, http, "3. kernel", exit=(0, 0.8), entry=(1, 0.5))
-    d.edge(inst, http, "4. attests with the TPM;<br>fetches config and root", exit=(0, 0.5),
+    d.edge(fw, http, "3. installer", exit=(0, 0.8), entry=(1, 0.5))
+    d.edge(inst, http, "4. attests with the TPM; fetches<br>config, root and kernel", exit=(0, 0.5),
            entry=(1, 0.85), points=[(450, 265), (450, 222)], label_at=-0.75)
     d.edge(inst, disk, "5. checks verity, writes", exit=(0.5, 1), entry=(0.5, 0))
     d.edge(disk, run, "6.", exit=(0.5, 1), entry=(0.5, 0))
