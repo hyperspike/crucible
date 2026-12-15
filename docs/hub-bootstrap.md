@@ -67,10 +67,15 @@ checked.
 ## 3. Install pivot
 
 ```sh
-KUBECONFIG=hub.kubeconfig pivot run ...
+KUBECONFIG=hub.kubeconfig pivot run --crucible ...
 ```
 
 pivot installs Gitea, Argo CD and the rest, and pushes the `infra` repo.
+`--crucible` makes it a hub: pivot takes over crucible-operator, installing
+it from its signed chart so Argo CD delivers it from now on, and issues
+`argocd/argocd-agent-ca`, the CA crucible-operator gives each workload
+cluster's argocd-agent a certificate from. It's an intermediate of pivot's
+own CA, so crucible-operator never holds that CA's key.
 
 ## 4. Hand the hub its own definition
 
@@ -82,9 +87,10 @@ hub's own Identity. Your credentials aren't needed after this.
 ## crucible-operator's Helm chart
 
 `crucible bootstrap` installs crucible-operator from `install.yaml` once.
-From then on, deliver it with Argo CD like any other component, from the
+From then on it's delivered by Argo CD like any other component, from the
 Helm chart each release publishes to `oci://ghcr.io/hyperspike/charts/crucible`
-(chart version `0.1.0` is release `v0.1.0`). pivot installs it from there.
+(chart version `0.1.0` is release `v0.1.0`). `pivot run --crucible`
+installs it from there.
 
 The chart is signed with the hyperspike chart key, the same key as
 forge-operator's and valkey-operator's charts; its public half is in
