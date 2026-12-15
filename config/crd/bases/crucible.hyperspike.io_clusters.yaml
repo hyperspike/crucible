@@ -310,6 +310,12 @@ spec:
                   reconciled.
                 format: int64
                 type: integer
+              serviceCIDR:
+                description: |-
+                  serviceCIDR is the range the cluster's Service addresses come from.
+                  The seed puts the cluster's DNS at its tenth address, where kubelet
+                  points pods.
+                type: string
               version:
                 description: |-
                   version is the Kubernetes version the control plane runs, patch

@@ -1,0 +1,32 @@
+# argocd-agent as its upstream manifests ship it: pointed at a placeholder
+# principal, with username and password credentials.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: argocd
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-agent-params
+  namespace: argocd
+data:
+  agent.creds: userpass:/app/config/creds/userpass.creds
+  agent.mode: autonomous
+  agent.server.address: argocd-agent-principal.example.com
+  agent.server.port: "443"
+  agent.tls.secret-name: argocd-agent-client-tls
+  agent.tls.root-ca-secret-name: argocd-agent-ca
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: argocd-agent-agent
+  namespace: argocd
+  labels: {crucible.test/mode: MODE}
+spec:
+  selector: {matchLabels: {app: argocd-agent-agent}}
+  template:
+    metadata: {labels: {app: argocd-agent-agent}}
+    spec:
+      containers: [{name: agent, image: argocd-agent}]

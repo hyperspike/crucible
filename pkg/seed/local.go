@@ -53,15 +53,18 @@ func (l *LocalLauncher) Launch(ctx context.Context, s *v1alpha1.Seed, p Payload)
 	}
 	run := &localRun{done: make(chan struct{})}
 	l.runs[id(s)] = run
-	opts, err := p.RunOptions(l.Options)
-	if err != nil {
-		return "", err
-	}
-	if opts.Log.GetSink() == nil {
-		opts.Log = logr.Discard()
-	}
 	go func() {
 		defer close(run.done)
+		// Like a seed in the cloud, it fails as a run, not a launch: the
+		// payload is only opened once the seed runs.
+		opts, err := p.RunOptions(l.Options)
+		if err != nil {
+			run.err = err
+			return
+		}
+		if opts.Log.GetSink() == nil {
+			opts.Log = logr.Discard()
+		}
 		// The seed outlives the reconcile that launched it.
 		_, run.err = Run(context.WithoutCancel(ctx), bundle, p.Cluster, opts)
 	}()

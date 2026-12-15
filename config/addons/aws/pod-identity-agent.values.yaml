@@ -1,0 +1,10 @@
+# The EKS Pod Identity agent, a host-network DaemonSet. Until it runs no
+# Identity's credentials reach a pod, cilium-operator's and
+# crucible-operator's included, so it is the first add-on applied.
+clusterName: ${CRUCIBLE_CLUSTER_NAME}
+env:
+  AWS_REGION: ${CRUCIBLE_REGION}
+image:
+  # Public ECR, so the image doesn't depend on the region's EKS account.
+  override: public.ecr.aws/eks/eks-pod-identity-agent:0.3.0
+  pullPolicy: IfNotPresent

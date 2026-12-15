@@ -43,9 +43,9 @@ create.
 | Kind | Cloud resources | Notable fields |
 | --- | --- | --- |
 | `Network` | VPC (AWS, GCP, DigitalOcean), VNet (Azure), and subnets | `cidr`, `zones` |
-| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)) |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)) |
 | `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
-| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies` such as `Karpenter`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure only). DigitalOcean reports it as unsupported. |
+| `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies`: `Karpenter` or `CiliumENI`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure only). DigitalOcean reports it as unsupported. |
 
 ## Seed
 
@@ -57,6 +57,7 @@ On a hub only. Asks the hub to bootstrap one workload cluster; see
 | `providerConfigRef` | The account to launch the seed in. Its credentials should only be able to launch the seed. |
 | `method` | `Function` (default) or `Instance` |
 | `function` / `image` | The seed function's name or ARN, or the seed image |
+| `publicKey` | The seed's public key, from `crucible account init` or `crucible keygen`. The hub seals the workload's argocd-agent key to it. Required for `Function`; without it (a DigitalOcean seed Droplet) the key goes in the clear. |
 | `clusterToken` | A key of a Secret, in the Seed's namespace, holding the new cluster's own API token. Required when the cluster's ProviderConfig reads its token from a Secret (DigitalOcean), refused otherwise. |
 | `manifests` | A ConfigMap holding the workload cluster's own resources |
 | `cluster` | Which Cluster in `manifests` to bootstrap. It must have `role: Workload`. |

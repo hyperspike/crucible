@@ -50,6 +50,9 @@ func (c *clusters) Observe(ctx context.Context, cl *v1alpha1.Cluster) (provider.
 	if pv := aws.ToString(ekc.PlatformVersion); pv != "" {
 		cl.Status.Version += "-" + pv
 	}
+	if knc := ekc.KubernetesNetworkConfig; knc != nil {
+		cl.Status.ServiceCIDR = aws.ToString(knc.ServiceIpv4Cidr)
+	}
 	cl.Status.AWS = &v1alpha1.AWSClusterStatus{}
 	if ekc.ResourcesVpcConfig != nil {
 		cl.Status.AWS.ClusterSecurityGroupID = aws.ToString(ekc.ResourcesVpcConfig.ClusterSecurityGroupId)

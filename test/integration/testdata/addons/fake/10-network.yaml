@@ -1,0 +1,10 @@
+# Stands in for a CNI: it needs the cluster's API address and DNS address.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: network
+  namespace: kube-system
+data:
+  apiServer: ${CRUCIBLE_API_HOST}:${CRUCIBLE_API_PORT}
+  clusterDNS: ${CRUCIBLE_DNS_SERVICE_IP}
+  cluster: ${CRUCIBLE_CLUSTER_NAME}

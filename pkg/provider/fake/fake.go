@@ -82,6 +82,7 @@ func (p *fakeProvider) Clusters() provider.ExternalClient[*v1alpha1.Cluster] {
 		func(c *v1alpha1.Cluster, r *Resource) {
 			c.Status.Endpoint = "https://" + r.ID + ".fake.invalid"
 			c.Status.Version = c.Spec.Version + ".0"
+			c.Status.ServiceCIDR = "10.96.0.0/16"
 		}}
 }
 

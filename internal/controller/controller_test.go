@@ -170,6 +170,7 @@ var _ = Describe("Seed", func() {
 				ProviderConfigRef: v1alpha1.LocalReference{Name: pc.Name},
 				Method:            v1alpha1.SeedFunction,
 				Function:          "local",
+				PublicKey:         seedKey.PublicKey(),
 				Manifests:         v1alpha1.LocalReference{Name: "workload-manifests"},
 				Cluster:           workload,
 			},
@@ -204,6 +205,22 @@ var _ = Describe("Seed", func() {
 		Expect(s.Status.LaunchID).To(Equal(string(s.UID)))
 		Expect(meta.IsStatusConditionTrue(s.Status.Conditions, v1alpha1.ConditionReady)).To(BeTrue())
 		Expect(fake.Default.Get(&v1alpha1.Cluster{Namespace: seed.DefaultNamespace, Name: workload})).NotTo(BeNil())
+		// The hub made the namespace its principal keeps the agent's
+		// Applications in.
+		Expect(k8sClient.Get(ctx, client.ObjectKey{Name: workload}, &corev1.Namespace{})).To(Succeed())
+	})
+
+	It("fails a seed whose public key isn't the seed's", func() {
+		ns := newNamespace()
+		other, err := seed.GenerateSeedKey()
+		Expect(err).NotTo(HaveOccurred())
+		s := seedFor(ns, workloadManifests(ns), func(s *v1alpha1.Seed) { s.Spec.PublicKey = other.PublicKey() })
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(s), s)).To(Succeed())
+			c := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionReady)
+			g.Expect(c).NotTo(BeNil())
+			g.Expect(c.Message).To(ContainSubstring("open the agent's key"))
+		}, timeout).Should(Succeed())
 	})
 
 	const workloadToken, tokenKey = "workload-token", "token"

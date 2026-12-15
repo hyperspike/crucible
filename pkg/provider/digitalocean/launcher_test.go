@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 	"hyperspike.io/crucible/pkg/provider"
 	"hyperspike.io/crucible/pkg/provider/fake"
 	"hyperspike.io/crucible/pkg/seed"
+	"hyperspike.io/crucible/pkg/seed/seedtest"
 )
 
 const (
@@ -127,7 +129,9 @@ func testPayload(t *testing.T) seed.Payload {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return seed.Payload{Cluster: workload, Manifests: string(b), ClusterToken: clusterToken}
+	// A seed Droplet has no seed key, so the agent's key goes as it is.
+	return seed.Payload{Cluster: workload, Manifests: string(b), ClusterToken: clusterToken,
+		Agent: seedtest.Agent(t, workload, "")}
 }
 
 func TestLaunchCreatesDropletWithUserData(t *testing.T) {
@@ -156,7 +160,7 @@ func TestLaunchCreatesDropletWithUserData(t *testing.T) {
 	if err := json.Unmarshal([]byte(f.userData[n]), &ud); err != nil {
 		t.Fatal(err)
 	}
-	if ud.Token != seedToken || ud.Payload != p {
+	if ud.Token != seedToken || !reflect.DeepEqual(ud.Payload, p) {
 		t.Errorf("user data carries token %q and payload %+v", ud.Token, ud.Payload)
 	}
 

@@ -20,9 +20,14 @@ type Payload struct {
 	// spec.clusterToken, for a ProviderConfig that takes its credentials
 	// from a Secret (DigitalOcean). See Options.ClusterToken.
 	ClusterToken string `json:"clusterToken,omitempty"`
+	// Agent is the workload's argocd-agent credentials, issued by the hub
+	// from its argocd-agent CA, with the key sealed to the Seed's
+	// spec.publicKey.
+	Agent *AgentPayload `json:"agent,omitempty"`
 }
 
-// RunOptions is opts with the payload's cluster token. A token given both
+// RunOptions is opts with the payload's cluster token and agent
+// credentials, the latter opened with opts.SeedKey. A token given both
 // ways must be the same token.
 func (p Payload) RunOptions(opts Options) (Options, error) {
 	switch {
@@ -31,6 +36,13 @@ func (p Payload) RunOptions(opts Options) (Options, error) {
 		opts.ClusterToken = p.ClusterToken
 	case opts.ClusterToken != p.ClusterToken:
 		return opts, fmt.Errorf("the payload and the seed's options carry different cluster tokens")
+	}
+	if p.Agent != nil {
+		creds, err := p.Agent.Open(p.Cluster, opts.SeedKey)
+		if err != nil {
+			return opts, err
+		}
+		opts.Agent = creds
 	}
 	return opts, nil
 }

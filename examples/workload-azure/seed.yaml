@@ -27,6 +27,10 @@ spec:
   # A Container Apps job: its name in the ProviderConfig's resource group,
   # or /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>.
   function: crucible-seed
+  # The seed's public key, from `crucible keygen`; the job gets the private
+  # key in $CRUCIBLE_SEED_KEY. The hub seals the workload's argocd-agent
+  # key to it.
+  publicKey: crucible-seed-public-1:REPLACE_WITH_THE_KEY_KEYGEN_PRINTS
   manifests:
     name: prod-eus2-manifests
   cluster: prod-eus2

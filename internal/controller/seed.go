@@ -22,6 +22,7 @@ import (
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=seeds,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=seeds/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get
+// +kubebuilder:rbac:groups="",resources=namespaces,verbs=get;create
 
 // SeedReconciler runs on a hub. It launches each Seed in the workload's
 // cloud account and follows it to Complete. It never touches the
@@ -33,6 +34,9 @@ type SeedReconciler struct {
 	// PollInterval is how often a launched seed is polled; 0 means
 	// DefaultPollInterval.
 	PollInterval time.Duration
+	// AgentCA is the hub's argocd-agent CA, a kubernetes.io/tls Secret.
+	// The hub issues each workload's agent a client certificate from it.
+	AgentCA types.NamespacedName
 }
 
 // Reconcile moves a Seed through Pending, Launched, Joined and Complete.
@@ -106,6 +110,9 @@ func (r *SeedReconciler) launch(ctx context.Context, s *v1alpha1.Seed, launcher 
 	if err != nil {
 		return r.finish(ctx, s, metav1.ConditionFalse, "InvalidManifests", err.Error())
 	}
+	if payload.Agent, err = r.agent(ctx, s); err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, "AgentCredentials", err.Error())
+	}
 	launchID, err := launcher.Launch(ctx, s, payload)
 	if err != nil {
 		return r.finish(ctx, s, metav1.ConditionFalse, "LaunchFailed", err.Error())
@@ -158,6 +165,37 @@ func (r *SeedReconciler) payload(ctx context.Context, s *v1alpha1.Seed) (seed.Pa
 		}
 	}
 	return p, nil
+}
+
+// agent issues the workload's argocd-agent a client certificate from the
+// hub's CA, sealed to the seed, and makes the namespace the principal
+// keeps the agent's Applications in. A new launch gets a new certificate;
+// the seed overwrites the one an earlier launch wrote.
+func (r *SeedReconciler) agent(ctx context.Context, s *v1alpha1.Seed) (*seed.AgentPayload, error) {
+	ca := &corev1.Secret{}
+	if err := r.Providers.Reader.Get(ctx, r.AgentCA, ca); err != nil {
+		return nil, fmt.Errorf("the hub's argocd-agent CA, Secret %s: %w", r.AgentCA, err)
+	}
+	issuer, err := seed.NewAgentIssuer(ca)
+	if err != nil {
+		return nil, err
+	}
+	creds, err := issuer.Issue(s.Spec.Cluster)
+	if err != nil {
+		return nil, err
+	}
+	sealed, err := creds.Seal(s.Spec.Cluster, s.Spec.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("spec.publicKey: %w", err)
+	}
+	// The principal maps an agent to the namespace named after it.
+	ns := &corev1.Namespace{}
+	ns.Name = s.Spec.Cluster
+	ns.Labels = map[string]string{v1alpha1.TagManagedBy: "crucible"}
+	if err := r.Create(ctx, ns); err != nil && !apierrors.IsAlreadyExists(err) {
+		return nil, fmt.Errorf("namespace %s for the agent: %w", ns.Name, err)
+	}
+	return sealed, nil
 }
 
 func (r *SeedReconciler) finish(ctx context.Context, s *v1alpha1.Seed, ready metav1.ConditionStatus, reason, msg string) (ctrl.Result, error) {

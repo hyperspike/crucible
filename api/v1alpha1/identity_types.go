@@ -7,7 +7,7 @@ import (
 
 // AWSBuiltinPolicy names a policy crucible writes for a well-known
 // component, scoped to the Identity's cluster.
-// +kubebuilder:validation:Enum=Karpenter
+// +kubebuilder:validation:Enum=Karpenter;CiliumENI
 type AWSBuiltinPolicy string
 
 const (
@@ -16,6 +16,11 @@ const (
 	// profiles, passing the cluster's Karpenter node role, and reading the
 	// interruption queue.
 	AWSPolicyKarpenter AWSBuiltinPolicy = "Karpenter"
+	// AWSPolicyCiliumENI is cilium-operator's policy in ENI mode: creating,
+	// attaching and deleting the network interfaces pods take their
+	// addresses from, and assigning those addresses, on the cluster's
+	// instances.
+	AWSPolicyCiliumENI AWSBuiltinPolicy = "CiliumENI"
 )
 
 // AWSIdentity is the IAM side of an Identity on AWS. crucible creates an

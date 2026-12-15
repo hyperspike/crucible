@@ -160,7 +160,7 @@ func TestPayloadRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Cluster != prodUse1 || len(b.Identities) != 2 {
+	if got.Cluster != prodUse1 || len(b.Identities) != 3 {
 		t.Fatalf("got %+v with %d identities", got, len(b.Identities))
 	}
 }

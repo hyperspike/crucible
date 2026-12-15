@@ -37,9 +37,16 @@ another cluster's cloud resources.
   `providers.go` resolves a ProviderConfig and its credentials.
 - `pkg/seed/` — `Run` (create a cluster's resources in order, then
   install), `Bundle`/`Plan` (parse and select a cluster's resources),
-  `KubeInstaller` (server-side apply of crucible-operator, argocd-agent and
-  the cluster's own CRs), and the `Launcher` interface the hub uses to start
-  seeds. `LocalLauncher` runs seeds in-process for the Fake provider.
+  `KubeInstaller` (server-side apply of the provider's add-ons,
+  crucible-operator, argocd-agent and the cluster's own CRs), the agent's
+  credentials (`AgentIssuer`, sealed to the seed's `SeedKey` with HPKE),
+  and the `Launcher` interface the hub uses to start seeds.
+  `LocalLauncher` runs seeds in-process for the Fake provider.
+- `config/addons/<provider>/` — chart values for the add-ons the seed
+  applies first (on EKS: Cilium, CoreDNS, the Pod Identity agent,
+  Karpenter). `hack/seed-manifests.sh` (`make seed-manifests`) renders them
+  from pinned upstream versions, with crucible-operator and argocd-agent,
+  into what the seed image carries.
 - `pkg/bootstrap/` — `Hub`, the one-call hub bootstrap shared by the CLI and
   pivot. It returns the kubeconfig and the hub's own resources rendered for
   git (`seed.Render`).
@@ -50,6 +57,9 @@ another cluster's cloud resources.
 - `cmd/main.go` — crucible-operator. `cmd/crucible/` — the CLI: `bootstrap`
   (a hub, from outside) and `seed` (the entrypoint of a seed instance or
   function).
+- `test/integration/` — a hub and a workload API server (envtest): the
+  hub's Seed controller runs a whole seed into the workload. Part of
+  `make test`.
 - `examples/` — `hub-<cloud>/`, `workload-<cloud>/` (the Seed side and the
   cluster's own resources, for AWS, GCP, Azure and DigitalOcean), `fake/`.
   Tests parse them, so keep them valid.
@@ -63,6 +73,7 @@ another cluster's cloud resources.
 ```sh
 make build           # manifests, generate, fmt, vet, then bin/manager
 make crucible        # bin/crucible, the CLI
+make seed-manifests  # dist/seed: what the seed image carries (needs helm, network)
 make test            # envtest + unit tests
 make lint            # golangci-lint
 make manifests generate   # regenerate CRDs, RBAC and deepcopy

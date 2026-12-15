@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -29,17 +31,24 @@ type Installer interface {
 const FieldOwner = "crucible-seed"
 
 // KubeInstaller applies manifests to the new cluster with server-side
-// apply:
+// apply, in this order:
 //
-//  1. Operator: crucible-operator's install manifests (CRDs, RBAC,
+//  1. Add-ons: the provider's Addons that apply to the cluster, rendered
+//     with AddonValues. On EKS these are the CNI, CoreDNS and the EKS Pod
+//     Identity agent, without which nothing else can run, and Karpenter.
+//  2. Operator: crucible-operator's install manifests (CRDs, RBAC,
 //     Deployment).
 //     Then, for a ProviderConfig that takes an API token from a Secret,
 //     the plan's Credentials, in the namespace the manifests just made.
-//  2. Agent: for a Workload cluster, the argocd-agent manifests that
-//     connect it to the hub's principal. Hubs get Argo CD from pivot.
-//  3. The plan's own objects, so crucible-operator adopts the resources
+//  3. Agent: for a Workload cluster, the argocd-agent manifests for the
+//     cluster's agent mode, pointed at the hub's principal, and the
+//     plan's AgentCredentials. Hubs get Argo CD from pivot.
+//  4. The plan's own objects, so crucible-operator adopts the resources
 //     the seed just made. Status is not copied: the operator finds the
 //     cloud resources by their crucible tags.
+//  5. With Wait set, it waits for every Deployment it applied to be
+//     Available: the cluster can then run pods, crucible-operator has
+//     its cloud identity, and the agent is up.
 //
 // A ServiceAccount an Identity binds gets the Identity's
 // status.serviceAccountAnnotations (Azure workload identity's client ID,
@@ -47,9 +56,18 @@ const FieldOwner = "crucible-seed"
 // crucible-operator's first pod already runs with its cloud identity.
 type KubeInstaller struct {
 	Operator []byte
-	Agent    []byte
-	// Timeout bounds the wait for the crucible CRDs to be served.
+	// Agents are argocd-agent's manifests, with the Argo CD it drives,
+	// for each agent mode.
+	Agents map[v1alpha1.AgentMode][]byte
+	// Addons are each provider's add-ons, applied in order.
+	Addons map[v1alpha1.ProviderName][]Addon
+	// Timeout bounds the wait for CRDs the manifests create to be served.
 	Timeout time.Duration
+	// Wait bounds the wait for the Deployments it applied to be
+	// Available. Zero doesn't wait.
+	Wait time.Duration
+	// WaitInterval is how often Deployments are checked; 0 means 5s.
+	WaitInterval time.Duration
 }
 
 // Install implements Installer.
@@ -65,6 +83,9 @@ func (k *KubeInstaller) Install(ctx context.Context, kubeconfig []byte, plan *Pl
 	if err := corev1.AddToScheme(scheme); err != nil {
 		return err
 	}
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		return err
+	}
 	c, err := client.New(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		return err
@@ -76,10 +97,35 @@ func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) 
 	if len(k.Operator) == 0 {
 		return fmt.Errorf("no crucible-operator manifests to install")
 	}
-	pending := slices.DeleteFunc(slices.Clone(plan.Identities), func(id *v1alpha1.Identity) bool {
+	a := &applier{c: c, timeout: k.Timeout}
+	if a.timeout == 0 {
+		a.timeout = 2 * time.Minute
+	}
+	a.pending = slices.DeleteFunc(slices.Clone(plan.Identities), func(id *v1alpha1.Identity) bool {
 		return len(id.Status.ServiceAccountAnnotations) == 0
 	})
-	if pending, err = applyYAML(ctx, c, k.Operator, pending); err != nil {
+
+	addons := k.Addons[plan.ProviderConfig.Spec.Provider]
+	if len(addons) > 0 {
+		values, err := AddonValues(plan)
+		if err != nil {
+			return err
+		}
+		for _, addon := range addons {
+			if !addon.applies(plan) {
+				continue
+			}
+			data, err := addon.Render(values)
+			if err != nil {
+				return err
+			}
+			if err := a.yaml(ctx, data); err != nil {
+				return fmt.Errorf("add-on %s: %w", addon.Name, err)
+			}
+		}
+	}
+
+	if err := a.yaml(ctx, k.Operator); err != nil {
 		return fmt.Errorf("crucible-operator: %w", err)
 	}
 	if plan.Credentials != nil {
@@ -88,46 +134,220 @@ func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) 
 		}
 	}
 	if plan.Cluster.Spec.Role == v1alpha1.RoleWorkload {
-		if len(k.Agent) == 0 {
-			return fmt.Errorf("cluster %s is a Workload cluster, but there are no argocd-agent manifests", plan.Cluster.Name)
-		}
-		if pending, err = applyYAML(ctx, c, k.Agent, pending); err != nil {
-			return fmt.Errorf("argocd-agent: %w", err)
+		if err := k.agent(ctx, a, plan); err != nil {
+			return err
 		}
 	}
-	for _, id := range pending {
+	for _, id := range a.pending {
 		if err := AnnotateServiceAccount(ctx, c, id, FieldOwner); err != nil {
 			return err
 		}
 	}
 
-	timeout := k.Timeout
-	if timeout == 0 {
-		timeout = 2 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
 	for _, obj := range plan.Objects() {
 		u, err := handOver(obj, c.Scheme())
 		if err != nil {
 			return err
 		}
-		// The CRDs were just created; until the API server serves them,
-		// applying a crucible object fails with a no-match error.
+		if err := a.object(ctx, u); err != nil {
+			return err
+		}
+	}
+	if k.Wait > 0 {
+		return k.waitAvailable(ctx, c, a.deployments)
+	}
+	return nil
+}
+
+// agent installs argocd-agent for the cluster's mode, with the hub's
+// principal and the agent's credentials.
+func (k *KubeInstaller) agent(ctx context.Context, a *applier, plan *Plan) error {
+	hub := plan.Cluster.Spec.Hub
+	if hub == nil {
+		return fmt.Errorf("cluster %s is a Workload cluster without spec.hub", plan.Cluster.Name)
+	}
+	mode := hub.Mode
+	if mode == "" {
+		mode = v1alpha1.AgentAutonomous
+	}
+	manifests := k.Agents[mode]
+	if len(manifests) == 0 {
+		return fmt.Errorf("cluster %s is a Workload cluster, but there are no argocd-agent manifests for mode %s", plan.Cluster.Name, mode)
+	}
+	if plan.Agent == nil {
+		return fmt.Errorf("cluster %s is a Workload cluster, but the seed has no credentials for its argocd-agent", plan.Cluster.Name)
+	}
+	host, port := hostPort(hub.Principal)
+	params := map[string]string{
+		"agent.server.address": host,
+		"agent.server.port":    port,
+		"agent.mode":           strings.ToLower(string(mode)),
+		"agent.creds":          agentCredsMTLS,
+	}
+	objs, err := decodeUnstructured(manifests)
+	if err != nil {
+		return fmt.Errorf("argocd-agent: %w", err)
+	}
+	i := slices.IndexFunc(objs, func(u *unstructured.Unstructured) bool {
+		return u.GetAPIVersion() == "v1" && u.GetKind() == "ConfigMap" &&
+			u.GetNamespace() == AgentNamespace && u.GetName() == AgentParamsConfig
+	})
+	if i < 0 {
+		return fmt.Errorf("argocd-agent: the manifests have no ConfigMap %s/%s to point at the hub", AgentNamespace, AgentParamsConfig)
+	}
+	for key, v := range params {
+		if err := unstructured.SetNestedField(objs[i].Object, v, "data", key); err != nil {
+			return err
+		}
+	}
+
+	// Namespaces first, then the agent's credentials, so they're there
+	// when it starts, then the rest.
+	isNamespace := func(u *unstructured.Unstructured) bool {
+		return u.GetAPIVersion() == "v1" && u.GetKind() == "Namespace"
+	}
+	for _, u := range objs {
+		if isNamespace(u) {
+			if err := a.object(ctx, u); err != nil {
+				return fmt.Errorf("argocd-agent: %w", err)
+			}
+		}
+	}
+	for _, s := range plan.Agent.secrets() {
+		if err := a.typed(ctx, s); err != nil {
+			return fmt.Errorf("argocd-agent credentials: %w", err)
+		}
+	}
+	for _, u := range objs {
+		if isNamespace(u) {
+			continue
+		}
+		if u.GetAPIVersion() == "v1" && u.GetKind() == "ServiceAccount" {
+			a.annotate(u)
+		}
+		if err := a.object(ctx, u); err != nil {
+			return fmt.Errorf("argocd-agent: %w", err)
+		}
+	}
+	return nil
+}
+
+// waitAvailable waits for each Deployment to report Available.
+func (k *KubeInstaller) waitAvailable(ctx context.Context, c client.Client, deployments []client.ObjectKey) error {
+	ctx, cancel := context.WithTimeout(ctx, k.Wait)
+	defer cancel()
+	interval := k.WaitInterval
+	if interval == 0 {
+		interval = 5 * time.Second
+	}
+	for _, key := range deployments {
 		for {
-			err = c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership)
-			if err == nil || !meta.IsNoMatchError(err) {
+			d := &appsv1.Deployment{}
+			err := c.Get(ctx, key, d)
+			if err == nil && deploymentAvailable(d) {
 				break
 			}
 			select {
 			case <-ctx.Done():
-				return fmt.Errorf("crucible CRDs were not served in time: %w", err)
-			case <-time.After(2 * time.Second):
+				if err == nil {
+					err = fmt.Errorf("not Available")
+				}
+				return fmt.Errorf("deployment %s did not become Available: %w", key, err)
+			case <-time.After(interval):
 			}
 		}
-		if err != nil {
-			return fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
+	}
+	return nil
+}
+
+func deploymentAvailable(d *appsv1.Deployment) bool {
+	if d.Status.ObservedGeneration < d.Generation {
+		return false
+	}
+	for _, cond := range d.Status.Conditions {
+		if cond.Type == appsv1.DeploymentAvailable {
+			return cond.Status == corev1.ConditionTrue
 		}
+	}
+	return false
+}
+
+// applier server-side applies objects as the seed, waiting out CRDs that
+// were just created and aren't served yet. It annotates the ServiceAccounts
+// of pending Identities as they pass, and remembers the Deployments it
+// applied.
+type applier struct {
+	c           client.Client
+	timeout     time.Duration
+	pending     []*v1alpha1.Identity
+	deployments []client.ObjectKey
+}
+
+// yaml applies every document in a manifest stream.
+func (a *applier) yaml(ctx context.Context, data []byte) error {
+	objs, err := decodeUnstructured(data)
+	if err != nil {
+		return err
+	}
+	for _, u := range objs {
+		if u.GetAPIVersion() == "v1" && u.GetKind() == "ServiceAccount" {
+			a.annotate(u)
+		}
+		if err := a.object(ctx, u); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// annotate adds a pending Identity's annotations to its ServiceAccount.
+func (a *applier) annotate(u *unstructured.Unstructured) {
+	a.pending = slices.DeleteFunc(a.pending, func(id *v1alpha1.Identity) bool {
+		sa := id.Spec.ServiceAccount
+		if sa.Namespace != u.GetNamespace() || sa.Name != u.GetName() {
+			return false
+		}
+		ann := u.GetAnnotations()
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		maps.Copy(ann, id.Status.ServiceAccountAnnotations)
+		u.SetAnnotations(ann)
+		return true
+	})
+}
+
+func (a *applier) typed(ctx context.Context, obj client.Object) error {
+	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
+	if err != nil {
+		return err
+	}
+	return a.object(ctx, &unstructured.Unstructured{Object: m})
+}
+
+// object applies one object. Until the API server serves a CRD the stream
+// (or an earlier one) just created, applying one of its objects fails
+// with a no-match error, so that is retried.
+func (a *applier) object(ctx context.Context, u *unstructured.Unstructured) error {
+	ctx, cancel := context.WithTimeout(ctx, a.timeout)
+	defer cancel()
+	var err error
+	for {
+		err = a.c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership)
+		if err == nil || !meta.IsNoMatchError(err) {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%s %s: its CRD was not served in time: %w", u.GetKind(), u.GetName(), err)
+		case <-time.After(2 * time.Second):
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
+	}
+	if u.GetAPIVersion() == "apps/v1" && u.GetKind() == "Deployment" {
+		a.deployments = append(a.deployments, client.ObjectKey{Namespace: u.GetNamespace(), Name: u.GetName()})
 	}
 	return nil
 }
@@ -192,37 +412,6 @@ func handOver(obj client.Object, scheme *runtime.Scheme) (*unstructured.Unstruct
 	u.SetCreationTimestamp(metav1.Time{})
 	u.SetManagedFields(nil)
 	return u, nil
-}
-
-// applyYAML server-side applies every document in a manifest stream. A
-// ServiceAccount that one of ids binds gets its annotations first; the
-// Identities whose ServiceAccount wasn't in the stream are returned.
-func applyYAML(ctx context.Context, c client.Client, data []byte, ids []*v1alpha1.Identity) ([]*v1alpha1.Identity, error) {
-	objs, err := decodeUnstructured(data)
-	if err != nil {
-		return nil, err
-	}
-	for _, u := range objs {
-		if u.GetAPIVersion() == "v1" && u.GetKind() == "ServiceAccount" {
-			ids = slices.DeleteFunc(ids, func(id *v1alpha1.Identity) bool {
-				sa := id.Spec.ServiceAccount
-				if sa.Namespace != u.GetNamespace() || sa.Name != u.GetName() {
-					return false
-				}
-				a := u.GetAnnotations()
-				if a == nil {
-					a = map[string]string{}
-				}
-				maps.Copy(a, id.Status.ServiceAccountAnnotations)
-				u.SetAnnotations(a)
-				return true
-			})
-		}
-		if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership); err != nil {
-			return nil, fmt.Errorf("apply %s %s: %w", u.GetKind(), u.GetName(), err)
-		}
-	}
-	return ids, nil
 }
 
 // AnnotateServiceAccount adds an Identity's status.serviceAccountAnnotations

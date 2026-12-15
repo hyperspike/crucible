@@ -137,14 +137,18 @@ docker-build: ## Build docker image with the manager.
 docker-push: ## Push docker image with the manager.
 	$(CONTAINER_TOOL) push ${IMG}
 
-# SEED_IMG is the seed image; SEED_MANIFESTS is a directory holding the
-# install.yaml (crucible-operator) and agent.yaml (argocd-agent) it carries.
+# SEED_IMG is the seed image. SEED_MANIFESTS is the directory of what it
+# carries: crucible-operator's install manifests (for IMG), argocd-agent's
+# for each agent mode, and each provider's add-ons, rendered from the
+# upstream charts hack/seed-manifests.sh pins.
 SEED_IMG ?= crucible-seed:latest
 SEED_MANIFESTS ?= dist/seed
+.PHONY: seed-manifests
+seed-manifests: manifests kustomize ## Render what the seed image carries into SEED_MANIFESTS (needs helm and network access).
+	OUT=$(SEED_MANIFESTS) IMG=$(IMG) KUSTOMIZE=$(KUSTOMIZE) ./hack/seed-manifests.sh
+
 .PHONY: seed-image
-seed-image: ## Build the seed image (the crucible CLI and the manifests in SEED_MANIFESTS).
-	@test -f $(SEED_MANIFESTS)/install.yaml && test -f $(SEED_MANIFESTS)/agent.yaml || \
-		{ echo "$(SEED_MANIFESTS) needs install.yaml and agent.yaml (set SEED_MANIFESTS)"; exit 1; }
+seed-image: seed-manifests ## Build the seed image: the crucible CLI and SEED_MANIFESTS.
 	$(CONTAINER_TOOL) build -f Dockerfile.seed $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) \
 		--build-arg VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo dev) \
 		--build-context manifests=$(SEED_MANIFESTS) -t ${SEED_IMG} .

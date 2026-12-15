@@ -184,19 +184,32 @@ project (`example-prod` here):
 2. Make a service account for the seed, and grant it the five roles in the
    table above. It creates crucible-operator's Identity, so it needs
    everything crucible-operator does.
-3. Create the job from the image:
+3. Make the seed's key, keep its private half in Secret Manager, and let
+   the seed's service account read it. The public half goes in each Seed's
+   `publicKey`; the hub seals the workload's argocd-agent key to it.
+
+   ```sh
+   crucible keygen --private-key-out seed.key    # prints the public key
+   gcloud secrets create crucible-seed-key --project example-prod --data-file seed.key
+   gcloud secrets add-iam-policy-binding crucible-seed-key --project example-prod \
+     --role roles/secretmanager.secretAccessor \
+     --member serviceAccount:crucible-seed@example-prod.iam.gserviceaccount.com
+   rm seed.key
+   ```
+4. Create the job from the image:
 
    ```sh
    gcloud run jobs create crucible-seed --project example-prod --region us-central1 \
      --image us-central1-docker.pkg.dev/example-prod/crucible/seed:latest \
      --service-account crucible-seed@example-prod.iam.gserviceaccount.com \
+     --set-secrets CRUCIBLE_SEED_KEY=crucible-seed-key:latest \
      --tasks 1 --max-retries 1
    ```
 
    Give it one container. A retry is safe, because the seed adopts what the
    failed attempt made, but each one restarts the wait for the cluster, so
    keep retries few.
-4. Let the hub run it and watch it, by granting two roles on the job to the
+5. Let the hub run it and watch it, by granting two roles on the job to the
    hub's crucible-operator, whose Workload Identity principal is in the
    hub's project (`example-hub`, number `123456789012`):
    `roles/run.jobsExecutorWithOverrides` to run it with the payload, and
@@ -221,7 +234,8 @@ The hub's ProviderConfig for the workload project names that project, and
 uses the hub's own identity (`WorkloadIdentity`, the default). The launcher
 checks that the job is in `spec.gcp.project`. `spec.function` is the job's
 name in the ProviderConfig's region, or its full name,
-`projects/<project>/locations/<region>/jobs/<job>`. See
+`projects/<project>/locations/<region>/jobs/<job>`. `spec.publicKey` is the
+public key from step 3. See
 [`examples/workload-gcp/`](../examples/workload-gcp/).
 
 ### How a seed runs
@@ -239,8 +253,10 @@ running the job, the hub looks for an execution carrying the Seed's UID and
 adopts it, so launching twice starts one execution. Only if the execution is
 gone does the hub run the job again.
 
-The payload is the workload cluster's own manifests, which hold no secrets
-on GCP. Anyone who can read the job's executions can read them. Cloud Run
+The payload is the workload cluster's own manifests and its argocd-agent's
+certificate, with the agent's private key sealed to the seed's key. Anyone
+who can read the job's executions can read the payload, but only the job,
+which reads `CRUCIBLE_SEED_KEY` from Secret Manager, can open the key. Cloud Run
 caps an environment variable at 32 KB, which is plenty for one cluster's
 manifests; a Seed whose payload is larger fails to launch and says so.
 

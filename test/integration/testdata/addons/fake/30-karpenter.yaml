@@ -1,0 +1,8 @@
+# crucible.hyperspike.io/when: karpenter
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: karpenter
+  namespace: kube-system
+data:
+  cluster: ${CRUCIBLE_CLUSTER_NAME}

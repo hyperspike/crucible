@@ -234,6 +234,12 @@ type ClusterStatus struct {
 	// +optional
 	Version string `json:"version,omitempty"`
 
+	// serviceCIDR is the range the cluster's Service addresses come from.
+	// The seed puts the cluster's DNS at its tenth address, where kubelet
+	// points pods.
+	// +optional
+	ServiceCIDR string `json:"serviceCIDR,omitempty"`
+
 	// aws is what the EKS cluster's add-ons need to know about it.
 	// +optional
 	AWS *AWSClusterStatus `json:"aws,omitempty"`

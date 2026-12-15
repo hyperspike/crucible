@@ -40,6 +40,13 @@ type roleState struct {
 // observeRole returns the role, or nil if there's none. A role with the
 // name but without obj's tags is an error: crucible won't adopt it.
 func (p *Provider) observeRole(ctx context.Context, name string, obj v1alpha1.Managed) (*roleState, error) {
+	return p.observeRoleOf(ctx, name, resourceTag(obj))
+}
+
+// observeRoleOf is observeRole for a role whose crucible resource tag is
+// owner, which needn't be a Managed object's (the seed function's role,
+// say).
+func (p *Provider) observeRoleOf(ctx context.Context, name, owner string) (*roleState, error) {
 	out, err := p.iam.GetRole(ctx, &iam.GetRoleInput{RoleName: aws.String(name)})
 	if isCode(err, "NoSuchEntity") {
 		return nil, nil
@@ -47,8 +54,9 @@ func (p *Provider) observeRole(ctx context.Context, name string, obj v1alpha1.Ma
 	if err != nil {
 		return nil, fmt.Errorf("get IAM role %s: %w", name, err)
 	}
-	if !owns(iamTagMap(out.Role.Tags), obj) {
-		return nil, errNotOurs("IAM role", name, obj)
+	if t := iamTagMap(out.Role.Tags); t[v1alpha1.TagManagedBy] != managedBy || t[v1alpha1.TagResource] != owner {
+		return nil, fmt.Errorf("IAM role %s exists but is not tagged %s=crucible, %s=%s; crucible will not adopt it",
+			name, v1alpha1.TagManagedBy, v1alpha1.TagResource, owner)
 	}
 	st := &roleState{arn: aws.ToString(out.Role.Arn), inline: map[string]string{}}
 	if st.trust, err = url.QueryUnescape(aws.ToString(out.Role.AssumeRolePolicyDocument)); err != nil {
@@ -110,7 +118,13 @@ func (st *roleState) diff(spec roleSpec) []string {
 // ensureRole creates the role or brings it in line with spec, and
 // returns its ARN.
 func (p *Provider) ensureRole(ctx context.Context, spec roleSpec, obj v1alpha1.Managed) (string, error) {
-	st, err := p.observeRole(ctx, spec.name, obj)
+	return p.ensureRoleOf(ctx, spec, resourceTag(obj))
+}
+
+// ensureRoleOf is ensureRole for a role whose crucible resource tag is
+// owner.
+func (p *Provider) ensureRoleOf(ctx context.Context, spec roleSpec, owner string) (string, error) {
+	st, err := p.observeRoleOf(ctx, spec.name, owner)
 	if err != nil {
 		return "", err
 	}

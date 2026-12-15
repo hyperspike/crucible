@@ -20,7 +20,8 @@ DOKS):
   ProviderConfig, Network, Cluster (`role: Workload`, with `hub.principal`),
   NodePool and Identities. The hub never applies these to itself.
 - `seed.yaml` is what the **hub** applies: a ProviderConfig that can only
-  launch the seed in the workload account, and a `Seed`.
+  launch the seed in the workload account, and a `Seed`. A `Function` Seed
+  names the seed's `publicKey` (see [Agent credentials](#agent-credentials)).
 - `kustomization.yaml` packs `cluster.yaml` into the ConfigMap the Seed
   names, so the hub can hand it to the seed.
 
@@ -29,14 +30,22 @@ DOKS):
 1. You merge `clusters/prod-use1/` into `infra`.
 2. Argo CD on the hub applies the Seed and its manifests ConfigMap.
 3. The hub's crucible-operator checks the manifests (they must parse, and
-   the named Cluster must have `role: Workload`), then launches the seed with
-   them as its payload. The Seed moves to `Launched`.
+   the named Cluster must have `role: Workload`). It issues the workload's
+   argocd-agent a client certificate from the hub's argocd-agent CA, seals
+   its key to the seed, and makes the namespace on the hub that the
+   principal keeps the agent's Applications in, named after the cluster.
+   Then it launches the seed with the manifests and the agent's credentials
+   as its payload. The Seed moves to `Launched`.
 4. The seed, running with the workload account's own role, creates the
    Network, Cluster, Identities and NodePools.
-5. It installs crucible-operator and argocd-agent on the new cluster, and
-   applies `cluster.yaml` to it.
-6. argocd-agent connects to the hub's principal, outbound, over mTLS. The
-   seed exits successfully, and the Seed moves to `Joined`.
+5. It applies the provider's add-ons (on EKS: Cilium, CoreDNS, the Pod
+   Identity agent and, with `aws.karpenter`, Karpenter), installs
+   crucible-operator and argocd-agent on the new cluster, points the agent
+   at `hub.principal` with its certificate, and applies `cluster.yaml`.
+6. The seed waits for every Deployment it installed to be Available, the
+   agent's included, then exits successfully, and the Seed moves to
+   `Joined`. argocd-agent connects to the hub's principal, outbound, over
+   mTLS.
 7. The workload's crucible-operator adopts its resources by their tags, and
    reconciles them from then on.
 8. The hub cleans up the seed (the instance, or nothing for a function) and
@@ -46,13 +55,45 @@ From then on, a change to `clusters/prod-use1/cluster.yaml` reaches the
 workload cluster through argocd-agent, and the workload's own
 crucible-operator carries it out.
 
+## Agent credentials
+
+The workload's argocd-agent authenticates to the hub's principal with a
+client certificate from the hub's argocd-agent CA, whose subject CN is the
+cluster's name. The hub reads the CA from the Secret `argocd/argocd-agent-ca`
+(`argocd-agentctl pki init` makes it; crucible-operator's
+`--agent-ca-secret` names another), and issues a new certificate, valid for
+a year, each time it launches a seed. A Seed stays `Pending`, with reason
+`AgentCredentials`, until the CA is there.
+
+The certificate and the CA are public, but the private key is not, and the
+payload passes through the cloud's API, which records it in places such as
+a Cloud Run execution. So the hub seals the key with HPKE (hybrid ML-KEM-768
+and X25519) to the Seed's `publicKey`, bound to the cluster's name. Only the
+seed, which holds the private half in `CRUCIBLE_SEED_KEY`, can open it, and
+a sealed key can't be replayed into another cluster's payload.
+`crucible account init` makes the key pair on AWS; elsewhere,
+`crucible keygen --private-key-out seed.key` does, and prints the public
+half. A seed Droplet on DigitalOcean has nowhere to keep a key, so its Seed
+has no `publicKey`, and the agent's key travels in the clear (see
+[DigitalOcean](digitalocean.md#how-a-seed-runs)).
+
+On the workload cluster, the seed writes the certificate and key to the
+Secret `argocd/argocd-agent-client-tls`, the CA (without its key) to
+`argocd/argocd-agent-ca`, and sets `agent.server.address`,
+`agent.server.port`, `agent.mode` and `agent.creds: mtls:any` in the
+`argocd-agent-params` ConfigMap.
+
+The principal still has to accept the agent: pivot, or whoever set up the
+principal, must allow the agent's namespace (`principal.allowed-namespaces`)
+for a Managed agent, or turn on namespace creation for Autonomous ones.
+
 ## Seed phases
 
 | Phase | Meaning |
 | --- | --- |
 | `Pending` | Not launched yet. The Ready condition says why, for example `InvalidManifests`. |
 | `Launched` | The seed is running in the workload account. If the hub's crucible-operator restarts meanwhile, it picks the seed up again: on GCP and Azure it polls the same job execution; on AWS it invokes the function again, and the new run adopts what the old one made. |
-| `Joined` | The seed finished: the cluster exists and its agent connected. The hub is cleaning up. |
+| `Joined` | The seed finished: the cluster exists, and what the seed installed, argocd-agent included, is running. The hub is cleaning up. |
 | `Complete` | Done. The Seed is kept as a record. |
 | `Failed` | The seed reported an error; the message is in the Ready condition. |
 

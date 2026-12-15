@@ -1,0 +1,8 @@
+# CoreDNS at the address kubelet hands pods: the tenth address of the
+# cluster's Service range.
+fullnameOverride: coredns
+k8sAppLabelOverride: kube-dns
+replicaCount: 2
+service:
+  name: kube-dns
+  clusterIP: ${CRUCIBLE_DNS_SERVICE_IP}

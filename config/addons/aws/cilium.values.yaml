@@ -1,0 +1,23 @@
+# Cilium in ENI mode, replacing kube-proxy. Pods get addresses from the
+# VPC, so the EKS control plane reaches webhooks without host networking.
+# cilium-operator allocates ENIs with the CiliumENI built-in policy, through
+# an Identity bound to kube-system/cilium-operator.
+kubeProxyReplacement: true
+# There is no kube-proxy to reach the API through its Service, so the
+# agent talks to the EKS endpoint directly.
+k8sServiceHost: ${CRUCIBLE_API_HOST}
+k8sServicePort: 443
+eni:
+  enabled: true
+ipam:
+  mode: eni
+routingMode: native
+egressMasqueradeInterfaces: ens+
+operator:
+  replicas: 1
+  # Pod Identity's webhook adds credentials to pods with this
+  # ServiceAccount.
+  serviceAccountName: cilium-operator
+serviceAccounts:
+  operator:
+    name: cilium-operator

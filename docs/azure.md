@@ -220,7 +220,11 @@ cluster gets `prod-eus2`:
    the cluster's resource group, since it creates crucible-operator's
    Identity and needs everything crucible-operator does. Also grant it
    `AcrPull` on the registry.
-3. Create the job:
+3. Make the seed's key with `crucible keygen --private-key-out seed.key`,
+   which prints the public key for each Seed's `publicKey`. The hub seals
+   the workload's argocd-agent key to it. The job keeps the private key as
+   a Container Apps secret.
+4. Create the job:
 
    ```sh
    SEED_ID=$(az identity show -g crucible-seed -n crucible-seed --query id -o tsv)
@@ -230,8 +234,11 @@ cluster gets `prod-eus2`:
      --replica-timeout 7200 --replica-retry-limit 1 --parallelism 1 --replica-completion-count 1 \
      --image example.azurecr.io/crucible/seed:latest \
      --registry-server example.azurecr.io --registry-identity "$SEED_ID" \
-     --mi-user-assigned "$SEED_ID" --env-vars AZURE_CLIENT_ID="$SEED_CLIENT" \
+     --mi-user-assigned "$SEED_ID" \
+     --secrets seed-key="$(cat seed.key)" \
+     --env-vars AZURE_CLIENT_ID="$SEED_CLIENT" CRUCIBLE_SEED_KEY=secretref:seed-key \
      --cpu 0.5 --memory 1Gi
+   rm seed.key
    ```
 
    `AZURE_CLIENT_ID` tells the seed which of the job's identities to use.
@@ -240,7 +247,7 @@ cluster gets `prod-eus2`:
    Two hours is a safe choice. A retry is safe, because the seed adopts what
    the failed attempt made. Each retry restarts the wait for the cluster,
    though, so keep retries few.
-4. Let the hub start the job and watch it. Give the hub's crucible-operator
+5. Let the hub start the job and watch it. Give the hub's crucible-operator
    (the managed identity `hub-crucible-operator` in the hub's resource
    group) a custom role with exactly these actions, assigned on the job:
 
@@ -261,8 +268,11 @@ An execution's template carries its whole container, and Azure RBAC has no
 action that allows only environment overrides. A compromised hub could
 therefore run any code as the seed's identity. What bounds it is the
 identity's own scope, so grant the seed's roles on the cluster's resource
-group and nowhere wider. The hub can also read the job's environment
-variables, so keep secrets out of them.
+group and nowhere wider. For the same reason the seed's key doesn't keep a
+compromised hub from the agent's key here: code it runs as the job can read
+the job's secrets. It still keeps the key out of the execution's record. The
+hub can read the job's plain environment variables, so keep secrets out of
+those.
 
 ### On the hub
 
@@ -273,7 +283,8 @@ without a group is found. The launcher checks that the job is in
 `spec.azure.subscriptionID`. `spec.function` is the job's name, or its
 resource ID,
 `/subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.App/jobs/<job>`.
-See [`examples/workload-azure/`](../examples/workload-azure/).
+`spec.publicKey` is the public key from step 3. See
+[`examples/workload-azure/`](../examples/workload-azure/).
 
 ### How a seed runs
 
@@ -293,8 +304,10 @@ the Seed's UID and adopts it, so launching twice starts one execution. Only
 if the execution is gone (Azure keeps a job's recent executions) does the
 hub start the job again.
 
-The payload is the workload cluster's own manifests, which hold no secrets
-on Azure. Anyone who can read the job's executions can read them.
+The payload is the workload cluster's own manifests and its argocd-agent's
+certificate, with the agent's private key sealed to the seed's key. Anyone
+who can read the job's executions can read the payload, but not open the
+key.
 
 ## Creating a cluster
 

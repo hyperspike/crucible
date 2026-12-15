@@ -8,6 +8,8 @@ import (
 	"hyperspike.io/crucible/api/v1alpha1"
 )
 
+const ec2CreateTags = "ec2:CreateTags"
+
 // builtinPolicy renders one of the built-in policies for an Identity of
 // cluster in region. It's written as an inline policy named
 // "crucible-<policy>", and kept current like any other part of the role.
@@ -15,8 +17,47 @@ func (p *Provider) builtinPolicy(name v1alpha1.AWSBuiltinPolicy, cluster, region
 	switch name {
 	case v1alpha1.AWSPolicyKarpenter:
 		return p.karpenterControllerPolicy(cluster, region), nil
+	case v1alpha1.AWSPolicyCiliumENI:
+		return p.ciliumENIPolicy(region), nil
 	}
 	return "", fmt.Errorf("unknown built-in policy %q", name)
+}
+
+// ciliumENIPolicy is cilium-operator's policy in ENI IPAM mode, following
+// the privileges Cilium's ENI documentation lists. EC2's describe calls
+// can't be scoped to resources; the rest are limited to the region's
+// network interfaces, instances, subnets and security groups.
+//
+// It isn't scoped to the cluster's instances: Cilium creates the
+// interfaces before it can tag them, and doesn't tag instances, so there
+// is no condition that holds for exactly the cluster's resources.
+func (p *Provider) ciliumENIPolicy(region string) string {
+	ec2ARN := func(res string) string {
+		return fmt.Sprintf("arn:%s:ec2:%s:%s:%s", p.partition, region, p.account, res)
+	}
+	return policy(
+		statement{
+			Sid:    "CiliumDescribe",
+			Effect: allow,
+			Action: []string{
+				"ec2:DescribeInstances", "ec2:DescribeInstanceTypes", "ec2:DescribeNetworkInterfaces",
+				"ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets", "ec2:DescribeVpcs",
+			},
+			Resource: "*",
+		},
+		statement{
+			Sid:    "CiliumManageInterfaces",
+			Effect: allow,
+			Action: []string{
+				"ec2:CreateNetworkInterface", "ec2:AttachNetworkInterface", "ec2:DetachNetworkInterface",
+				"ec2:DeleteNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute",
+				"ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses", ec2CreateTags,
+			},
+			Resource: []string{
+				ec2ARN("network-interface/*"), ec2ARN("instance/*"), ec2ARN("subnet/*"), ec2ARN("security-group/*"),
+			},
+		},
+	).String()
 }
 
 // karpenterControllerPolicy is Karpenter's controller policy, following
@@ -82,7 +123,7 @@ func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 			Sid:      "AllowScopedResourceCreationTagging",
 			Effect:   allow,
 			Resource: launched,
-			Action:   "ec2:CreateTags",
+			Action:   ec2CreateTags,
 			Condition: map[string]any{
 				// A list in a condition means any of its values.
 				stringEquals: mergeAny(requestTagsOwned, map[string]any{
@@ -95,7 +136,7 @@ func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 			Sid:      "AllowScopedResourceTagging",
 			Effect:   allow,
 			Resource: ec2ARN("instance/*"),
-			Action:   "ec2:CreateTags",
+			Action:   ec2CreateTags,
 			Condition: map[string]any{
 				stringEquals: resourceOwned,
 				stringLike:   nodePoolTagged,

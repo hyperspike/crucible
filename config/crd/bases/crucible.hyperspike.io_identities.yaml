@@ -69,6 +69,7 @@ spec:
                         component, scoped to the Identity's cluster.
                       enum:
                       - Karpenter
+                      - CiliumENI
                       type: string
                     type: array
                     x-kubernetes-list-type: set

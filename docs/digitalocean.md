@@ -133,8 +133,9 @@ The hub deletes the Droplet once the seed has succeeded.
 
 ### Building the seed image
 
-The seed image is a snapshot of a Droplet holding `crucible`, the
-crucible-operator and argocd-agent manifests it installs, and the systemd
+The seed image is a snapshot of a Droplet holding `crucible`, what it
+installs (`make seed-manifests` writes it to `dist/seed`: crucible-operator,
+argocd-agent for each agent mode, and add-ons), and the systemd
 unit [`hack/seed-droplet/crucible-seed.service`](../hack/seed-droplet/crucible-seed.service),
 enabled. Any image with systemd will do. With `doctl`, in the region your
 clusters will be in:
@@ -143,9 +144,9 @@ clusters will be in:
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o crucible ./cmd/crucible
 doctl compute droplet create crucible-seed-build --region nyc3 \
   --image ubuntu-24-04-x64 --size s-1vcpu-2gb --ssh-keys <key> --wait
-# copy crucible, install.yaml, agent.yaml and the unit to it, then as root:
+# copy crucible, dist/seed and the unit to it, then as root:
 #   install -m 0755 crucible /usr/local/bin/crucible
-#   install -D -m 0644 install.yaml agent.yaml -t /etc/crucible/
+#   mkdir -p /etc/crucible && cp -r seed/. /etc/crucible/
 #   install -m 0644 crucible-seed.service /etc/systemd/system/
 #   systemctl enable crucible-seed
 doctl compute droplet-action power-off <id> --wait
@@ -187,9 +188,13 @@ when it doesn't; either way the Seed stays `Pending` and says why.
 
 The hub creates an `s-1vcpu-2gb` Droplet from `image`, tagged with the
 Seed's UID, with its user data holding two things: the token the hub
-launched it with, and the payload, which is the workload cluster's
-manifests and its own token. The seed creates the cluster with the first,
-and writes the second into the cluster for its crucible-operator. The
+launched it with, and the payload: the workload cluster's manifests, its own
+token, and its argocd-agent's certificate and key. The seed creates the
+cluster with the first, and writes the rest into the cluster. A seed Droplet
+has no key of its own to seal the agent's key to, so the Seed has no
+`publicKey` and the agent's key is in the user data as it is. It adds
+nothing a holder of the hub's launch token couldn't do anyway: that token
+can already change anything in the team. The
 Seed's `status.launchID` is the Droplet's ID. Before creating a Droplet,
 the hub looks for one tagged with the Seed's UID and adopts it, so launching
 twice creates one Droplet; if the Droplet is gone, the hub creates another.
@@ -203,7 +208,7 @@ unless it has already succeeded.
 When the seed has failed, the hub marks the Seed `Failed` and leaves the
 Droplet for you to look at: `journalctl -u crucible-seed` on it has the
 seed's log. Delete it when you're done. Its user data holds the hub's token
-for as long as it exists, readable from the Droplet's metadata service by
+and the agent's key for as long as it exists, readable from the Droplet's metadata service by
 anything running on it. To retry, delete the Seed and create it again.
 
 DigitalOcean takes at most 64 KiB of user data, which is plenty for one

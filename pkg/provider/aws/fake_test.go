@@ -22,6 +22,9 @@ import (
 // its interface, so a call the fake doesn't implement panics, which
 // shows up at once in a test.
 
+// testRegion is the fake account's region.
+const testRegion = "us-east-1"
+
 func apiErr(code string) error { return &smithy.GenericAPIError{Code: code, Message: code} }
 
 type fakeAWS struct {
@@ -45,7 +48,7 @@ func testProvider() *Provider { return newFakeAWS().provider() }
 // provider returns a fresh Provider on the same fake account, as a seed
 // and then the cluster's own operator would each build.
 func (f *fakeAWS) provider() *Provider {
-	p := &Provider{region: "us-east-1", account: "111111111111", partition: "aws", iam: f.iam}
+	p := &Provider{region: testRegion, account: "111111111111", partition: "aws", iam: f.iam}
 	p.newRegional = func(string) *regional { return &regional{ec2: f.ec2, eks: f.eks} }
 	return p
 }
