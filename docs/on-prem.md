@@ -49,8 +49,7 @@ cluster side on Multus, the public side on Cilium.**
   address and a route to the pods' range.
 
 The public side is worth its shim when client traffic saturates the node
-network. It's the second half of the storage milestone, not a different
-design. Ceph allows the networks to change on a running cluster, but each
+network. It comes second (milestone 4), and isn't a different design. Ceph allows the networks to change on a running cluster, but each
 daemon moves only when it restarts, and old and new must reach each other
 meanwhile. So choose before installing where possible.
 
@@ -233,21 +232,21 @@ before a `CephCluster` is created.
 
 ## What this adds to each milestone
 
-The order is the one in
-[Self-managed clusters](self-managed.md#milestones). Rook and Multus add:
+The milestones, and when each is done, are in
+[Self-managed clusters](self-managed.md#milestones). From this plan they
+need:
 
-| Milestone | Adds | Also done when |
-| --- | --- | --- |
-| 1. Boot | Nothing. The kernel options above can go in at any point before they're needed | |
-| 2. Kubernetes | The kernel options for Cilium and Multus, interfaces named by role, the CNI directories, and `config/addons/baremetal/` with Cilium, Multus, Whereabouts and CoreDNS | Pods on two VMs reach each other over macvlan, and still have that interface after both VMs reboot at once |
-| 3. Netboot install | The storage checks in the site survey | A reinstall leaves the disks in `storageDisks` untouched |
-| 4. Operator | `storageNetwork`, `rook` and `storageDisks` in the API | The operator renders the NetworkAttachmentDefinitions |
-| 5. Storage, cluster side | lvm2 and the kernel options for Ceph, the Rook add-on, and RBD and CephFS StorageClasses | A volume survives losing any one of three nodes, replication traffic shows up only on `storage0`, and a rolling reboot under load loses no writes |
-| 5. Storage, public side | The shim, its route and the second definition | CSI traffic to OSDs uses `storage0`, and mounts survive a monitor failover. The kernel client reaches monitors by Service address through Cilium, so that's the case to test |
-| 6. Day 2 | The Ceph gate on in-place upgrades | A cluster running Rook upgrades one node at a time without losing writes |
+| Milestone | Needs |
+| --- | --- |
+| 1. Boot | The kernel options above, which are easiest to add while the kernel config is being written |
+| 2. Kubernetes with Cilium and Multus | Interfaces named by role, the CNI directories, and `config/addons/baremetal/` with Cilium, Multus, Whereabouts and CoreDNS |
+| 3. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, and RBD and CephFS StorageClasses |
+| 4. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
+| 5. Real machines | `storageDisks` on the `Machine`, and the storage checks in the site survey |
+| 6. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
 
-An on-prem hub, with pivot on top of Rook, needs milestone 5 for its
-volumes and milestone 6 before it's used in production.
+Until milestone 6 adds the API, the definitions and the `CephCluster` are
+written by hand for the test VMs.
 
 ## Open questions
 

@@ -762,7 +762,7 @@ What musl means for the tools on the root:
   set their own thread stacks.
 - **lvm2's memory locking.** lvm2 reserves and locks memory while a device
   is suspended. That code was written with glibc in mind; Alpine and Talos
-  run it on musl, and milestone 5 tests snapshots and resizes under memory
+  run it on musl, and milestone 3 tests snapshots and resizes under memory
   pressure, not just creation.
 - **DNS.** musl's resolver gained TCP fallback in 1.2.4, and treats search
   domains a little differently from glibc. The image pins musl 1.2.4 or
@@ -990,32 +990,41 @@ leaked token from reaching any other cluster.
 
 ## Milestones
 
-Bare metal is built first. Each milestone can be tested in VMs: QEMU with
-OVMF, a software TPM (swtpm) and an emulated Redfish BMC. `BootNext`, HTTP
-Boot and real BMCs also need testing on hardware.
+Bare metal is built first. Milestones 1 to 4 need only VMs: QEMU with OVMF,
+and virtual disks and networks for Ceph. Milestone 5 starts in VMs too, with
+a software TPM (swtpm) and an emulated Redfish BMC, but `BootNext`, HTTP
+Boot and real BMCs need testing on hardware.
+What Rook and its storage network add to each milestone is in the
+[on-prem plan](on-prem.md#what-this-adds-to-each-milestone).
 
 1. **Boot.** Build the image, `crucible-init` (both stages and the service
    supervisor) and a stub agent. Done when a UEFI VM boots the signed
    kernel, mounts the verity root, and supervises udevd and the agent.
-2. **Kubernetes.** The agent applies a machine config and runs kubeadm.
-   Done when one VM runs `kubeadm init`, a second joins, and Cilium works
-   without kube-proxy.
-3. **Netboot install.** The installer kernel, the boot server in `crucible
-   seed`, the site survey, and TPM attestation. Done when a blank VM
-   installs itself and joins.
-4. **Operator.** The `selfManaged` API, the `Machine` kind, bare-metal
-   NodePools, the bootstrap token issuer, Redfish and in-band IPMI, the
-   agent's gRPC API and machine CA, and Replace rollouts. Done when the
-   seed hands a cluster over and the cluster then adds a machine itself.
-5. **Storage.** Done when LVM thin provisioning, an iSCSI CSI driver with
-   multipath, and Rook/Ceph all work. What Rook and its storage network
-   add to each milestone is in the
-   [on-prem plan](on-prem.md#what-this-adds-to-each-milestone).
-6. **Day 2.** etcd snapshots and a restore drill, certificate renewal, the
-   `crucible node` CLI, disk encryption, and InPlace upgrades: slot writes,
-   kexec, soft-reboot, `BootNext` and `BootOrder`, and the kubeadm upgrade
-   steps. **No production cluster before this**: one that can't be
-   restored, or that stops after a year, isn't usable.
+2. **Kubernetes with Cilium and Multus.** CRI-O, kubelet and kubeadm in the
+   image, and the agent's networking and machine config. Done when VMs form
+   a cluster without kube-proxy, and pods on different nodes reach each
+   other over a second, macvlan interface, which they still have after every
+   node reboots at once.
+3. **Rook, with Ceph's replication on its own network.** Done when a volume
+   survives losing any one node, replication traffic stays on the storage
+   interface, and a rolling reboot under load loses no writes. An iSCSI CSI
+   driver with multipath, and LVM thin volumes, are tested here too.
+4. **Rook, with Ceph's client traffic on that network as well.** Done when
+   CSI mounts use the storage interface and survive a monitor failover.
+5. **Real machines.** The installer kernel, the boot server, TPM
+   attestation, the `Machine` kind, the site survey, and power control over
+   Redfish, with IPMI as the fallback. Done when three blank servers become
+   a cluster without anyone logging in to one, and a reinstall leaves the
+   storage disks alone.
+6. **An on-prem hub, and day 2.** The bare metal provider and the
+   `selfManaged` API, the bootstrap token issuer, the agent's gRPC API and
+   machine CA, the seed running at the site, and pivot on top of Rook. Then
+   the `crucible node` CLI, disk encryption, etcd snapshots and a restore
+   drill, certificate renewal, and in-place upgrades that wait for Ceph.
+   Done when `crucible bootstrap` and then pivot produce a working hub, and
+   it upgrades itself one node at a time. **No production cluster before
+   this**: one that can't be restored, or that stops after a year, isn't
+   usable.
 
 After those, in no fixed order:
 
@@ -1026,4 +1035,4 @@ After those, in no fixed order:
 - krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
   port-forward through CRI-O, Agent Sandbox warm pools and how fast they
   start, and the admission policy. Choose krun or Kata on the results.
-- Hetzner, once someone asks for it.
+- Hetzner, with Replace rollouts, once someone asks for it.
