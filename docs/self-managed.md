@@ -1,7 +1,7 @@
 # Self-managed clusters (design)
 
-Status: proposal. Nothing here is built yet. The managed path (EKS, GKE, AKS,
-DOKS) comes first.
+Status: being built, bare metal first; see [Milestones](#milestones). The
+managed path (EKS, GKE, AKS, DOKS) is done.
 
 This document covers two things: which clouds crucible supports next, and
 how it will run Kubernetes where no cloud runs the control plane for it. The
@@ -16,8 +16,8 @@ reconciled by the cluster's own crucible-operator.
 | AWS, GCP, Azure, DigitalOcean | managed | done |
 | Linode | self-managed | once self-managed works; standard LKE can't join a VPC |
 | Scaleway, OVHcloud | managed | if users ask |
-| Hetzner | self-managed | if users ask; the first self-managed target |
-| Bare metal, on-prem | self-managed | after Hetzner |
+| Bare metal, on-prem | self-managed | the first self-managed target |
+| Hetzner | self-managed | if users ask |
 
 Not planned: Oracle Cloud (OKE). Not used as dependencies: Talos, k3s and
 RKE2. crucible's distribution borrows ideas from all three (see below), but
@@ -77,8 +77,19 @@ Secure Boot. It works like a unified kernel image (UKI), but without
 systemd-stub, so nothing from systemd runs before the kernel. The
 firmware still measures the whole image into the TPM (PCR 4), so measured
 boot still works. What's given up are systemd-stub's extras: credentials,
-system extensions and its own PCR measurements. The root is built with
-**mkosi**.
+system extensions and its own PCR measurements.
+
+The root is built in **containers**, in stages pinned by digest, then turned
+into an EROFS image with a dm-verity hash tree. mkosi was the first choice,
+but it assembles images from a distribution's packages and supports no musl
+distribution, and the root is [musl](#container-runtime).
+
+**A root is found by its hash.** The root partition's UUID is the first 128
+bits of the dm-verity root hash, and the hash partition's is the last 128
+bits, as in the Discoverable Partitions Specification. The kernel's command
+line then names no slot, so one signed kernel per release works in either
+slot. Two slots never hold the same release, because their partitions would
+have the same UUIDs.
 
 At boot, `crucible-init` runs first from the initramfs (stage 1). It sets
 up the dm-verity root from the hash on the kernel command line, mounts it
@@ -90,8 +101,8 @@ runtime's state, `/var/lib/etcd`) lives on a separate partition.
 Everything else is either part of the image or is regenerated at boot.
 
 The kernel can also set up the verity root itself, from `dm-mod.create=` on
-the command line, with no initramfs at all. Each slot's kernel carries its
-own command line, so A/B still works. It needs the storage drivers built
+the command line, with no initramfs at all. It names the partitions by the
+same UUIDs, so A/B still works. It needs the storage drivers built
 into the kernel rather than as modules, which is worth it for the images
 crucible controls.
 
@@ -191,19 +202,39 @@ single signed UEFI executable that firmware can fetch over the network.
   crucible answers only the network-boot part of the request, so it never
   has to take over a site's DHCP. dnsmasq and Tinkerbell's boot server work
   this way.
-- **Install mode.** The network-booted kernel runs `crucible-init`'s stage
-  1 as usual, which starts the agent in install mode. PID 1 still never
-  touches the network. The agent:
-  1. syncs the clock, so the boot server's certificate checks out;
-  2. attests with the TPM and fetches the machine config (see
-     [Machine identity](#machine-identity));
-  3. fetches the root image and checks it against the verity hash in the
-     kernel's command line;
-  4. picks the install disk by rule (size or `/dev/disk/by-id`), and
-     leaves disks meant for Rook alone;
-  5. writes both slots, the boot entries and `BootOrder`;
-  6. reboots, or kexecs, into the installed node, which joins with
-     kubeadm.
+- **TFTP only where the firmware needs it.** A BMC may be able to ask for
+  a `Pxe` boot and not an HTTP one (OpenBMC's Redfish server is like this),
+  and what the firmware does with that varies. The boot server therefore
+  also serves iPXE over TFTP, for machines that never try HTTP Boot.
+
+### The installer kernel
+
+A node's own kernel can't install it. Its command line is built in and
+expects a root on a disk, and a blank machine has none. So each release has
+a second signed kernel, the **installer**: the same kernel build, with an
+initramfs that holds `crucible-init`, the agent, udevd, and the network and
+storage drivers. It needs no root. Its command line selects install mode and
+carries the release's verity root hash, so an installer can only install the
+release it was signed with.
+
+`crucible-init` runs in the installer's initramfs as PID 1 and starts the
+agent in install mode. PID 1 still never touches the network. The agent:
+
+1. finds the boot server from the DHCP and proxyDHCP answers, because a
+   built-in command line can't name it;
+2. syncs the clock, so the boot server's certificate checks out;
+3. attests with the TPM and fetches the machine config (see
+   [Machine identity](#machine-identity));
+4. fetches the root image and the node's signed kernel, and checks the root
+   against the verity hash in the installer's command line;
+5. picks the install disk by rule (size or `/dev/disk/by-id`), and leaves
+   disks meant for Rook alone;
+6. writes the first slot, its boot entry and `BootOrder`. The second slot
+   stays empty until the first upgrade;
+7. reboots, or kexecs, into the installed node, which joins with kubeadm.
+
+How the agent comes to trust the boot server's certificate is an
+[open question](#open-questions).
 
 ### Who serves the boot
 
@@ -550,8 +581,20 @@ operator must, or the cluster fails in a way nothing above prevents.
 - **Disk encryption.** `/var` is encrypted with LUKS, with the key sealed
   to the TPM against the measured boot, so a disk taken out of the
   building is unreadable. This matters most on-prem.
-- **Firmware updates** (BIOS, BMC, NICs) are out of scope for now. Redfish
-  can apply them, which leaves the door open.
+  Sealing has to allow for updates. A new kernel changes PCR 4, and BIOS
+  and Secure Boot revocation list (dbx) updates change others, so a key
+  sealed to fixed values leaves `/var` locked after the reboot. The key is
+  sealed to a signed PCR policy, or resealed before each update, and a
+  recovery key is kept off the node. In-place upgrades depend on this.
+- **Firmware updates** come after the milestones below. Until then the agent
+  reports firmware versions on the Machine's status.
+  - Redfish's `UpdateService` comes first, for BIOS and BMC.
+  - **fwupd** covers NVMe drives, some NICs, dbx, and machines with no BMC.
+    It isn't on the root, where it would bring GLib. The installer kernel
+    gets a maintenance mode instead: the operator drains the node, boots it
+    from the network, runs `fwupdtool` once and boots it back.
+  - fwupd's UEFI capsule path uses `BootNext`, as A/B upgrades do, so a
+    node never has a firmware update and an OS upgrade in flight together.
 
 ## Init
 
@@ -716,7 +759,7 @@ What musl means for the tools on the root:
   set their own thread stacks.
 - **lvm2's memory locking.** lvm2 reserves and locks memory while a device
   is suspended. That code was written with glibc in mind; Alpine and Talos
-  run it on musl, and phase 1 tests snapshots and resizes under memory
+  run it on musl, and milestone 3 tests snapshots and resizes under memory
   pressure, not just creation.
 - **DNS.** musl's resolver gained TCP fallback in 1.2.4, and treats search
   domains a little differently from glibc. The image pins musl 1.2.4 or
@@ -916,6 +959,12 @@ leaked token from reaching any other cluster.
   [Agent sandboxing](#agent-sandboxing).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or BGP on bare metal.
+- **Trusting the boot server.** The installer is the same signed image at
+  every site, so it can't carry a site's CA. TPM attestation proves the
+  machine to the server, not the reverse. A rogue boot server can't change
+  the root, which the verity hash pins, but it could hand out its own
+  machine config. Candidates are a site key enrolled in the firmware, or a
+  config signed by a key the machine learns when it's accepted.
 - **Machine acceptance.** What a site's acceptance policy can match on
   (serials, EKs, an allowlist from a purchase order), and what happens to
   machines whose TPM has no EK certificate.
@@ -936,28 +985,49 @@ leaked token from reaching any other cluster.
 - **Rotating the CAs.** The Kubernetes CA and the machine CA both expire,
   in ten years, and rotating either touches every node.
 
-## Phasing
+## Milestones
 
-1. Build the image with mkosi, and write `crucible-init` (both stages and
-   the service supervisor) and the node agent, with only first boot and
-   kubeadm init and join, and Cilium without kube-proxy. Test it against
-   the Fake provider and local VMs.
-   Its exit criteria include running Rook/Ceph, an iSCSI CSI driver with
-   multipath, and LVM thin provisioning.
-2. Add the `selfManaged` API, the bootstrap token issuer, Replace
-   rollouts, etcd snapshots and certificate renewal. A cluster that can't
-   be restored or that stops after a year isn't usable, so these come
-   before anything else depends on it.
-3. Add the agent's gRPC API and machine CA, the `crucible node` CLI, then
-   InPlace upgrades: slot writes, kexec and soft-reboot in
-   `crucible-init`, `BootNext` and `BootOrder`, and the kubeadm upgrade
-   steps.
-4. Add Hetzner as the first real provider, once someone asks for it.
-5. Add Kine and bare metal: the boot server (proxyDHCP and HTTPS), install
-   mode, the site survey and its preflight checks, Redfish and in-band
-   IPMI, TPM attestation, the `Machine` kind, and the etcd restore drill.
-6. Add network devices: MikroTik in Render mode, then Apply, then UniFi
-   once its API is checked.
-7. Try krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
-   port-forward through CRI-O, Agent Sandbox warm pools and how fast they
-   start, and the admission policy. Choose krun or Kata on the results.
+Bare metal is built first. Milestones 1 to 4 need only VMs: QEMU with OVMF,
+and virtual disks and networks for Ceph. Milestone 5 starts in VMs too, with
+a software TPM (swtpm) and an emulated Redfish BMC, but `BootNext`, HTTP
+Boot and real BMCs need testing on hardware.
+
+1. **Boot.** Build the image, `crucible-init` (both stages and the service
+   supervisor) and a stub agent. Done when a UEFI VM boots the signed
+   kernel, mounts the verity root, and supervises udevd and the agent.
+2. **Kubernetes with Cilium and Multus.** CRI-O, kubelet and kubeadm in the
+   image, and the agent's networking and machine config. Done when VMs form
+   a cluster without kube-proxy, and pods on different nodes reach each
+   other over a second, macvlan interface, which they still have after every
+   node reboots at once.
+3. **Rook, with Ceph's replication on its own network.** Done when a volume
+   survives losing any one node, replication traffic stays on the storage
+   interface, and a rolling reboot under load loses no writes. An iSCSI CSI
+   driver with multipath, and LVM thin volumes, are tested here too.
+4. **Rook, with Ceph's client traffic on that network as well.** Done when
+   CSI mounts use the storage interface and survive a monitor failover.
+5. **Real machines.** The installer kernel, the boot server, TPM
+   attestation, the `Machine` kind, the site survey, and power control over
+   Redfish, with IPMI as the fallback. Done when three blank servers become
+   a cluster without anyone logging in to one, and a reinstall leaves the
+   storage disks alone.
+6. **An on-prem hub, and day 2.** The bare metal provider and the
+   `selfManaged` API, the bootstrap token issuer, the agent's gRPC API and
+   machine CA, the seed running at the site, and pivot on top of Rook. Then
+   the `crucible node` CLI, disk encryption, etcd snapshots and a restore
+   drill, certificate renewal, and in-place upgrades that wait for Ceph.
+   Done when `crucible bootstrap` and then pivot produce a working hub, and
+   it upgrades itself one node at a time. **No production cluster before
+   this**: one that can't be restored, or that stops after a year, isn't
+   usable.
+
+After those, in no fixed order:
+
+- Kine.
+- Firmware updates.
+- Network devices: MikroTik in Render mode, then Apply, then UniFi once its
+  API is checked.
+- krun for agent sandboxes on a KVM pool: `exec`, logs, attach and
+  port-forward through CRI-O, Agent Sandbox warm pools and how fast they
+  start, and the admission policy. Choose krun or Kata on the results.
+- Hetzner, with Replace rollouts, once someone asks for it.
