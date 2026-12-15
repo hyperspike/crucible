@@ -162,8 +162,48 @@ spec:
           status:
             description: status defines the observed state of Seed
             properties:
+              agentCertificate:
+                description: |-
+                  agentCertificate is the workload argocd-agent's client certificate,
+                  as the hub last issued it to a seed that succeeded.
+                properties:
+                  lastAttempt:
+                    description: |-
+                      lastAttempt is when the hub last launched a renewal, whether or not
+                      it succeeded. A failed renewal is tried again an hour later.
+                    format: date-time
+                    type: string
+                  notAfter:
+                    description: |-
+                      notAfter is when the certificate a seed last delivered expires. The
+                      hub renews it before then, by launching the seed again.
+                    format: date-time
+                    type: string
+                  pendingNotAfter:
+                    description: |-
+                      pendingNotAfter is when the certificate in the running launch
+                      expires. It becomes notAfter once that launch succeeds.
+                    format: date-time
+                    type: string
+                  renewRequest:
+                    description: |-
+                      renewRequest is the value of the Seed's
+                      crucible.hyperspike.io/renew-agent annotation the last renewal was
+                      made for. Setting the annotation to a new value renews the
+                      certificate now.
+                    type: string
+                  renewals:
+                    description: |-
+                      renewals counts the certificates issued after the first. Each
+                      renewal is a launch of its own, told apart by this count.
+                    format: int32
+                    type: integer
+                type: object
               conditions:
-                description: 'conditions: Ready is True once the phase is Complete.'
+                description: |-
+                  conditions: Ready is True once the phase is Complete, and stays True
+                  while the agent's certificate is renewed. AgentCertificateReady is
+                  False while a renewal is failing.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -241,6 +281,7 @@ spec:
                 - Launched
                 - Joined
                 - Complete
+                - Renewing
                 - Failed
                 type: string
             type: object
