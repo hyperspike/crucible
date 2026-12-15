@@ -4,7 +4,10 @@ name: Release
 #   - ghcr.io/<owner>/crucible        crucible-operator
 #   - ghcr.io/<owner>/crucible-seed   the seed image (the CLI and what it installs)
 #   - a GitHub release with install.yaml (crucible-operator for that image),
-#     the seed's manifests, and the crucible CLI for Linux and macOS.
+#     the seed's manifests, and the crucible CLI for Linux and macOS;
+#   - oci://ghcr.io/<owner>/charts/crucible, the Helm chart, signed with the
+#     key whose public half is in KEYS. pivot installs crucible from it, and
+#     pins it by digest.
 #
 # The seed image is published to GHCR; Lambda only runs images from ECR in
 # the function's own account, so copy it there before `crucible account
@@ -73,3 +76,104 @@ jobs:
           tar -C dist -czf dist/seed-manifests.tar.gz seed
           gh release create "$VERSION" --verify-tag --generate-notes \
             dist/install.yaml dist/seed-manifests.tar.gz dist/crucible-*
+
+  # Signing and publishing are separate jobs, as in forge-operator and
+  # argoproj/argo-helm: the job that holds the signing key can only read the
+  # repository, and the job that can write packages and releases never sees
+  # the key. The chart's version is the tag without its "v"; its appVersion,
+  # the tag, is the image it runs.
+  chart:
+    needs: release
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Helm
+        run: make install-helm
+
+      # helm --keyring takes a legacy binary keyring, so the armored key is
+      # dearmored into a temporary directory that's removed as soon as the
+      # chart is signed. A release fails rather than publish an unsigned
+      # chart.
+      - name: Package and sign the chart
+        env:
+          HELM_SIGNING_KEY: ${{ secrets.HELM_SIGNING_KEY }}
+          HELM_SIGNING_PASSPHRASE: ${{ secrets.HELM_SIGNING_PASSPHRASE }}
+        run: |
+          if [ -z "$HELM_SIGNING_KEY" ] || [ -z "$HELM_SIGNING_PASSPHRASE" ]; then
+            echo "::error::HELM_SIGNING_KEY and HELM_SIGNING_PASSPHRASE must be set to sign the chart"
+            exit 1
+          fi
+          keydir=$(mktemp -d)
+          trap 'rm -rf "$keydir"' EXIT
+          printf '%s\n' "$HELM_SIGNING_KEY" | gpg --dearmor >"$keydir/secring.gpg"
+          printf '%s' "$HELM_SIGNING_PASSPHRASE" >"$keydir/passphrase"
+          uid=$(gpg --show-keys --with-colons "$keydir/secring.gpg" | awk -F: '$1 == "uid" { print $10; exit }')
+          make helm-package VERSION="$GITHUB_REF_NAME" \
+            HELM_SIGN_KEY="$uid" HELM_KEYRING="$keydir/secring.gpg" HELM_PASSPHRASE_FILE="$keydir/passphrase"
+
+      - name: Verify the chart against KEYS
+        run: make helm-verify VERSION="$GITHUB_REF_NAME"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: chart
+          path: dist/crucible-*.tgz*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-chart:
+    needs: chart
+    permissions:
+      contents: write
+      packages: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Install Helm
+        run: make install-helm
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: chart
+          path: dist
+
+      # The artifact only crossed jobs, but check what's pushed is what was
+      # signed.
+      - name: Verify the chart against KEYS
+        run: make helm-verify VERSION="$GITHUB_REF_NAME"
+
+      # helm push sends the .prov next to the chart as its provenance layer.
+      # pivot pins the chart by its archive's digest, which the .prov signs
+      # and which stays the same wherever the chart is copied; the manifest
+      # digest helm push prints is only ghcr.io's.
+      - name: Push the chart
+        env:
+          HELM_REGISTRY: ghcr.io
+          HELM_REGISTRY_USER: ${{ github.actor }}
+          HELM_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -o pipefail
+          owner=$(echo "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          make helm-registry-login
+          make helm-push VERSION="$GITHUB_REF_NAME" CHART_REPO="oci://ghcr.io/$owner/charts" 2>&1 | tee push.log
+          digest=$(awk '$1 == "Digest:" { print $2 }' push.log)
+          [ -n "$digest" ] || { echo "::error::helm push printed no digest"; exit 1; }
+          {
+            echo "Chart manifest: \`$digest\`"
+            echo "Chart archive (what pivot pins): \`sha256:$(sha256sum dist/crucible-*.tgz | cut -d' ' -f1)\`"
+          } >>"$GITHUB_STEP_SUMMARY"
+
+      - name: Attach the chart to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/crucible-*.tgz*

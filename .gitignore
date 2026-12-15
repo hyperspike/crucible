@@ -28,3 +28,7 @@ go.work
 
 # Kubeconfig might contain secrets
 *.kubeconfig
+
+# Build output under dist/, except the Helm chart, which is checked in.
+dist/*
+!dist/chart/

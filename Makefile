@@ -283,3 +283,116 @@ endef
 define gomodver
 $(shell go list -m -f '{{if .Replace}}{{.Replace.Version}}{{else}}{{.Version}}{{end}}' $(1) 2>/dev/null)
 endef
+
+##@ Helm chart
+
+# The chart's templates are regenerated from config/default by Kubebuilder's
+# helm/v2-alpha plugin; Chart.yaml, values.yaml, NOTES.txt and _helpers.tpl
+# are kept, so customise those (or config/).
+KUBEBUILDER ?= kubebuilder
+
+.PHONY: helm-chart
+helm-chart: manifests kustomize ## Regenerate the Helm chart in dist/chart from config/default.
+	mkdir -p dist
+	$(KUSTOMIZE) build config/default > dist/chart-manifests.yaml
+	$(KUBEBUILDER) edit --plugins=helm/v2-alpha --manifests=dist/chart-manifests.yaml
+
+.PHONY: helm-lint
+helm-lint: ## Lint the Helm chart and render it.
+	$(HELM) lint $(HELM_CHART_DIR)
+	$(HELM) template crucible $(HELM_CHART_DIR) --namespace crucible-system >/dev/null
+	@# The hub's Identities name this ServiceAccount; the chart must keep it.
+	$(HELM) template crucible $(HELM_CHART_DIR) --namespace crucible-system \
+		| grep -q 'serviceAccountName: crucible-controller-manager'
+
+# CHART_VERSION is the release's chart version: VERSION without its "v". Its
+# appVersion is VERSION, the image tag it runs.
+CHART_VERSION = $(patsubst v%,%,$(VERSION))
+# CHART_REPO is the OCI repository releases push the chart to.
+CHART_REPO ?= oci://ghcr.io/hyperspike/charts
+CHART_PACKAGE = dist/crucible-$(CHART_VERSION).tgz
+
+# Set HELM_SIGN_KEY (the key's name, email or ID), HELM_KEYRING (a binary
+# secret keyring: `gpg --dearmor` an armored secret key export) and
+# HELM_PASSPHRASE_FILE to sign the chart: helm package then writes the .prov
+# next to the .tgz. Releases sign with the key whose public half is in KEYS.
+HELM_SIGN_KEY ?=
+HELM_KEYRING ?=
+HELM_PASSPHRASE_FILE ?=
+HELM_SIGN_FLAGS = $(if $(HELM_SIGN_KEY),--sign --key "$(HELM_SIGN_KEY)" --keyring "$(HELM_KEYRING)" $(if $(HELM_PASSPHRASE_FILE),--passphrase-file "$(HELM_PASSPHRASE_FILE)"))
+
+# Packaging removes any .prov left from an earlier run, so an unsigned
+# package never sits next to a stale signature.
+.PHONY: helm-package
+helm-package: ## Package the chart into dist/: make helm-package VERSION=v1.2.3 (signed when HELM_SIGN_KEY is set).
+	@test -n "$(VERSION)" || { echo "VERSION is required, e.g. VERSION=v1.2.3"; exit 1; }
+	@test -z "$(HELM_SIGN_KEY)" || test -n "$(HELM_KEYRING)" || { echo "HELM_KEYRING is required with HELM_SIGN_KEY"; exit 1; }
+	@rm -f $(CHART_PACKAGE).prov
+	$(HELM) package $(HELM_CHART_DIR) --version $(CHART_VERSION) --app-version $(VERSION) -d dist $(HELM_SIGN_FLAGS)
+
+# HELM_VERIFY_KEYS holds the armored public keys a chart may be signed with.
+# Helm reads only binary keyrings, so it's dearmored first.
+HELM_VERIFY_KEYS ?= KEYS
+
+.PHONY: helm-verify
+helm-verify: ## Verify the packaged chart's .prov against the keys in HELM_VERIFY_KEYS: make helm-verify VERSION=v1.2.3
+	@k=$$(mktemp) && trap 'rm -f "$$k"' EXIT && gpg --dearmor <$(HELM_VERIFY_KEYS) >"$$k" && \
+		$(HELM) verify $(CHART_PACKAGE) --keyring "$$k"
+
+# helm push sends the provenance file next to the chart, when there is one,
+# as a layer of the chart's manifest.
+.PHONY: helm-push
+helm-push: ## Push the chart helm-package made to CHART_REPO, with its .prov (helm registry login first).
+	@test -f $(CHART_PACKAGE) || { echo "$(CHART_PACKAGE) not found: run make helm-package VERSION=$(VERSION)"; exit 1; }
+	$(HELM) push $(CHART_PACKAGE) $(CHART_REPO)
+
+.PHONY: helm-registry-login
+helm-registry-login: ## Log helm in to a registry: HELM_REGISTRY, HELM_REGISTRY_USER and HELM_REGISTRY_PASSWORD.
+	@echo "$$HELM_REGISTRY_PASSWORD" | $(HELM) registry login $(HELM_REGISTRY) -u "$$HELM_REGISTRY_USER" --password-stdin
+
+##@ Helm Deployment
+
+## Helm binary to use for deploying the chart
+HELM ?= helm
+## Namespace to deploy the Helm release
+HELM_NAMESPACE ?= crucible-system
+## Name of the Helm release
+HELM_RELEASE ?= crucible
+## Path to the Helm chart directory
+HELM_CHART_DIR ?= dist/chart
+## Additional arguments to pass to helm commands
+HELM_EXTRA_ARGS ?=
+
+.PHONY: install-helm
+install-helm: ## Install the latest version of Helm.
+	@command -v $(HELM) >/dev/null 2>&1 || { \
+		echo "Installing Helm..." && \
+		curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash; \
+	}
+
+.PHONY: helm-deploy
+helm-deploy: install-helm ## Deploy manager to the K8s cluster via Helm. Specify an image with IMG.
+	IMG="$(IMG)"; $(HELM) upgrade --install $(HELM_RELEASE) $(HELM_CHART_DIR) \
+		--namespace $(HELM_NAMESPACE) \
+		--create-namespace \
+		--set manager.image.repository=$${IMG%:*} \
+		--set manager.image.tag=$${IMG##*:} \
+		--wait \
+		--timeout 5m \
+		$(HELM_EXTRA_ARGS)
+
+.PHONY: helm-uninstall
+helm-uninstall: ## Uninstall the Helm release from the K8s cluster.
+	$(HELM) uninstall $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-status
+helm-status: ## Show Helm release status.
+	$(HELM) status $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-history
+helm-history: ## Show Helm release history.
+	$(HELM) history $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)
+
+.PHONY: helm-rollback
+helm-rollback: ## Rollback to previous Helm release.
+	$(HELM) rollback $(HELM_RELEASE) --namespace $(HELM_NAMESPACE)

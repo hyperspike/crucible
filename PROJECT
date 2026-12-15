@@ -6,12 +6,15 @@ cliVersion: 4.16.0
 domain: hyperspike.io
 layout:
 - go.kubebuilder.io/v4
+plugins:
+  helm.kubebuilder.io/v2-alpha:
+    manifests: dist/chart-manifests.yaml
+    output: dist
 projectName: crucible
 repo: hyperspike.io/crucible
 resources:
 - api:
     crdVersion: v1
-    namespaced: false
   controller: true
   domain: hyperspike.io
   group: crucible

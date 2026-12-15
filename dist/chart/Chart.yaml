@@ -1,0 +1,19 @@
+apiVersion: v2
+name: crucible
+description: crucible-operator, which reconciles a cluster's own cloud resources and, on a hub, bootstraps workload clusters
+home: https://github.com/hyperspike/crucible
+sources:
+  - https://github.com/hyperspike/crucible
+type: application
+
+version: 0.1.0
+appVersion: "0.1.0"
+
+keywords:
+  - kubernetes
+  - operator
+  - cluster-api
+  - gitops
+
+annotations:
+  kubebuilder.io/generated-by: kubebuilder
