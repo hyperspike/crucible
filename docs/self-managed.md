@@ -16,7 +16,7 @@ reconciled by the cluster's own crucible-operator.
 | AWS, GCP, Azure, DigitalOcean | managed | done |
 | Linode | self-managed | once self-managed works; standard LKE can't join a VPC |
 | Scaleway, OVHcloud | managed | if users ask |
-| Bare metal, on-prem | self-managed | the first self-managed target |
+| Bare metal, on-prem | self-managed | the first self-managed target; see the [on-prem plan](on-prem.md) |
 | Hetzner | self-managed | if users ask |
 
 Not planned: Oracle Cloud (OKE). Not used as dependencies: Talos, k3s and
@@ -482,6 +482,9 @@ needs no iptables rules and no iptables binary.
   either.
 - **LoadBalancer Services** use Cilium's LB-IPAM, with BGP or L2
   announcements.
+- **Multus sits beside Cilium on-prem**, where Rook/Ceph gets a storage
+  network of its own. Cilium still provides every pod's main interface.
+  See the [on-prem plan](on-prem.md#making-cilium-and-multus-share-a-node).
 - **The kernel** is built with the eBPF features Cilium needs, and
   `crucible-init` mounts the BPF filesystem (`/sys/fs/bpf`) alongside the
   cgroup v2 hierarchy.
@@ -703,7 +706,7 @@ The image carries what these stacks need on the host:
 | Multipath | multipathd, its udev rules, `/etc/multipath.conf` |
 | iSCSI CSI drivers (Longhorn, democratic-csi, Trident and others) | iscsid and `iscsiadm`, and a per-node initiator name |
 | NVMe over Fabrics | nvme-cli and a per-node host NQN |
-| Rook/Ceph | the `rbd` and `ceph` kernel modules (`nbd` optional) |
+| Rook/Ceph | the `rbd` and `ceph` drivers, built into the kernel, and macvlan for its storage network (see the [on-prem plan](on-prem.md)) |
 
 **Optional services.** iscsid, multipathd and dmeventd are on
 `crucible-init`'s fixed list of services, but start only when the machine
@@ -1005,7 +1008,9 @@ Boot and real BMCs also need testing on hardware.
    agent's gRPC API and machine CA, and Replace rollouts. Done when the
    seed hands a cluster over and the cluster then adds a machine itself.
 5. **Storage.** Done when LVM thin provisioning, an iSCSI CSI driver with
-   multipath, and Rook/Ceph all work.
+   multipath, and Rook/Ceph all work. What Rook and its storage network
+   add to each milestone is in the
+   [on-prem plan](on-prem.md#what-this-adds-to-each-milestone).
 6. **Day 2.** etcd snapshots and a restore drill, certificate renewal, the
    `crucible node` CLI, disk encryption, and InPlace upgrades: slot writes,
    kexec, soft-reboot, `BootNext` and `BootOrder`, and the kubeadm upgrade
