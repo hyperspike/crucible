@@ -62,4 +62,8 @@ On a hub only. Asks the hub to bootstrap one workload cluster; see
 | `manifests` | A ConfigMap holding the workload cluster's own resources |
 | `cluster` | Which Cluster in `manifests` to bootstrap. It must have `role: Workload`. |
 
-`status.phase` is `Pending`, `Launched`, `Joined`, `Complete` or `Failed`.
+`status.phase` is `Pending`, `Launched`, `Joined`, `Complete`, `Renewing` or
+`Failed`. `status.agentCertificate` records when the workload agent's
+certificate expires (`notAfter`) and how many times it has been renewed; the
+annotation `crucible.hyperspike.io/renew-agent`, set to a new value, renews
+it now. See [Renewing the agent's certificate](workload-bootstrap.md#renewing-the-agents-certificate).

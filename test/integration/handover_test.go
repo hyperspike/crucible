@@ -20,6 +20,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -200,16 +201,25 @@ func (i installTo) Install(ctx context.Context, _ []byte, plan *seed.Plan) error
 	return i.k.Install(ctx, i.kubeconfig, plan)
 }
 
+func (i installTo) RenewAgent(ctx context.Context, _ []byte, plan *seed.Plan) error {
+	return i.k.RenewAgent(ctx, i.kubeconfig, plan)
+}
+
 func kubelet(ctx context.Context, c client.Client) {
 	for ctx.Err() == nil {
 		list := &appsv1.DeploymentList{}
 		if c.List(ctx, list) == nil {
 			for i := range list.Items {
 				d := &list.Items[i]
+				n := int32(1)
+				if d.Spec.Replicas != nil {
+					n = *d.Spec.Replicas
+				}
 				if d.Status.ObservedGeneration == d.Generation && len(d.Status.Conditions) > 0 {
 					continue
 				}
 				d.Status.ObservedGeneration = d.Generation
+				d.Status.Replicas, d.Status.UpdatedReplicas, d.Status.ReadyReplicas, d.Status.AvailableReplicas = n, n, n, n
 				d.Status.Conditions = []appsv1.DeploymentCondition{{
 					Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue,
 					Reason: "MinimumReplicasAvailable", LastUpdateTime: metaNow(), LastTransitionTime: metaNow(),
@@ -352,6 +362,85 @@ func TestHandover(t *testing.T) {
 
 // TestHandoverManagedWithKarpenter: the cluster's agent mode picks the
 // agent's manifests, and Karpenter's add-ons go only where it's wanted.
+// TestRenewAgent: asked to, the hub renews a Complete workload's agent
+// certificate through the seed, which writes it and restarts the agent;
+// the cluster's own resources are left alone.
+func TestRenewAgent(t *testing.T) {
+	ctx := t.Context()
+	s := launchSeed(t, "prod-c", v1alpha1.AgentAutonomous, false)
+	waitComplete(t, s)
+	agentSecret := client.ObjectKey{Namespace: seed.AgentNamespace, Name: seed.AgentClientSecret}
+	before := &corev1.Secret{}
+	if err := workload.Get(ctx, agentSecret, before); err != nil {
+		t.Fatal(err)
+	}
+	// Someone changes the Cluster through git; a renewal mustn't undo it.
+	cl := &v1alpha1.Cluster{}
+	clusterKey := client.ObjectKey{Namespace: seed.DefaultNamespace, Name: "prod-c"}
+	if err := workload.Get(ctx, clusterKey, cl); err != nil {
+		t.Fatal(err)
+	}
+	cl.Labels = map[string]string{"changed": "by-git"}
+	if err := workload.Update(ctx, cl); err != nil {
+		t.Fatal(err)
+	}
+	firstNotAfter := s.Status.AgentCertificate.NotAfter.Time
+
+	patch := client.MergeFrom(s.DeepCopy())
+	s.Annotations = map[string]string{v1alpha1.AnnotationRenewAgent: "rotate-1"}
+	if err := hub.Patch(ctx, s, patch); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := hub.Get(ctx, client.ObjectKeyFromObject(s), s); err != nil {
+			t.Fatal(err)
+		}
+		c := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionAgentCertificateReady)
+		renewed := c != nil && c.Reason == "Renewed" && s.Status.AgentCertificate.Renewals == 1
+		if s.Status.Phase == v1alpha1.SeedComplete && renewed {
+			break
+		}
+		if c != nil && c.Status == metav1.ConditionFalse {
+			t.Fatalf("renewal failed: %s", c.Message)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("seed %s is %s: %+v", s.Name, s.Status.Phase, s.Status.Conditions)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !meta.IsStatusConditionTrue(s.Status.Conditions, v1alpha1.ConditionReady) {
+		t.Errorf("not Ready after a renewal: %+v", s.Status.Conditions)
+	}
+	// Status keeps whole seconds, and a renewal can take less than one.
+	if s.Status.AgentCertificate.NotAfter.Time.Before(firstNotAfter) {
+		t.Errorf("notAfter %v went back from %v", s.Status.AgentCertificate.NotAfter, firstNotAfter)
+	}
+
+	after := &corev1.Secret{}
+	if err := workload.Get(ctx, agentSecret, after); err != nil {
+		t.Fatal(err)
+	}
+	if string(after.Data[corev1.TLSCertKey]) == string(before.Data[corev1.TLSCertKey]) {
+		t.Error("the agent's certificate wasn't replaced")
+	}
+	checkAgent(t, "prod-c", "autonomous")
+	d := &appsv1.Deployment{}
+	agent := client.ObjectKey{Namespace: seed.AgentNamespace, Name: "argocd-agent-agent"}
+	if err := workload.Get(ctx, agent, d); err != nil {
+		t.Fatal(err)
+	}
+	if d.Spec.Template.Annotations["crucible.hyperspike.io/agent-certificate-not-after"] == "" {
+		t.Error("the agent wasn't restarted")
+	}
+	if err := workload.Get(ctx, clusterKey, cl); err != nil {
+		t.Fatal(err)
+	}
+	if cl.Labels["changed"] != "by-git" {
+		t.Error("the renewal re-applied the Cluster")
+	}
+}
+
 func TestHandoverManagedWithKarpenter(t *testing.T) {
 	s := launchSeed(t, "prod-b", v1alpha1.AgentManaged, true)
 	waitComplete(t, s)

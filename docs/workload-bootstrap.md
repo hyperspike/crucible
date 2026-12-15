@@ -87,6 +87,46 @@ The principal still has to accept the agent: pivot, or whoever set up the
 principal, must allow the agent's namespace (`principal.allowed-namespaces`)
 for a Managed agent, or turn on namespace creation for Autonomous ones.
 
+### Renewing the agent's certificate
+
+The agent's certificate lasts a year, and the hub renews it the same way
+it issued it: it launches the account's seed again. A hub never holds
+credentials that can change a workload cluster, so it can't write the new
+certificate itself.
+
+Thirty days before the certificate expires (crucible-operator's
+`--agent-renew-before`), the Seed moves from `Complete` to `Renewing`. The
+hub issues a new certificate, seals it to the seed as before, and launches
+the seed with a payload that asks only for a renewal. The seed finds the
+existing cluster with its own identity, without creating or changing it,
+writes the new certificate to `argocd/argocd-agent-client-tls`, restarts
+argocd-agent (the Deployment labelled
+`app.kubernetes.io/name=argocd-agent-agent`), which reads its certificate
+only when it starts, and waits for the restart to roll out. It applies
+nothing else: by then git owns the rest of the cluster. The only change to
+the agent's Deployment is the pod template annotation
+`crucible.hyperspike.io/agent-certificate-not-after`. If Argo CD manages
+the agent too, have it ignore that annotation, or it will undo the
+restart.
+
+The workload stays `Ready` throughout. The `AgentCertificateReady`
+condition says how the renewal went, and `status.agentCertificate` records
+the certificate's expiry and how many renewals there have been. A failed
+renewal returns the Seed to `Complete` with `AgentCertificateReady` False,
+and the hub tries again an hour later. Each renewal is a launch of its
+own, so a launcher never mistakes it for the bootstrap that ran before it.
+
+To renew now instead, after replacing the hub's CA for example, set the
+Seed's `crucible.hyperspike.io/renew-agent` annotation to a new value:
+
+```sh
+kubectl annotate seed prod-use1 -n infra --overwrite crucible.hyperspike.io/renew-agent="$(date +%s)"
+```
+
+The Seed must be `Complete`, and its certificate must have come from this
+version of crucible or later: a Seed without `status.agentCertificate` has
+nothing to renew.
+
 ## Seed phases
 
 | Phase | Meaning |
@@ -94,10 +134,11 @@ for a Managed agent, or turn on namespace creation for Autonomous ones.
 | `Pending` | Not launched yet. The Ready condition says why, for example `InvalidManifests`. |
 | `Launched` | The seed is running in the workload account. If the hub's crucible-operator restarts meanwhile, it picks the seed up again: on GCP and Azure it polls the same job execution; on AWS it invokes the function again, and the new run adopts what the old one made. |
 | `Joined` | The seed finished: the cluster exists, and what the seed installed, argocd-agent included, is running. The hub is cleaning up. |
-| `Complete` | Done. The Seed is kept as a record. |
+| `Complete` | Done. The Seed is kept: the hub renews the agent's certificate from it. |
+| `Renewing` | The seed is running again, to renew the agent's certificate. The workload is still `Ready`. |
 | `Failed` | The seed reported an error; the message is in the Ready condition. |
 
-`Complete` and `Failed` are final. To retry a failed seed, delete the Seed and
+`Failed` is final, and `Complete` is apart from renewals. To retry a failed seed, delete the Seed and
 let Argo CD create it again. That's safe: the seed adopts whatever the failed
 run made.
 

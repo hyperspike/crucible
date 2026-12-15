@@ -210,7 +210,7 @@ func TestInstallAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := &appsv1.Deployment{}
-	if err := c.Get(ctx, client.ObjectKey{Namespace: AgentNamespace, Name: "argocd-agent-agent"}, d); err != nil {
+	if err := c.Get(ctx, client.ObjectKey{Namespace: AgentNamespace, Name: agentDeploymentName}, d); err != nil {
 		t.Fatal(err)
 	}
 	if d.Labels["mode"] != "managed" {
@@ -334,6 +334,18 @@ data:
 	}
 }
 
+// markRolledOut sets d's status as the deployment controller would once
+// its latest rollout is Available.
+func markRolledOut(d *appsv1.Deployment) {
+	n := int32(1)
+	if d.Spec.Replicas != nil {
+		n = *d.Spec.Replicas
+	}
+	d.Status.ObservedGeneration = d.Generation
+	d.Status.Replicas, d.Status.UpdatedReplicas, d.Status.ReadyReplicas, d.Status.AvailableReplicas = n, n, n, n
+	d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}}
+}
+
 // TestInstallWaits: with Wait, Install returns once every Deployment it
 // applied is Available, and fails if one never is.
 func TestInstallWaits(t *testing.T) {
@@ -343,12 +355,11 @@ func TestInstallWaits(t *testing.T) {
 
 	c := testClient(t)
 	go func() {
-		key := client.ObjectKey{Namespace: AgentNamespace, Name: "argocd-agent-agent"}
+		key := client.ObjectKey{Namespace: AgentNamespace, Name: agentDeploymentName}
 		for {
 			d := &appsv1.Deployment{}
 			if c.Get(ctx, key, d) == nil {
-				d.Status.ObservedGeneration = d.Generation
-				d.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue}}
+				markRolledOut(d)
 				if c.Status().Update(ctx, d) == nil {
 					return
 				}

@@ -122,12 +122,12 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 		return "", fmt.Errorf("job %s: %w", l.jobID(job), err)
 	}
 
-	if exec, err := l.findExecution(ctx, job, s.UID); err != nil || exec != "" {
+	if exec, err := l.findExecution(ctx, job, seed.LaunchKey(s)); err != nil || exec != "" {
 		return exec, err
 	}
 	name, err := l.api.StartJob(ctx, job.resourceGroup, job.name, armappcontainers.JobExecutionTemplate{
 		Containers: []*armappcontainers.JobExecutionContainer{
-			withSeedEnv(c, string(raw), string(s.UID)),
+			withSeedEnv(c, string(raw), string(seed.LaunchKey(s))),
 		},
 	})
 	if err != nil {
@@ -138,7 +138,7 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 	}
 	// The job started, but Azure didn't name the execution: find it by
 	// the Seed's UID.
-	exec, err := l.findExecution(ctx, job, s.UID)
+	exec, err := l.findExecution(ctx, job, seed.LaunchKey(s))
 	if err == nil && exec == "" {
 		err = errors.New("the job started, but no execution carries the Seed's UID")
 	}

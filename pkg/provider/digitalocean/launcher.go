@@ -144,7 +144,7 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 		Size:     l.size,
 		Image:    img,
 		UserData: string(ud),
-		Tags:     []string{tagManagedBy, seedTag(string(s.UID)), clusterTag(s.Spec.Cluster)},
+		Tags:     []string{tagManagedBy, seedTag(string(seed.LaunchKey(s))), clusterTag(s.Spec.Cluster)},
 	})
 	if err != nil {
 		return "", fmt.Errorf("create seed Droplet: %w", err)
@@ -154,7 +154,7 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 
 // find is the Droplet that runs the Seed, or nil.
 func (l *Launcher) find(ctx context.Context, s *v1alpha1.Seed) (*godo.Droplet, error) {
-	ds, err := l.api.ListDropletsByTag(ctx, seedTag(string(s.UID)))
+	ds, err := l.api.ListDropletsByTag(ctx, seedTag(string(seed.LaunchKey(s))))
 	if err != nil {
 		return nil, fmt.Errorf("list seed Droplets: %w", err)
 	}
@@ -206,7 +206,7 @@ func (l *Launcher) dropletState(d *godo.Droplet) (seed.LaunchState, string) {
 
 // Cleanup implements seed.Launcher. It deletes the Seed's Droplet.
 func (l *Launcher) Cleanup(ctx context.Context, s *v1alpha1.Seed) error {
-	ds, err := l.api.ListDropletsByTag(ctx, seedTag(string(s.UID)))
+	ds, err := l.api.ListDropletsByTag(ctx, seedTag(string(seed.LaunchKey(s))))
 	if err != nil {
 		return fmt.Errorf("list seed Droplets: %w", err)
 	}

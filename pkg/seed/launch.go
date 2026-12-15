@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
 )
@@ -24,6 +26,22 @@ type Payload struct {
 	// from its argocd-agent CA, with the key sealed to the Seed's
 	// spec.publicKey.
 	Agent *AgentPayload `json:"agent,omitempty"`
+	// RenewAgent asks the seed only to renew the agent's credentials in a
+	// cluster it bootstrapped earlier: find the cluster, write Agent to
+	// it, and restart the agent. It creates and changes nothing else; by
+	// then git owns the rest.
+	RenewAgent bool `json:"renewAgent,omitempty"`
+}
+
+// LaunchKey tells one launch of a Seed from another: the Seed's UID for
+// its bootstrap, and the UID with the renewal's number for each renewal
+// of the agent's certificate. Launchers mark what they start with it, so
+// a renewal isn't mistaken for the bootstrap that ran before it.
+func LaunchKey(s *v1alpha1.Seed) types.UID {
+	if s.Status.Phase == v1alpha1.SeedRenewing && s.Status.AgentCertificate != nil {
+		return types.UID(fmt.Sprintf("%s-renew-%d", s.UID, s.Status.AgentCertificate.Renewals))
+	}
+	return s.UID
 }
 
 // RunOptions is opts with the payload's cluster token and agent
@@ -37,6 +55,7 @@ func (p Payload) RunOptions(opts Options) (Options, error) {
 	case opts.ClusterToken != p.ClusterToken:
 		return opts, fmt.Errorf("the payload and the seed's options carry different cluster tokens")
 	}
+	opts.RenewAgent = p.RenewAgent
 	if p.Agent != nil {
 		creds, err := p.Agent.Open(p.Cluster, opts.SeedKey)
 		if err != nil {

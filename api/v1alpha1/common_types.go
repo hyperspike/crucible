@@ -42,6 +42,9 @@ const (
 	// without an error. It is False, with the error as its message, when
 	// it did not.
 	ConditionSynced = "Synced"
+	// ConditionAgentCertificateReady is on a Seed: False while renewing
+	// the workload argocd-agent's client certificate is failing.
+	ConditionAgentCertificateReady = "AgentCertificateReady"
 )
 
 // Labels and tags crucible puts on what it creates.

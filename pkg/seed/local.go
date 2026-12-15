@@ -35,7 +35,7 @@ func init() {
 // DefaultLocal is the launcher the Fake provider uses.
 var DefaultLocal = &LocalLauncher{}
 
-func id(s *v1alpha1.Seed) string { return string(s.UID) }
+func id(s *v1alpha1.Seed) string { return string(LaunchKey(s)) }
 
 // Launch implements Launcher.
 func (l *LocalLauncher) Launch(ctx context.Context, s *v1alpha1.Seed, p Payload) (string, error) {

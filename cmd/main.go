@@ -5,6 +5,7 @@ import (
 	"flag"
 	"os"
 	"strings"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -75,6 +76,9 @@ func main() {
 		Development: true,
 	}
 	var agentCA string
+	var renewBefore time.Duration
+	flag.DurationVar(&renewBefore, "agent-renew-before", controller.DefaultRenewBefore,
+		"On a hub, how long before a workload agent's client certificate expires to renew it.")
 	flag.StringVar(&agentCA, "agent-ca-secret", controller.DefaultAgentCA.String(),
 		"On a hub, the namespace/name of the argocd-agent CA Secret "+
 			"that workload agents' client certificates are issued from.")
@@ -180,7 +184,10 @@ func main() {
 		setupLog.Error(nil, "--agent-ca-secret must be namespace/name", "value", agentCA)
 		os.Exit(1)
 	}
-	setupOpts := controller.Options{AgentCA: types.NamespacedName{Namespace: caNamespace, Name: caName}}
+	setupOpts := controller.Options{
+		AgentCA:     types.NamespacedName{Namespace: caNamespace, Name: caName},
+		RenewBefore: renewBefore,
+	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

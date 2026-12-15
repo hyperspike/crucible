@@ -2,6 +2,7 @@ package seed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -14,7 +15,9 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
@@ -72,25 +75,86 @@ type KubeInstaller struct {
 
 // Install implements Installer.
 func (k *KubeInstaller) Install(ctx context.Context, kubeconfig []byte, plan *Plan) error {
-	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
-	if err != nil {
-		return fmt.Errorf("kubeconfig: %w", err)
-	}
-	scheme := runtime.NewScheme()
-	if err := v1alpha1.AddToScheme(scheme); err != nil {
-		return err
-	}
-	if err := corev1.AddToScheme(scheme); err != nil {
-		return err
-	}
-	if err := appsv1.AddToScheme(scheme); err != nil {
-		return err
-	}
-	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	c, err := newClient(kubeconfig)
 	if err != nil {
 		return err
 	}
 	return k.apply(ctx, c, plan)
+}
+
+// RenewAgent implements AgentRenewer.
+func (k *KubeInstaller) RenewAgent(ctx context.Context, kubeconfig []byte, plan *Plan) error {
+	c, err := newClient(kubeconfig)
+	if err != nil {
+		return err
+	}
+	return k.renew(ctx, c, plan)
+}
+
+// renewedAtAnnotation, on the agent's pod template, restarts it so it
+// reads its new certificate; its value is the certificate's expiry.
+const renewedAtAnnotation = "crucible.hyperspike.io/agent-certificate-not-after"
+
+// renew writes the agent's new credentials and restarts the agent, which
+// reads its certificate only when it starts. A renewal is otherwise
+// invisible: nothing else in the cluster is applied.
+func (k *KubeInstaller) renew(ctx context.Context, c client.Client, plan *Plan) error {
+	if plan.Agent == nil {
+		return errors.New("no agent credentials to renew with")
+	}
+	notAfter, err := plan.Agent.NotAfter()
+	if err != nil {
+		return err
+	}
+	ds := &appsv1.DeploymentList{}
+	sel, err := labels.Parse(AgentDeploymentLabel)
+	if err != nil {
+		return err
+	}
+	if err := c.List(ctx, ds, client.InNamespace(AgentNamespace), client.MatchingLabelsSelector{Selector: sel}); err != nil {
+		return fmt.Errorf("argocd-agent's Deployment: %w", err)
+	}
+	if len(ds.Items) == 0 {
+		return fmt.Errorf("there is no argocd-agent Deployment (%s) in namespace %s to renew", AgentDeploymentLabel, AgentNamespace)
+	}
+	a := &applier{c: c, timeout: k.Timeout}
+	for _, s := range plan.Agent.secrets() {
+		if err := a.typed(ctx, s); err != nil {
+			return fmt.Errorf("argocd-agent credentials: %w", err)
+		}
+	}
+	stamp := notAfter.UTC().Format(time.RFC3339)
+	var keys []client.ObjectKey
+	for i := range ds.Items {
+		d := &ds.Items[i]
+		// A merge patch of one annotation: the Deployment is git's now,
+		// and the seed mustn't take ownership of anything else in it.
+		patch := fmt.Sprintf(`{"spec":{"template":{"metadata":{"annotations":{%q:%q}}}}}`, renewedAtAnnotation, stamp)
+		if err := c.Patch(ctx, d, client.RawPatch(types.MergePatchType, []byte(patch))); err != nil {
+			return fmt.Errorf("restart deployment %s: %w", d.Name, err)
+		}
+		keys = append(keys, client.ObjectKeyFromObject(d))
+	}
+	if k.Wait > 0 {
+		return k.waitAvailable(ctx, c, keys)
+	}
+	return nil
+}
+
+// newClient is a client for the cluster kubeconfig reaches, with the
+// kinds the installer reads and writes.
+func newClient(kubeconfig []byte) (client.Client, error) {
+	cfg, err := clientcmd.RESTConfigFromKubeConfig(kubeconfig)
+	if err != nil {
+		return nil, fmt.Errorf("kubeconfig: %w", err)
+	}
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{v1alpha1.AddToScheme, corev1.AddToScheme, appsv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			return nil, err
+		}
+	}
+	return client.New(cfg, client.Options{Scheme: scheme})
 }
 
 func (k *KubeInstaller) apply(ctx context.Context, c client.Client, plan *Plan) (err error) {
@@ -260,8 +324,17 @@ func (k *KubeInstaller) waitAvailable(ctx context.Context, c client.Client, depl
 	return nil
 }
 
+// deploymentAvailable reports whether a Deployment's latest rollout is
+// done and Available: a restarted one isn't until its new pods are up.
 func deploymentAvailable(d *appsv1.Deployment) bool {
 	if d.Status.ObservedGeneration < d.Generation {
+		return false
+	}
+	want := int32(1)
+	if d.Spec.Replicas != nil {
+		want = *d.Spec.Replicas
+	}
+	if d.Status.UpdatedReplicas < want || d.Status.Replicas > d.Status.UpdatedReplicas {
 		return false
 	}
 	for _, cond := range d.Status.Conditions {
