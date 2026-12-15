@@ -71,9 +71,9 @@ a Cloud Run execution. So the hub seals the key with HPKE (hybrid ML-KEM-768
 and X25519) to the Seed's `publicKey`, bound to the cluster's name. Only the
 seed, which holds the private half in `CRUCIBLE_SEED_KEY`, can open it, and
 a sealed key can't be replayed into another cluster's payload.
-`crucible account init` makes the key pair on AWS; elsewhere,
-`crucible keygen --private-key-out seed.key` does, and prints the public
-half. A seed Droplet on DigitalOcean has nowhere to keep a key, so its Seed
+`crucible account init` makes the key pair and prints its public half;
+for a seed installed by hand, `crucible keygen --private-key-out seed.key`
+does. A seed Droplet on DigitalOcean has nowhere to keep a key, so its Seed
 has no `publicKey`, and the agent's key travels in the clear (see
 [DigitalOcean](digitalocean.md#how-a-seed-runs)).
 

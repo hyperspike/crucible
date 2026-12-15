@@ -169,64 +169,52 @@ grants all five to crucible-operator's Identity.
 
 On GCP a hub bootstraps a workload cluster by running a Cloud Run job
 installed in the workload project (`method: Function`). The job runs the
-seed image (`make seed-image`), which is `crucible seed` plus the
-crucible-operator and argocd-agent manifests it installs. Its service account
+seed image (`make seed-image`), which is `crucible seed` plus what it
+installs: crucible-operator and argocd-agent. Its service account
 holds the rights to create the cluster. The hub's identity can only run the
 job and read its executions.
 
 ### Installing it in a workload project
 
-`crucible account init` will do this; until then, by hand, in the workload
-project (`example-prod` here):
+Enable the Cloud Run Admin and Secret Manager APIs in the workload project,
+push the seed image to Artifact Registry there, then, with credentials that
+own the project:
 
-1. Enable the Cloud Run Admin API, and push the seed image to Artifact
-   Registry.
-2. Make a service account for the seed, and grant it the five roles in the
-   table above. It creates crucible-operator's Identity, so it needs
-   everything crucible-operator does.
-3. Make the seed's key, keep its private half in Secret Manager, and let
-   the seed's service account read it. The public half goes in each Seed's
-   `publicKey`; the hub seals the workload's argocd-agent key to it.
+```sh
+HUB=principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-hub.svc.id.goog/subject/ns/crucible-system/sa/crucible-controller-manager
+crucible account init gcp --project example-prod --region us-central1 \
+  --image us-central1-docker.pkg.dev/example-prod/crucible/seed:v0.1.0 \
+  --hub-principal "$HUB"
+```
 
-   ```sh
-   crucible keygen --private-key-out seed.key    # prints the public key
-   gcloud secrets create crucible-seed-key --project example-prod --data-file seed.key
-   gcloud secrets add-iam-policy-binding crucible-seed-key --project example-prod \
-     --role roles/secretmanager.secretAccessor \
-     --member serviceAccount:crucible-seed@example-prod.iam.gserviceaccount.com
-   rm seed.key
-   ```
-4. Create the job from the image:
+`--hub-principal` is the hub's crucible-operator, whose Workload Identity
+principal is in the hub's project (`example-hub`, number `123456789012`).
+`account init` creates, or brings in line:
 
-   ```sh
-   gcloud run jobs create crucible-seed --project example-prod --region us-central1 \
-     --image us-central1-docker.pkg.dev/example-prod/crucible/seed:latest \
-     --service-account crucible-seed@example-prod.iam.gserviceaccount.com \
-     --set-secrets CRUCIBLE_SEED_KEY=crucible-seed-key:latest \
-     --tasks 1 --max-retries 1
-   ```
+- the service account `crucible-seed`, with the five roles in the table
+  above on the project. It creates crucible-operator's Identity, so it
+  needs everything crucible-operator does;
+- the secret `crucible-seed-key` in Secret Manager, holding the seed's
+  private key, which only that service account can read. The hub seals the
+  workload's argocd-agent key to its public half;
+- the Cloud Run job `crucible-seed`, running the image as that service
+  account, with the key in `CRUCIBLE_SEED_KEY`, one task, one retry and a
+  two-hour timeout. A retry is safe, because the seed adopts what the
+  failed attempt made, but each one restarts the wait for the cluster, so
+  retries are few;
+- two roles on the job for the hub, and for no one else:
+  `roles/run.jobsExecutorWithOverrides` to run it with the payload, and
+  `roles/run.viewer` to read its executions, which the first role can't.
 
-   Give it one container. A retry is safe, because the seed adopts what the
-   failed attempt made, but each one restarts the wait for the cluster, so
-   keep retries few.
-5. Let the hub run it and watch it, by granting two roles on the job to the
-   hub's crucible-operator, whose Workload Identity principal is in the
-   hub's project (`example-hub`, number `123456789012`):
-   `roles/run.jobsExecutorWithOverrides` to run it with the payload, and
-   `roles/run.viewer` to read its executions, which the first role can't.
+It prints the job's name and the seed's public key for each Seed. Run it
+again to change the image or the hub: it keeps the seed key, so existing
+Seeds keep working. It won't adopt a service account, secret or job of
+that name that it didn't make.
 
-   ```sh
-   HUB=principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-hub.svc.id.goog/subject/ns/crucible-system/sa/crucible-controller-manager
-   for role in roles/run.jobsExecutorWithOverrides roles/run.viewer; do
-     gcloud run jobs add-iam-policy-binding crucible-seed --project example-prod --region us-central1 \
-       --role "$role" --member "$HUB"
-   done
-   ```
-
-The bindings are on the job, not the project, so the hub can't run anything
-else there, nor change the job. For tighter still, a custom role with only
-`run.jobs.run`, `run.jobs.runWithOverrides` and `run.executions.get` does
-the same.
+The hub's roles are on the job, not the project, so the hub can't run
+anything else there, nor change the job. For tighter still, a custom role
+with only `run.jobs.run`, `run.jobs.runWithOverrides` and
+`run.executions.get` does the same; grant it by hand instead.
 
 ### On the hub
 
@@ -235,7 +223,7 @@ uses the hub's own identity (`WorkloadIdentity`, the default). The launcher
 checks that the job is in `spec.gcp.project`. `spec.function` is the job's
 name in the ProviderConfig's region, or its full name,
 `projects/<project>/locations/<region>/jobs/<job>`. `spec.publicKey` is the
-public key from step 3. See
+public key `account init` printed. See
 [`examples/workload-gcp/`](../examples/workload-gcp/).
 
 ### How a seed runs

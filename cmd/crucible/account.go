@@ -9,15 +9,21 @@ import (
 	"strings"
 
 	"hyperspike.io/crucible/pkg/provider/aws"
+	"hyperspike.io/crucible/pkg/provider/azure"
+	"hyperspike.io/crucible/pkg/provider/gcp"
 	"hyperspike.io/crucible/pkg/seed"
 )
 
 const accountUsage = `Usage:
   crucible account init aws --region <region> --image <ecr-image> --hub-role <arn> [flags]
+  crucible account init gcp --project <id> --region <region> --image <image> --hub-principal <principal> [flags]
+  crucible account init azure --subscription <id> --region <region> --cluster-group <group> \
+      --image <image> --hub-principal <object-id> [flags]
 
-Installs the seed function in the workload account your AWS credentials are
+Installs the seed (a Lambda function, a Cloud Run job or a Container Apps
+job) in the workload account, project or subscription your credentials are
 for, and prints what the hub needs to launch seeds there. Run it again to
-update the function's image or settings; the seed key is kept.
+update the seed's image or settings; the seed key is kept.
 `
 
 func runAccount(ctx context.Context, args []string) error {
@@ -28,6 +34,10 @@ func runAccount(ctx context.Context, args []string) error {
 	switch strings.ToLower(args[1]) {
 	case "aws":
 		return accountInitAWS(ctx, args[2:])
+	case "gcp":
+		return accountInitGCP(ctx, args[2:])
+	case "azure":
+		return accountInitAzure(ctx, args[2:])
 	default:
 		return fmt.Errorf("account init isn't written for %s yet; "+
 			"see the provider's docs for setting up its seed by hand", args[1])
@@ -68,6 +78,86 @@ Its role:      %s
      function: %s
      publicKey: %s
 `, res.FunctionARN, res.RoleARN, opts.HubRole, indent(res.HubPolicy, "   "), res.FunctionARN, res.PublicKey)
+	return nil
+}
+
+func accountInitGCP(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("account init gcp", flag.ExitOnError)
+	var opts gcp.AccountOptions
+	fs.StringVar(&opts.Project, "project", "", "the workload project's ID")
+	fs.StringVar(&opts.Region, "region", "", "the region the seed job runs in")
+	fs.StringVar(&opts.Job, "job", gcp.DefaultSeedJob, "the seed job's name, and its service account's")
+	fs.StringVar(&opts.Image, "image", "", "the seed image (make seed-image, then push it to Artifact Registry)")
+	fs.StringVar(&opts.HubPrincipal, "hub-principal", "",
+		"the hub crucible-operator's Workload Identity principal (principal://...), the one member allowed to run the job")
+	_ = fs.Parse(args)
+	if opts.Project == "" || opts.Region == "" || opts.Image == "" || opts.HubPrincipal == "" {
+		return errors.New("--project, --region, --image and --hub-principal are required")
+	}
+	res, err := gcp.InitAccount(ctx, opts)
+	if err != nil {
+		return err
+	}
+	fmt.Printf(`Seed job:        %s
+Service account: %s
+
+The hub can run the job and read its executions, and nothing else here.
+Name the job and the seed's public key in each Seed for this project:
+
+   spec:
+     method: Function
+     function: %s
+     publicKey: %s
+`, res.Job, res.ServiceAccount, res.Job, res.PublicKey)
+	return nil
+}
+
+func accountInitAzure(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("account init azure", flag.ExitOnError)
+	var opts azure.AccountOptions
+	var groups string
+	fs.StringVar(&opts.SubscriptionID, "subscription", "", "the workload subscription's ID")
+	fs.StringVar(&opts.TenantID, "tenant", "", "the tenant to sign in to, if not the default")
+	fs.StringVar(&opts.Region, "region", "", "the region the seed job runs in")
+	fs.StringVar(&opts.ResourceGroup, "resource-group", azure.DefaultSeedJob,
+		"the resource group for the job, its identity and its environment")
+	fs.StringVar(&opts.Job, "job", azure.DefaultSeedJob, "the seed job's name, and its managed identity's")
+	fs.StringVar(&opts.Environment, "environment", "",
+		"an existing Container Apps environment's resource ID; by default one is made in --resource-group")
+	fs.StringVar(&groups, "cluster-group", "",
+		"comma-separated resource groups the seed creates clusters in; the seed gets crucible-operator's roles on each")
+	fs.StringVar(&opts.Image, "image", "", "the seed image (make seed-image, then push it)")
+	fs.StringVar(&opts.Registry, "registry", "",
+		"the resource ID of the container registry holding --image; the seed's identity pulls from it")
+	fs.StringVar(&opts.HubPrincipal, "hub-principal", "",
+		"the principal (object) ID of the hub crucible-operator's managed identity, "+
+			"the one principal allowed to start the job")
+	_ = fs.Parse(args)
+	for g := range strings.SplitSeq(groups, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			opts.ClusterGroups = append(opts.ClusterGroups, g)
+		}
+	}
+	if opts.SubscriptionID == "" || opts.Region == "" || opts.Image == "" || opts.HubPrincipal == "" ||
+		len(opts.ClusterGroups) == 0 {
+		return errors.New("--subscription, --region, --cluster-group, --image and --hub-principal are required")
+	}
+	res, err := azure.InitAccount(ctx, opts)
+	if err != nil {
+		return err
+	}
+	fmt.Printf(`Seed job:     %s
+Its identity: %s
+
+The hub can read and start the job and read its executions, and nothing
+else here. Name the job and the seed's public key in each Seed for this
+subscription:
+
+   spec:
+     method: Function
+     function: %s
+     publicKey: %s
+`, res.Job, res.Identity, res.Job, res.PublicKey)
 	return nil
 }
 

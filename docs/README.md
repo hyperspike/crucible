@@ -13,10 +13,10 @@
   (the seed installs Cilium, CoreDNS and the Pod Identity agent),
   `crucible account init`, and Karpenter.
 - [Google Cloud](gcp.md): what crucible creates on GCP, Workload Identity
-  without Google service accounts, and why each cluster wants its own
-  project.
-- [Azure](azure.md): what crucible creates on Azure, Entra-only AKS, and
-  how a ServiceAccount gets its managed identity.
+  without Google service accounts, why each cluster wants its own
+  project, and `crucible account init`.
+- [Azure](azure.md): what crucible creates on Azure, Entra-only AKS, how a
+  ServiceAccount gets its managed identity, and `crucible account init`.
 - [DigitalOcean](digitalocean.md): what crucible creates on DigitalOcean,
   DOKS with isolated workers, and the API token each cluster gets.
 - [Writing a provider](providers.md): the interface a cloud implements.
