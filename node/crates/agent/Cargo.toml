@@ -1,0 +1,12 @@
+[package]
+name = "crucible-agent"
+description = "The node agent of a crucible node"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+crucible-init-api.workspace = true
+
+[lints]
+workspace = true

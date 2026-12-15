@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+libc = "0.2"
+crucible-init-api = { path = "crates/init-api" }
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+lto = true
+codegen-units = 1
+# A panic in PID 1 has to end in a kernel panic and a reboot, not in an
+# init that limps on with a poisoned supervisor.
+panic = "abort"
+strip = "symbols"

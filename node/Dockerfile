@@ -1,0 +1,131 @@
+# syntax=docker/dockerfile:1
+# Builds a node's unsigned kernel, root and hash tree. `make node-image`
+# runs it, then signs the kernel.
+#
+# Nodes are x86_64. Everything that can be is cross-compiled on the build
+# machine; only udevd, a C program with C libraries, is built under
+# emulation where that machine isn't x86_64.
+ARG ALPINE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+ARG RUST=rust:1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+
+FROM --platform=$BUILDPLATFORM ${RUST} AS rust
+RUN apk add --no-cache musl-dev && rustup target add x86_64-unknown-linux-musl && rustup component add clippy rustfmt
+WORKDIR /src
+COPY Cargo.toml Cargo.lock rustfmt.toml ./
+COPY crates crates
+
+FROM rust AS check
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
+    cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+
+FROM rust AS binaries
+# rust-lld and the target's own CRT objects link a static musl binary with
+# no C cross toolchain.
+ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
+    cargo build --release --locked --target x86_64-unknown-linux-musl \
+    && mkdir /out && cp target/x86_64-unknown-linux-musl/release/crucible-init \
+                       target/x86_64-unknown-linux-musl/release/crucible-agent /out/
+
+# udevd, from upstream systemd without the rest of it.
+FROM --platform=linux/amd64 ${ALPINE} AS udev
+ARG SYSTEMD_VERSION=262.2
+ARG SYSTEMD_SHA256=116432ee9dce9bfef4c7da7963c6de41899ab44197f2876ee99545707a5c7c1f
+RUN apk add --no-cache build-base meson ninja gperf python3 py3-jinja2 bash coreutils \
+    linux-headers libcap-dev libucontext-dev util-linux-dev
+WORKDIR /build
+ADD https://github.com/systemd/systemd/archive/refs/tags/v${SYSTEMD_VERSION}.tar.gz systemd.tar.gz
+RUN echo "${SYSTEMD_SHA256}  systemd.tar.gz" | sha256sum -c - && tar xzf systemd.tar.gz --strip-components=1
+RUN meson setup out --prefix=/usr --sysconfdir=/etc --localstatedir=/var --buildtype=release \
+        --auto-features=disabled -Dmode=release -Dlibc=musl -Dlink-udev-shared=false \
+        -Dsplit-bin=true -Dblkid=enabled -Dhwdb=true -Dtests=false -Dgshadow=false -Dutmp=false \
+    && ninja -C out udevadm systemd-hwdb ata_id scsi_id \
+        rules.d/50-udev-default.rules rules.d/60-persistent-storage.rules
+# Only the rules and hardware data a server uses.
+RUN set -eu; \
+    install -D out/udevadm /udev/usr/bin/udevadm; \
+    install -d /udev/usr/lib/systemd/network /udev/usr/lib/udev/rules.d /udev/usr/lib/udev/hwdb.d; \
+    ln -s ../../bin/udevadm /udev/usr/lib/systemd/systemd-udevd; \
+    install out/ata_id out/scsi_id /udev/usr/lib/udev/; \
+    cp out/rules.d/50-udev-default.rules out/rules.d/60-persistent-storage.rules \
+       rules.d/60-block.rules rules.d/60-infiniband.rules rules.d/60-serial.rules \
+       rules.d/60-tpm2-id.rules rules.d/75-net-description.rules rules.d/80-net-setup-link.rules \
+       /udev/usr/lib/udev/rules.d/; \
+    cp network/99-default.link /udev/usr/lib/systemd/network/; \
+    cp hwdb.d/20-OUI.hwdb hwdb.d/20-net-ifname.hwdb hwdb.d/20-pci-classes.hwdb \
+       hwdb.d/20-pci-vendor-model.hwdb /udev/usr/lib/udev/hwdb.d/; \
+    out/systemd-hwdb update --usr --strict --root=/udev; \
+    rm -r /udev/usr/lib/udev/hwdb.d; \
+    install -d /udev/lib; \
+    cp -L /lib/ld-musl-x86_64.so.1 /udev/lib/; \
+    for f in out/udevadm out/ata_id out/scsi_id /usr/lib/libblkid.so.1; do \
+        ldd "$f" | awk '$2 == "=>" && $3 ~ /^\/(usr\/)?lib\/lib/ {print $3}'; \
+    done | sort -u | xargs -I{} cp -L {} /udev/usr/lib/; \
+    cp -L /usr/lib/libblkid.so.1 /udev/usr/lib/
+
+# The root: read-only, with a dm-verity hash tree beside it.
+FROM --platform=$BUILDPLATFORM ${ALPINE} AS root
+RUN apk add --no-cache erofs-utils cryptsetup
+WORKDIR /build
+COPY image/rootfs root
+COPY --from=udev /udev/usr root/usr
+COPY --from=udev /udev/lib/ root/usr/lib/
+COPY --from=binaries /out/ root/usr/bin/
+# The hash tree has no superblock and no salt; crates/init/src/verity.rs
+# says why. Times and UUID are fixed, so the same files make the same hash.
+RUN set -eu; \
+    cd root; \
+    mkdir dev proc sys run tmp var; \
+    ln -s usr/bin bin; ln -s usr/bin sbin; ln -s bin usr/sbin; ln -s usr/lib lib; \
+    ln -s ld-musl-x86_64.so.1 usr/lib/libc.musl-x86_64.so.1; \
+    cd ..; mkdir /out; \
+    mkfs.erofs --quiet --all-root -T0 -U 00000000-0000-0000-0000-000000000000 -zlz4hc /out/root.erofs root; \
+    blocks=$(($(stat -c %s /out/root.erofs) / 4096)); \
+    veritysetup format --no-superblock --salt=- --hash=sha256 --data-block-size=4096 \
+        --hash-block-size=4096 /out/root.erofs /out/root.verity | tee verity.txt; \
+    hash=$(awk '/^Root hash:/ {print $3}' verity.txt); \
+    test ${#hash} = 64; \
+    echo "$hash" > /out/root.hash; \
+    echo "console=tty0 console=ttyS0,115200 panic=10 crucible.verity=$blocks:$hash" > /out/cmdline
+
+# The kernel's objects, without the command line and initramfs, so a new
+# root only relinks it.
+FROM --platform=$BUILDPLATFORM ${ALPINE} AS kernel-objects
+ARG LINUX_VERSION=6.18.68
+ARG LINUX_SHA256=9d7f704852de64d324b3583de3c639762895dfb4a00ef788a7109ac6591e340b
+RUN apk add --no-cache bash bison clang gcc lld llvm flex make perl python3 musl-dev linux-headers \
+    elfutils-dev openssl-dev zstd diffutils findutils coreutils xz
+WORKDIR /linux
+ADD https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz /tmp/linux.tar.xz
+RUN echo "${LINUX_SHA256}  /tmp/linux.tar.xz" | sha256sum -c - && tar xJf /tmp/linux.tar.xz --strip-components=1
+# LLVM cross-compiles with no separate toolchain.
+ENV ARCH=x86_64 LLVM=1 KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=crucible KBUILD_BUILD_HOST=crucible
+COPY image/kernel.config image/check-config.sh /config/
+RUN make -s x86_64_defconfig \
+    && scripts/kconfig/merge_config.sh -m .config /config/kernel.config >/dev/null \
+    && make -s olddefconfig && /config/check-config.sh /config/kernel.config .config
+RUN make -s -j"$(nproc)" bzImage
+
+FROM kernel-objects AS kernel
+COPY --from=binaries /out/crucible-init /build/crucible-init
+COPY --from=root /out/cmdline /build/cmdline
+COPY image/initramfs.list /build/
+RUN set -eu; \
+    scripts/config --set-str CMDLINE "$(cat /build/cmdline)" --set-str INITRAMFS_SOURCE /build/initramfs.list \
+        --enable INITRAMFS_COMPRESSION_NONE; \
+    make -s olddefconfig; \
+    grep -qF "CONFIG_CMDLINE=\"$(cat /build/cmdline)\"" .config; \
+    make -s -j"$(nproc)" bzImage; \
+    install -D arch/x86/boot/bzImage /out/kernel.efi; \
+    cp .config /out/kernel.config
+
+FROM scratch AS image
+COPY --from=root /out/ /
+COPY --from=kernel /out/ /
+
+# What signs the kernel, makes a disk of the image and boots it in a VM.
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        dosfstools e2fsprogs gdisk mtools openssl ovmf python3 python3-virt-firmware \
+        qemu-system-x86 sbsigntool \
+    && rm -rf /var/lib/apt/lists/*

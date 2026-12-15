@@ -106,6 +106,33 @@ lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 lint-config: golangci-lint ## Verify golangci-lint linter configuration
 	"$(GOLANGCI_LINT)" config verify
 
+##@ Node image
+
+NODE_IMAGE ?= dist/node
+# Holds db.key and db.crt, which sign the node's kernel. A development key is
+# made there if there's none.
+NODE_KEYS ?= dist/node-keys
+NODE_TOOLS = $(CONTAINER_TOOL) run --rm $(if $(wildcard /dev/kvm),--device /dev/kvm) \
+	-v "$(CURDIR)/node":/node:ro -v "$(abspath $(NODE_IMAGE))":/image -v "$(abspath $(NODE_KEYS))":/keys crucible-node-tools
+
+.PHONY: node-lint
+node-lint: ## Check the formatting of the node's Rust code, lint it and run its unit tests.
+	$(CONTAINER_TOOL) buildx build --target check node
+
+.PHONY: node-tools
+node-tools:
+	$(CONTAINER_TOOL) buildx build --target tools -t crucible-node-tools --load node
+
+.PHONY: node-image
+node-image: node-tools ## Build the node's signed kernel, root and hash tree into dist/node.
+	mkdir -p "$(NODE_IMAGE)" "$(NODE_KEYS)"
+	$(CONTAINER_TOOL) buildx build --target image -o type=local,dest="$(NODE_IMAGE)" node
+	$(NODE_TOOLS) sh /node/image/sign.sh /image /keys
+
+.PHONY: node-test
+node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (uses KVM if it's there).
+	$(NODE_TOOLS) python3 /node/test/boot.py /image /keys
+
 ##@ Build
 
 .PHONY: build

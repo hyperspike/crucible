@@ -1,0 +1,16 @@
+root:x:0:
+tty:x:5:
+disk:x:6:
+lp:x:7:
+kmem:x:9:
+dialout:x:20:
+cdrom:x:24:
+tape:x:26:
+audio:x:29:
+video:x:44:
+input:x:104:
+render:x:106:
+sgx:x:107:
+clock:x:108:
+kvm:x:109:
+nobody:x:65534:
