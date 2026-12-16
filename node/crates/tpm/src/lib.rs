@@ -13,7 +13,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
-pub use attest::{Attester, Quote};
+pub use attest::{Attester, Encrypted, Quote};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 

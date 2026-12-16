@@ -19,6 +19,8 @@ COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates crates
 
 FROM rust AS check
+RUN apk add --no-cache swtpm
+ENV CRUCIBLE_NEED_SWTPM=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
     cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 
