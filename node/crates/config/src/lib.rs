@@ -29,6 +29,8 @@ pub struct Machine {
     /// The public half of a key the site keeps offline. It opens /var if the
     /// TPM is lost (node/README.md).
     pub recovery_key: Option<String>,
+    /// Servers that the node needs to open /var.
+    pub boot_key: Option<BootKey>,
     /// Which disk to install on. Only the installer reads it.
     #[serde(default)]
     pub install_disk: InstallDisk,
@@ -141,8 +143,33 @@ impl Machine {
         if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
             return Err("recoveryKey isn't what `crucible recovery keygen` prints".into());
         }
+        if let Some(boot_key) = &m.boot_key {
+            if boot_key.servers.is_empty() {
+                return Err("bootKey needs a server".into());
+            }
+            if m.recovery_key.is_none() {
+                return Err("bootKey needs a recoveryKey, or losing the servers would lose /var".into());
+            }
+        }
         Ok(m)
     }
+}
+
+/// Key servers (docs/node-trust.md, "A key from the network"). The node asks
+/// them before it has name servers, so their URLs need IP addresses.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct BootKey {
+    /// Every one of them can open /var on its own.
+    pub servers: Vec<Secrets>,
+    /// False makes the TPM enough again. The servers have to stay until the
+    /// node has started with that once, as it needs them one last time.
+    #[serde(default = "yes")]
+    pub required: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 /// Catches a key that was cut short or is of another kind, so that the
@@ -245,6 +272,23 @@ mod tests {
         assert!(with(secrets, JOIN_TOKEN).is_ok());
         assert!(with(secrets, "abcdef.0123456789abcdef").is_err());
         assert!(with("", JOIN_TOKEN).is_err());
+    }
+
+    #[test]
+    fn a_boot_key_needs_a_server_and_a_way_out() {
+        let parse = |fields: &str| {
+            Machine::parse(&format!(
+                r#"{{"hostname": "n1", "network": {{"interfaces": []}}, "kubeadm": {{"action": "Join", "config": ""}}{fields}}}"#
+            ))
+        };
+        let recovery = format!(r#", "recoveryKey": "crucible-recovery-public-1:{}""#, "A".repeat(1622));
+        let servers = r#""servers": [{"url": "http://10.0.0.5:8081", "key": "AAAA"}]"#;
+        let m = parse(&format!(r#"{recovery}, "bootKey": {{{servers}}}"#)).unwrap();
+        assert!(m.boot_key.unwrap().required);
+        let m = parse(&format!(r#"{recovery}, "bootKey": {{{servers}, "required": false}}"#)).unwrap();
+        assert!(!m.boot_key.unwrap().required);
+        assert!(parse(&format!(r#"{recovery}, "bootKey": {{"servers": []}}"#)).is_err());
+        assert!(parse(&format!(r#", "bootKey": {{{servers}}}"#)).is_err(), "no recovery key");
     }
 
     #[test]
