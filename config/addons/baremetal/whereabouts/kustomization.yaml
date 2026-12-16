@@ -1,0 +1,14 @@
+# Whereabouts, which gives the interfaces Multus adds their addresses.
+# hack/seed-manifests.sh puts upstream's manifests beside this file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ippools.yaml
+  - overlappingrangeipreservations.yaml
+  - nodeslicepools.yaml
+  - upstream.yaml
+images:
+  - name: ghcr.io/k8snetworkplumbingwg/whereabouts
+    newTag: ${WHEREABOUTS_VERSION}
+patches:
+  - path: daemonset.yaml

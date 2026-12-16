@@ -134,8 +134,12 @@ node-image: node-tools ## Build the node's signed kernel, root and hash tree int
 node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (uses KVM if it's there).
 	$(NODE_TOOLS) python3 /node/test/boot.py /image /keys
 
+.PHONY: node-addons
+node-addons: kustomize ## Render Cilium, Multus, Whereabouts and CoreDNS for nodes into dist/node/addons (needs helm and network access).
+	BAREMETAL=1 OUT="$(NODE_IMAGE)/addons" KUSTOMIZE=$(KUSTOMIZE) ./hack/seed-manifests.sh
+
 .PHONY: node-test-cluster
-node-test-cluster: node-image ## Make a Kubernetes cluster of two node VMs (slow without KVM; needs the internet).
+node-test-cluster: node-image node-addons ## Make a Kubernetes cluster of three node VMs (slow without KVM; needs the internet).
 	$(NODE_TOOLS) python3 /node/test/cluster.py /image /keys
 
 ##@ Build

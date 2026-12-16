@@ -61,7 +61,7 @@ another cluster's cloud resources.
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them. `Dockerfile` builds the
   kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM and
-  `test/cluster.py` makes a cluster of two.
+  `test/cluster.py` makes a cluster of three.
   Keep `crates/init` small, with only `libc` and `nix` as dependencies: if
   it exits, the kernel panics. Nothing in it may read from the network.
 - `test/integration/` — a hub and a workload API server (envtest): the
@@ -86,7 +86,8 @@ make test            # envtest + unit tests
 make lint            # golangci-lint
 make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
 make node-test       # build the node image and boot it in a VM (needs Docker)
-make node-test-cluster   # make a cluster of two node VMs and reboot it (slow without KVM)
+make node-addons     # dist/node/addons: the add-ons of self-managed nodes (needs helm, network)
+make node-test-cluster   # make a cluster of three node VMs and reboot it (slow without KVM)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```

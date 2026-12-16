@@ -26,6 +26,7 @@ def intact(vm, disk):
     assert partitions == 4, f"udev named {partitions} partitions, not 4"
     assert not re.search(r"crucible-init: .*(exited|can't|kill)", output), "a service failed"
     vm.ctrl_alt_delete()
+    vm.wait_down()
 
 
 def unsigned(vm, disk):

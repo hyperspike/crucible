@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: multus-daemon-config
+  namespace: kube-system
+data:
+  # multusAutoconfigDir is where Cilium writes, and cniConfigDir where CRI-O
+  # reads. namespaceIsolation keeps a pod to the networks defined in its own
+  # namespace: Cilium's policies don't apply to them.
+  daemon-config.json: |
+    {
+        "chrootDir": "/hostroot",
+        "cniVersion": "0.3.1",
+        "logLevel": "verbose",
+        "logToStderr": true,
+        "binDir": "/var/lib/cni/bin",
+        "cniConfigDir": "/host/etc/cni/net.d",
+        "multusAutoconfigDir": "/host/etc/cni/cilium.d",
+        "multusConfigFile": "auto",
+        "namespaceIsolation": true,
+        "socketDir": "/host/run/multus/"
+    }

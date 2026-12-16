@@ -1,6 +1,7 @@
 # On-prem plan: bare metal with Rook, Cilium and Multus (design)
 
-Status: proposal. Nothing here is built yet.
+Status: being built. Cilium, Multus, Whereabouts and CoreDNS run on the node
+image, in a cluster of VMs (`make node-test-cluster`). Rook isn't there yet.
 
 This is the plan for the first self-managed target: a cluster on bare metal
 that provides its own storage with Rook/Ceph. It builds on
@@ -103,13 +104,20 @@ Whereabouts all use the host's network, so none of them waits for another's
 CNI to start.
 
 ```yaml
-# config/addons/baremetal/cilium.values.yaml (what differs from AWS)
+# config/addons/baremetal/cilium.values.yaml (the part that's about Multus)
 cni:
   confPath: /etc/cni/cilium.d
   binPath: /var/lib/cni/bin
   exclusive: false       # never rename another plugin's config
 devices: node0           # keep Cilium's BPF programs off the storage NIC
 ```
+
+Cilium takes each node's pod range from kubeadm's `podSubnet`
+(`ipam.mode: kubernetes`). Its own default is all of 10.0.0.0/8, which would
+clash with many sites' networks.
+
+`make node-addons` renders the four add-ons. They aren't in the seed image
+until there's a bare metal provider whose seed can apply them.
 
 `devices` needs the same interface name on every node, and so does
 macvlan's `master`. The agent therefore names interfaces by role (`node0`,

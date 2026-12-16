@@ -2,18 +2,20 @@
 
 What a self-managed crucible node runs, bare metal first. The design and its
 milestones are in [docs/self-managed.md](../docs/self-managed.md). This is
-part of milestone 2: nodes form a Kubernetes cluster, but there's no CNI yet,
-so they aren't Ready and only run pods on the host's network.
+milestone 2: nodes form a Kubernetes cluster with Cilium, and Multus gives
+pods a second interface on a storage network.
 
 ```sh
 make node-lint    # rustfmt, clippy, unit tests
 make node-image   # dist/node: the signed kernel, root and hash tree
 make node-test    # boot them in a UEFI VM with Secure Boot on
-make node-test-cluster  # make a cluster of two VMs, and reboot it
+make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts and CoreDNS
+make node-test-cluster  # make a cluster of three VMs, and reboot it
 ```
 
-They need only Docker, and the cluster test the internet, for Kubernetes'
-images. Without `/dev/kvm` the VM is emulated, which is
+They need only Docker, except that rendering the add-ons also needs Go and
+Helm. The cluster test needs the internet, for its images, and about 6 GiB
+of memory. Without `/dev/kvm` the VM is emulated, which is
 slow but works, on an Apple Silicon Mac too. The first build compiles a
 kernel; after that a change to the Rust code only relinks it.
 
@@ -31,9 +33,10 @@ kernel; after that a change to the Rust code only relinks it.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
-- `test/cluster.py` — checks that two VMs form a cluster, that nothing but
-  the missing CNI keeps the nodes from being Ready, and that the same cluster
-  comes back after both reboot.
+- `test/cluster.py` — checks that three VMs form a cluster, that pods on
+  different nodes reach each other over Cilium and over a macvlan interface,
+  that a pod in another namespace can't have that interface, and that all of
+  it comes back after every node reboots at once.
 
 ## The machine config
 
