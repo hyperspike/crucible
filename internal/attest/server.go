@@ -27,12 +27,18 @@ import (
 	"slices"
 	"sync"
 	"time"
+
+	"hyperspike.io/crucible/api/v1alpha1"
 )
 
 const (
-	// BeginPath and FinishPath are the two requests of an exchange.
+	// BeginPath and FinishPath are the two requests of a node that attests.
 	BeginPath  = "/v1/attest/begin"
 	FinishPath = "/v1/attest/finish"
+	// AnnounceBeginPath and AnnounceFinishPath are those of a machine that
+	// isn't a node yet.
+	AnnounceBeginPath  = "/v1/machines/begin"
+	AnnounceFinishPath = "/v1/machines/finish"
 
 	quoteLabel  = "crucible attest v1 quote\n"
 	answerInfo  = "crucible attest v1 answer"
@@ -54,15 +60,26 @@ type Secrets struct {
 // ErrNotAccepted means a machine isn't one of the site's.
 var ErrNotAccepted = errors.New("the machine isn't accepted")
 
-// Machines knows which machines are the site's. A machine is named by the
-// SHA-256 of its TPM's endorsement key, in lower-case hex.
-//
-// Anyone can make a key in software and name a machine after it. So whoever
-// accepts a machine has to make sure that the key is in a TPM, by its maker's
-// certificate or by having seen the machine.
+// Identity is a machine, as its TPM has it.
+type Identity struct {
+	// ID is the SHA-256 of the TPM's endorsement key, in lower-case hex.
+	ID string
+	// Certificate says whether a maker vouches that the key is in a TPM.
+	// Anyone can make a key in software and name a machine after it.
+	Certificate v1alpha1.TPMCertificate
+	// Issuer of the certificate, if it's Verified.
+	Issuer string
+}
+
+// Machines knows which machines are the site's.
 type Machines interface {
+	// Announce records a machine that may not be accepted yet.
+	Announce(ctx context.Context, machine Identity, facts Facts) error
+	// Accepted returns nil for an accepted machine, or ErrNotAccepted.
+	Accepted(ctx context.Context, machine Identity) error
 	// Secrets returns what an accepted machine may have, or ErrNotAccepted.
-	Secrets(ctx context.Context, machine string) (*Secrets, error)
+	// It's asked only once the machine has attested.
+	Secrets(ctx context.Context, machine Identity) (*Secrets, error)
 }
 
 // Server answers nodes that attest.
@@ -70,6 +87,7 @@ type Server struct {
 	machines Machines
 	key      crypto.Signer
 	policy   Policy
+	makers   *Makers
 	log      *slog.Logger
 	now      func() time.Time
 
@@ -77,8 +95,17 @@ type Server struct {
 	sessions map[string]*session
 }
 
+// purpose keeps a session for one kind of exchange out of the other.
+type purpose bool
+
+const (
+	attesting  purpose = false
+	announcing purpose = true
+)
+
 type session struct {
-	machine string
+	purpose purpose
+	machine Identity
 	ak      *ecdsa.PublicKey
 	secret  []byte
 	// The first request and its answer, as they were sent.
@@ -87,8 +114,9 @@ type session struct {
 }
 
 // New makes a server that signs its answers with a P-256 key, whose public
-// half is in the machine configs.
-func New(machines Machines, key crypto.Signer, policy Policy, log *slog.Logger) (*Server, error) {
+// half is in the machine configs. Without makers, no TPM's certificate is
+// Verified.
+func New(machines Machines, key crypto.Signer, policy Policy, makers *Makers, log *slog.Logger) (*Server, error) {
 	if public, ok := key.Public().(*ecdsa.PublicKey); !ok || public.Curve != elliptic.P256() {
 		return nil, errors.New("the server's key isn't an ECDSA P-256 key")
 	}
@@ -96,7 +124,8 @@ func New(machines Machines, key crypto.Signer, policy Policy, log *slog.Logger) 
 		return nil, err
 	}
 	return &Server{
-		machines: machines, key: key, policy: policy, log: log, now: time.Now, sessions: map[string]*session{},
+		machines: machines, key: key, policy: policy, makers: makers, log: log,
+		now: time.Now, sessions: map[string]*session{},
 	}, nil
 }
 
@@ -106,9 +135,11 @@ func (s *Server) PublicKey() (string, error) {
 	return base64.StdEncoding.EncodeToString(der), err
 }
 
-// Register adds the server's two endpoints to a mux.
+// Register adds the server's endpoints to a mux.
 func (s *Server) Register(mux *http.ServeMux) {
-	mux.HandleFunc("POST "+BeginPath, s.handle(maxBegin, s.begin))
+	mux.HandleFunc("POST "+BeginPath, s.handle(maxBegin, s.begin(attesting)))
+	mux.HandleFunc("POST "+AnnounceBeginPath, s.handle(maxBegin, s.begin(announcing)))
+	mux.HandleFunc("POST "+AnnounceFinishPath, s.handle(maxBegin, s.announce))
 	mux.HandleFunc("POST "+FinishPath, s.handle(maxFinish, s.finish))
 }
 
@@ -145,33 +176,42 @@ type beginAnswer struct {
 	Secret     []byte `json:"secret"`
 }
 
-func (s *Server) begin(ctx context.Context, body []byte) (string, []byte, error) {
-	var req beginRequest
-	if err := decode(body, &req); err != nil {
-		return "", nil, err
+func (s *Server) begin(purpose purpose) func(context.Context, []byte) (string, []byte, error) {
+	return func(ctx context.Context, body []byte) (string, []byte, error) {
+		var req beginRequest
+		if err := decode(body, &req); err != nil {
+			return "", nil, err
+		}
+		digest := sha256.Sum256(req.EndorsementKey)
+		machine := Identity{ID: hex.EncodeToString(digest[:])}
+		var unverified error
+		machine.Certificate, machine.Issuer, unverified = s.makers.check(req.EndorsementKey, req.EndorsementCertificate)
+		if unverified != nil {
+			s.log.Warn("a TPM's certificate isn't verified", "machine", machine.ID, "error", unverified)
+		}
+		if purpose == attesting {
+			if err := s.machines.Accepted(ctx, machine); err != nil {
+				return machine.ID, nil, err
+			}
+		}
+		ak, name, err := attestationKey(req.AttestationKey)
+		if err != nil {
+			return machine.ID, nil, fmt.Errorf("attestation key: %w", err)
+		}
+		secret := make([]byte, 32)
+		_, _ = rand.Read(secret) // never fails
+		credential, encrypted, err := makeCredential(req.EndorsementKey, name, secret)
+		if err != nil {
+			return machine.ID, nil, fmt.Errorf("endorsement key: %w", err)
+		}
+		session := &session{purpose: purpose, machine: machine, ak: ak, secret: secret, begin: body}
+		token := rand.Text()
+		session.answer, err = json.Marshal(beginAnswer{Session: token, Credential: credential, Secret: encrypted})
+		if err != nil {
+			return machine.ID, nil, err
+		}
+		return machine.ID, session.answer, s.open(token, session)
 	}
-	id := sha256.Sum256(req.EndorsementKey)
-	machine := hex.EncodeToString(id[:])
-	if _, err := s.machines.Secrets(ctx, machine); err != nil {
-		return machine, nil, err
-	}
-	ak, name, err := attestationKey(req.AttestationKey)
-	if err != nil {
-		return machine, nil, fmt.Errorf("attestation key: %w", err)
-	}
-	secret := make([]byte, 32)
-	_, _ = rand.Read(secret) // never fails
-	credential, encrypted, err := makeCredential(req.EndorsementKey, name, secret)
-	if err != nil {
-		return machine, nil, fmt.Errorf("endorsement key: %w", err)
-	}
-	session := &session{machine: machine, ak: ak, secret: secret, begin: body}
-	token := rand.Text()
-	session.answer, err = json.Marshal(beginAnswer{Session: token, Credential: credential, Secret: encrypted})
-	if err != nil {
-		return machine, nil, err
-	}
-	return machine, session.answer, s.open(token, session)
 }
 
 func (s *Server) open(token string, new *session) error {
@@ -192,12 +232,12 @@ func (s *Server) open(token string, new *session) error {
 }
 
 // take ends a session, so it's good for one attempt.
-func (s *Server) take(token string) (*session, error) {
+func (s *Server) take(token string, purpose purpose) (*session, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	session, ok := s.sessions[token]
 	delete(s.sessions, token)
-	if !ok || s.now().After(session.expires) {
+	if !ok || session.purpose != purpose || s.now().After(session.expires) {
 		return nil, errors.New("there's no such session, or it has ended")
 	}
 	return session, nil
@@ -221,28 +261,28 @@ func (s *Server) finish(ctx context.Context, body []byte) (string, []byte, error
 	if err := decode(body, &req); err != nil {
 		return "", nil, err
 	}
-	session, err := s.take(req.Session)
+	session, err := s.take(req.Session, attesting)
 	if err != nil {
 		return "", nil, err
 	}
 	fresh := sha256.Sum256(append([]byte(quoteLabel), session.secret...))
 	if err := checkQuote(session.ak, req.Quote, req.Signature, fresh[:], req.PCRs); err != nil {
-		return session.machine, nil, fmt.Errorf("quote: %w", err)
+		return session.machine.ID, nil, fmt.Errorf("quote: %w", err)
 	}
 	if err := s.policy.check(req.PCRs, req.EventLog); err != nil {
-		return session.machine, nil, fmt.Errorf("what it booted: %w", err)
+		return session.machine.ID, nil, fmt.Errorf("what it booted: %w", err)
 	}
 	// Asked again, because it may have been dropped in the meantime.
 	secrets, err := s.machines.Secrets(ctx, session.machine)
 	if err != nil {
-		return session.machine, nil, err
+		return session.machine.ID, nil, err
 	}
 	plain, err := json.Marshal(secrets)
 	if err != nil {
-		return session.machine, nil, err
+		return session.machine.ID, nil, err
 	}
 	answer, err := s.seal(plain, session, body)
-	return session.machine, answer, err
+	return session.machine.ID, answer, err
 }
 
 // seal encrypts the secrets so that only the TPM that recovered the session's

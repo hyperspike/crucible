@@ -6,9 +6,8 @@
 //!
 //! The root and the kernel are checked against the installer's own signed
 //! command line, and the machine config against the site's signature
-//! (crates/trust). The disk isn't touched before they are. The machine doesn't
-//! prove yet which one it is, so whoever asks for its config gets it
-//! (docs/self-managed.md, "Machine identity").
+//! (crates/trust). The disk isn't touched before they are. The config has no
+//! secrets in it, so whoever asks for it gets it.
 
 mod boot;
 mod dhcp;
@@ -69,6 +68,14 @@ fn run() -> Result<()> {
     let mut tpm = Tpm::open()?;
     let id = crucible_trust::machine_id(&mut tpm)?;
     log(&format!("this is machine {id}"));
+    // A machine nobody knows has no config yet, so this comes first. One that
+    // has a config can be installed without, if the server takes no
+    // announcements.
+    let macs = crucible_net::bring_up()?.iter().map(mac).collect();
+    match crucible_attest::announce(&server.base, &mut tpm, &crucible_attest::Facts::new(macs), log) {
+        Ok(()) => log("announced this machine to the site"),
+        Err(e) => log(&format!("can't announce this machine: {e}")),
+    }
     let config = server.get_small(&format!("machines/{id}.json"), 1 << 20)?;
     // Not recorded in the TPM: the node does that once the config is in place.
     // If the power went before that, a node that's kept would refuse its own.
@@ -123,7 +130,7 @@ impl Server {
                         continue;
                     }
                 };
-                let mac = nic.mac.map(|b| format!("{b:02x}")).join(":");
+                let mac = mac(&nic);
                 log(&format!("{} ({mac}) is {}/{}, boot server {}", nic.name, lease.address, lease.prefix, lease.url));
                 return Self::new(nic.name, mac, &lease);
             }
@@ -169,6 +176,10 @@ impl Server {
         }
         Ok(out)
     }
+}
+
+fn mac(nic: &crucible_net::Nic) -> String {
+    nic.mac.map(|b| format!("{b:02x}")).join(":")
 }
 
 /// The server's root, from where it serves this installer.

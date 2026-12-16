@@ -56,7 +56,8 @@ def sized(data):
 class CrucibleServer:
     """`crucible netboot`, which also checks the firmware's event log."""
 
-    def __init__(self, program, images, keys, site, interface="eth0", address="127.0.0.1", port=18080):
+    def __init__(self, program, images, keys, site, interface="eth0", address="127.0.0.1", port=18080,
+                 makers=None):
         self.port, self.work = port, Path(tempfile.mkdtemp())
         self.secrets = self.work / "secrets"
         self.secrets.mkdir()
@@ -70,7 +71,7 @@ class CrucibleServer:
         self.process = subprocess.Popen(
             [program, "netboot", "--interface", interface, "--address", f"{address}:{port}", "--images", images,
              "--machines", self.work, "--secrets", self.secrets, "--secrets-key", key, "--site-key", public,
-             "--kernel-certificate", keys / "db.crt"], stderr=open(self.log, "wb"))
+             "--kernel-certificate", keys / "db.crt", *(["--tpm-makers", makers] if makers else [])], stderr=open(self.log, "wb"))
         for _ in range(100):
             if "serving network boots" in self.log.read_text():
                 return

@@ -24,7 +24,9 @@ another cluster's cloud resources.
 - `api/v1alpha1/` — CRD types. `ProviderConfig` (cluster-scoped), the managed
   kinds `Network`, `Cluster`, `NodePool`, `Identity` (they share
   `ManagedSpec`/`ManagedStatus` in `common_types.go`, and implement
-  `Managed` in `managed.go`), and the hub-only `Seed`.
+  `Managed` in `managed.go`), the hub-only `Seed`, and `Machine`, the bare
+  metal inventory, which the boot server writes (`internal/attest/cluster.go`)
+  and which has no controller.
 - `pkg/provider/` — the `Provider` and `ExternalClient` interfaces every
   cloud implements, the registry, and `Ensure` (Observe, then Create or
   Update). `fake/` is an in-memory cloud for tests and dry runs. Real clouds

@@ -6,6 +6,7 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+crucible-attest.workspace = true
 crucible-config.workspace = true
 crucible-net.workspace = true
 crucible-tpm.workspace = true

@@ -15,11 +15,26 @@ var machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 // Dir is a directory with the secrets of each accepted machine, in
 // <machine ID>.json. They're read each time, so a token can be replaced while
-// the server runs. It stands in for the Machine kind.
+// the server runs. It's for a site's first cluster, which has nowhere to keep
+// Machines yet. Whoever adds a file vouches for the machine, whatever its
+// TPM's certificate says.
 type Dir string
 
+// Announce implements Machines. The server logs it, and nobody else asks.
+func (Dir) Announce(context.Context, Identity, Facts) error { return nil }
+
+// Accepted implements Machines.
+func (d Dir) Accepted(_ context.Context, machine Identity) error {
+	_, err := d.read(machine.ID)
+	return err
+}
+
 // Secrets implements Machines.
-func (d Dir) Secrets(_ context.Context, machine string) (*Secrets, error) {
+func (d Dir) Secrets(_ context.Context, machine Identity) (*Secrets, error) {
+	return d.read(machine.ID)
+}
+
+func (d Dir) read(machine string) (*Secrets, error) {
 	if !machineID.MatchString(machine) {
 		return nil, ErrNotAccepted
 	}

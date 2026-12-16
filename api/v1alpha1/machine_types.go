@@ -1,0 +1,120 @@
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+)
+
+// TPMCertificate says what is known of a machine's TPM from its maker's
+// certificate.
+// +kubebuilder:validation:Enum=Verified;Unverified;Missing
+type TPMCertificate string
+
+const (
+	// TPMVerified: a maker the site trusts certified the TPM's key.
+	TPMVerified TPMCertificate = "Verified"
+	// TPMUnverified: there is a certificate, but it isn't for this key, or
+	// not from a maker the site trusts.
+	TPMUnverified TPMCertificate = "Unverified"
+	// TPMMissing: the TPM has no certificate, as in most virtual machines.
+	TPMMissing TPMCertificate = "Missing"
+)
+
+// MachineSpec is what the site decided about a machine.
+type MachineSpec struct {
+	// accepted makes the machine one of the site's: once its TPM has proved
+	// what it booted, it gets a token to join this cluster with. Check that
+	// the machine is yours first, by its serial number for example.
+	// +optional
+	Accepted bool `json:"accepted,omitempty"`
+
+	// acceptWithoutCertificate accepts the machine even though its TPM's
+	// certificate isn't Verified. A program can then pretend to be a TPM, and
+	// to have booted whatever it likes, so set it only for a machine whose ID
+	// you got from the machine itself.
+	// +optional
+	AcceptWithoutCertificate bool `json:"acceptWithoutCertificate,omitempty"`
+}
+
+// MachineStatus is what the machine said of itself. Only what's in certificate
+// and certificateIssuer is proved: the rest is the word of the software that
+// ran on it.
+type MachineStatus struct {
+	// certificate says whether a maker vouches for the machine's TPM.
+	// +optional
+	Certificate TPMCertificate `json:"certificate,omitempty"`
+
+	// certificateIssuer is who issued the TPM's certificate, if it's Verified.
+	// +optional
+	CertificateIssuer string `json:"certificateIssuer,omitempty"`
+
+	// manufacturer of the machine, as its firmware has it.
+	// +optional
+	Manufacturer string `json:"manufacturer,omitempty"`
+
+	// model of the machine, as its firmware has it.
+	// +optional
+	Model string `json:"model,omitempty"`
+
+	// serial number of the machine, as its firmware has it.
+	// +optional
+	Serial string `json:"serial,omitempty"`
+
+	// macs are the addresses of the machine's network cards.
+	// +listType=atomic
+	// +optional
+	MACs []string `json:"macs,omitempty"`
+
+	// lastAnnounced is when the machine last booted the installer.
+	// +optional
+	LastAnnounced *metav1.Time `json:"lastAnnounced,omitempty"`
+
+	// lastAttested is when the machine last got a token to join with.
+	// +optional
+	LastAttested *metav1.Time `json:"lastAttested,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[0-9a-f]{64}$')",message="a Machine's name is its ID, the SHA-256 of its TPM's endorsement key in lower-case hex"
+// +kubebuilder:printcolumn:name="Accepted",type=boolean,JSONPath=`.spec.accepted`
+// +kubebuilder:printcolumn:name="TPM",type=string,JSONPath=`.status.certificate`
+// +kubebuilder:printcolumn:name="Model",type=string,JSONPath=`.status.model`
+// +kubebuilder:printcolumn:name="Serial",type=string,JSONPath=`.status.serial`
+// +kubebuilder:printcolumn:name="Attested",type=date,JSONPath=`.status.lastAttested`
+
+// Machine is a bare metal machine at the cluster's site. The boot server makes
+// one for each machine that boots the installer, named after its TPM, and the
+// machine gets nothing until someone accepts it. Deleting a Machine, or no
+// longer accepting it, doesn't remove a node that has already joined.
+type Machine struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// metadata is a standard object metadata
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// spec is what the site decided about the machine
+	// +optional
+	Spec MachineSpec `json:"spec,omitzero"`
+
+	// status is what the machine said of itself
+	// +optional
+	Status MachineStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// MachineList contains a list of Machine
+type MachineList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []Machine `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(func(s *runtime.Scheme) error {
+		s.AddKnownTypes(SchemeGroupVersion, &Machine{}, &MachineList{})
+		return nil
+	})
+}
