@@ -5,14 +5,15 @@
 //! it didn't.
 //!
 //! The root and the kernel are checked against the installer's own signed
-//! command line, and the disk isn't touched before they are. Nothing checks
-//! the disk rule and the machine config yet: they will be signed with the
-//! site's key, and the machine will prove who it is first
+//! command line, and the machine config against the site's signature
+//! (crates/trust). The disk isn't touched before they are. The machine doesn't
+//! prove yet which one it is, so whoever asks for its config gets it
 //! (docs/self-managed.md, "Machine identity").
 
 mod boot;
 mod dhcp;
 mod disk;
+mod fat;
 mod kernel;
 mod layout;
 mod release;
@@ -26,8 +27,10 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crucible_config::{Cidr, Interface, Network};
+use crucible_config::{Cidr, Interface, Machine, Network};
+use crucible_tpm::{Tpm, VAR_KEY};
 use dhcp::Lease;
+use disk::Holds;
 use layout::{Contents, Target};
 use release::Release;
 
@@ -63,29 +66,39 @@ fn run() -> Result<()> {
     kernel::check(&kernel, &release.kernel)?;
     log("fetched and checked the release");
 
-    let rule = serde_json::from_slice(&server.get_small(&server.machine("disk.json"), 1 << 16)?)
-        .map_err(|e| format!("disk.json: {e}"))?;
+    let mut tpm = Tpm::open()?;
+    let id = crucible_trust::machine_id(&mut tpm)?;
+    log(&format!("this is machine {id}"));
+    let config = server.get_small(&format!("machines/{id}.json"), 1 << 20)?;
+    // Not recorded in the TPM: the node does that once the config is in place.
+    // If the power went before that, a node that's kept would refuse its own.
+    let json = crucible_trust::verify(&config, &mut tpm).map_err(|e| format!("refusing the machine config: {e}"))?;
+    let machine = Machine::parse(&json).map_err(|e| format!("the machine config isn't valid: {e}"))?;
+
     // Every disk has had the download's time to appear by now.
     let disks = disk::find()?;
-    let disk = disk::pick(&disks, &rule)?;
+    let disk = disk::pick(&disks, &machine.install_disk)?;
+    // The node never makes a second /var, so don't give it a disk that has
+    // none.
+    if disk.holds == Holds::Nothing && tpm.load(VAR_KEY)?.is_some() {
+        return Err("this machine's TPM has the key of a node's /var, but no disk has that node; to start over, \
+                    clear the TPM in the firmware's setup"
+            .into());
+    }
     let mut block = 0;
     // SAFETY: the file is open for the call, and block is the int it fills.
     unsafe { block_size(File::open(&disk.path)?.as_raw_fd(), &mut block)? };
     let mut target = Target::open(&disk.path, disk.size, u32::try_from(block)?, disk.holds)?;
-    // The config is only opaque bytes here. The node reads it.
-    let config = match target.needs_config()? {
-        true => Some(server.get_small(&server.machine("machine.json"), 1 << 20)?),
-        false => None,
-    };
     log(&format!(
-        "{} on {} ({} {})",
-        if config.is_some() { "installing" } else { "reinstalling, and keeping /var," },
+        "installing {} on {} ({} {}){}",
+        machine.hostname,
         disk.path.display(),
         disk.model,
-        disk.serial
+        disk.serial,
+        if target.has_var()? { ", keeping its /var" } else { "" }
     ));
     let root = &mut BufReader::new(File::open(ROOT)?);
-    let esp = target.install(&release, Contents { root, tree: &tree, kernel: &kernel, config: config.as_deref() })?;
+    let esp = target.install(&release, Contents { root, tree: &tree, kernel: &kernel, config: &config })?;
     boot::set(&esp)?;
     log("installed");
     Ok(())
@@ -94,7 +107,6 @@ fn run() -> Result<()> {
 /// The boot server, on the network it was found on.
 struct Server {
     base: String,
-    mac: String,
     agent: ureq::Agent,
 }
 
@@ -124,7 +136,7 @@ impl Server {
         let base = base(&lease.url)?.to_string();
         let interface = Interface {
             name,
-            mac: mac.clone(),
+            mac,
             addresses: vec![Cidr { address: IpAddr::V4(lease.address), prefix: lease.prefix }],
             gateway: lease.gateway.map(IpAddr::V4),
             mtu: None,
@@ -137,11 +149,7 @@ impl Server {
             .max_redirects(0)
             .build()
             .into();
-        Ok(Self { base, mac, agent })
-    }
-
-    fn machine(&self, file: &str) -> String {
-        format!("machines/{}/{file}", self.mac)
+        Ok(Self { base, agent })
     }
 
     fn get(&self, path: &str) -> Result<impl Read + use<>> {

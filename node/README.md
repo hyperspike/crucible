@@ -55,8 +55,8 @@ kernel; after that a change to the Rust code only relinks it.
   ignores an initramfs handed over with it. The crate is PID 1 of a test
   kernel, and never in the image.
 - `test/install.py` — checks that a blank machine becomes a node over the
-  network, that a reinstall keeps `/var`, and that a server with an altered
-  root changes nothing on a blank disk, an installed one or one with data.
+  network, that a reinstall keeps `/var` and takes a newer config, and that an
+  altered root, another site's config or a planted one changes nothing.
 - `test/cluster.py` — checks that three VMs form a cluster, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
@@ -69,8 +69,8 @@ The agent waits for `/var/lib/crucible/machine.json`;
 each role. It holds a private key and a token, so it's readable only by root.
 
 An installer leaves it at `crucible/machine.json` on the EFI system
-partition. The node moves it to `/var` when it makes `/var`, and never reads
-it from there again. Until then it isn't encrypted, which is why
+partition. The node moves it to `/var` the next time it boots, beside the one
+it has if this was a reinstall. Until then it isn't encrypted, which is why
 [the design](../docs/self-managed.md) takes the secrets out of it.
 
 The config is signed, and the agent checks it at every boot:
@@ -117,30 +117,34 @@ the same network. The site's own DHCP server keeps giving out the addresses.
 sudo crucible netboot --interface eth0 --images dist/node --machines machines/
 ```
 
-`machines/` has a directory for each machine, named by the MAC address of the
-card it boots from, such as `machines/52:54:00:09:00:01/`:
+`machines/` has each machine's signed [config](#the-machine-config), named
+`<machine ID>.json`. A machine you don't know yet asks for one that isn't
+there, and the server logs its ID. `installDisk` in the config says which disk
+to use. Every field is optional:
 
-- `disk.json` says which disk to install on: `{"minSize": 400000000000,
-  "model": "SAMSUNG*", "serial": "S4EVNX0"}`. Every field is optional.
-- `machine.json` is the [machine config](#the-machine-config).
+```json
+{"installDisk": {"minSize": 400000000000, "model": "SAMSUNG*", "serial": "S4EVNX0"}}
+```
 
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release
-or nothing. Only then does it write to the disk:
+or nothing. It refuses a machine config the node would refuse. Only then does it write to the disk:
 
 - **An empty disk** gets the node, if it's the only one that matches. If two
   do, the installer refuses.
-- **A disk with a node on it** is reinstalled. `/var` is kept, and the machine
-  config on it.
-- **Any other disk** is never written to, whatever `disk.json` says. Wipe it
+- **A disk with a node on it** is reinstalled, and `/var` is kept. The node
+  checks the machine config again before it replaces the one it has.
+- **Any other disk** is never written to, whatever `installDisk` says. Wipe it
   first to use it.
 
 If it fails, it says why on the console, reboots and tries again.
 
-**It isn't safe on a network you don't trust yet.** The server believes any
-MAC address, and the installer believes any `disk.json` and `machine.json`.
-Both are sent unencrypted, and a machine config still holds a token. Attested
-machines and signed configs come next
+A machine whose TPM has the key of a `/var` that isn't there is refused.
+
+**Don't serve secrets with it yet.** Configs are signed but not encrypted, and
+anyone who knows a machine's ID can fetch its config, which still holds a
+token. A machine that has no site yet also takes the first config signed by
+anyone. Attestation closes the first
 ([design](../docs/self-managed.md#machine-identity)). There is also no
 fallback for firmware without HTTP Boot.
 

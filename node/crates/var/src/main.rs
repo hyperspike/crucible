@@ -35,6 +35,8 @@ const MARK: &[u8] = b"crucible-var 1\n";
 /// and where it ends up.
 const SEED: &str = "crucible/machine.json";
 const CONFIG: &str = "lib/crucible/machine.json";
+/// Where it goes if /var has one already, for the agent to check first.
+const NEWER: &str = "lib/crucible/machine.json.new";
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -62,6 +64,10 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
         (Some(key), true) => {
             let device = map(var, &key)?;
             log("opened /var with the TPM's key");
+            // A node with a /var starts without this too.
+            if let Err(e) = take_newer(&device, esp) {
+                log(&format!("couldn't take the machine config of a reinstall: {e}"));
+            }
             Ok(device)
         }
         (None, true) => Err("it's encrypted, and this machine's TPM has no key for it".into()),
@@ -140,27 +146,53 @@ fn make(device: &Path, esp: &Path) -> Result<()> {
     if !out.status.success() {
         return Err(format!("mkfs.ext4: {}", String::from_utf8_lossy(&out.stderr).trim()).into());
     }
-    let config = with_mounted(esp, "vfat", MsFlags::MS_RDONLY, |esp| match fs::read(esp.join(SEED)) {
-        Ok(config) => Ok(Some(config)),
+    let Some(config) = read_seed(esp)? else { return Ok(()) };
+    with_mounted(device, "ext4", MsFlags::empty(), |var| write_config(&var.join(CONFIG), &config))
+}
+
+/// Moves the machine config a reinstall left to /var, beside the one the node
+/// has. The agent takes it only if the site signed it, so a planted one
+/// changes nothing.
+fn take_newer(device: &Path, esp: &Path) -> Result<()> {
+    let Some(config) = read_seed(esp)? else { return Ok(()) };
+    with_mounted(device, "ext4", MsFlags::empty(), |var| write_config(&var.join(NEWER), &config))?;
+    wipe_seed(esp)?;
+    log("moved a reinstall's machine config to /var");
+    Ok(())
+}
+
+fn read_seed(esp: &Path) -> Result<Option<Secret>> {
+    with_mounted(esp, "vfat", MsFlags::MS_RDONLY, |esp| match fs::read(esp.join(SEED)) {
+        Ok(config) => Ok(Some(Secret(config))),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(format!("read {SEED}: {e}").into()),
-    })?;
-    with_mounted(device, "ext4", MsFlags::empty(), |var| {
-        let Some(mut config) = config else { return Ok(()) };
-        use std::os::unix::fs::OpenOptionsExt;
-        let path = var.join(CONFIG);
-        fs::create_dir_all(path.parent().ok_or("no directory")?)?;
-        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?;
-        f.write_all(&config)?;
-        f.sync_all()?;
-        wipe(&mut config);
-        Ok(())
     })
+}
+
+/// Writes a machine config whole or not at all.
+fn write_config(path: &Path, config: &Secret) -> Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let directory = path.parent().ok_or("no directory")?;
+    fs::create_dir_all(directory)?;
+    let temporary = path.with_extension("part");
+    let _ = fs::remove_file(&temporary);
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&temporary)?;
+    f.write_all(&config.0)?;
+    f.sync_all()?;
+    fs::rename(&temporary, path)?;
+    Ok(File::open(directory)?.sync_all()?)
 }
 
 /// Removes what the installer left, then marks /var as finished. Until then
 /// both are tried again at the next boot.
 fn finish(var: &Path, esp: &Path) -> Result<()> {
+    wipe_seed(esp)?;
+    let mut f = OpenOptions::new().write(true).open(var)?;
+    f.write_all(MARK)?;
+    Ok(f.sync_all()?)
+}
+
+fn wipe_seed(esp: &Path) -> Result<()> {
     with_mounted(esp, "vfat", MsFlags::empty(), |esp| {
         let path = esp.join(SEED);
         match OpenOptions::new().write(true).open(&path) {
@@ -175,10 +207,7 @@ fn finish(var: &Path, esp: &Path) -> Result<()> {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(format!("{SEED}: {e}").into()),
         }
-    })?;
-    let mut f = OpenOptions::new().write(true).open(var)?;
-    f.write_all(MARK)?;
-    Ok(f.sync_all()?)
+    })
 }
 
 /// Mounts a device for as long as the action takes.

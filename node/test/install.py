@@ -22,15 +22,13 @@ import threading
 import time
 from pathlib import Path
 
-from vm import PANIC, VM, firmware_variables
+from vm import PANIC, VM, Site, firmware_variables, machine_id
 
 MIB = 1 << 20
 MAC = "52:54:00:09:00:01"
 SITE, BOOT, NODE = "10.9.0.1", "10.9.0.2", "10.9.0.50"
-SECRET = "abcdef.thisisnotarealtoken"
 INSTALLED = r"crucible-installer: installed"
 REFUSED = r"crucible-installer: not installed: .*"
-CONFIGURED = r"crucible-agent: blank1 is configured"
 
 
 def sh(*command):
@@ -60,13 +58,21 @@ class BootServer:
     def __init__(self, program, images, machines):
         self.process = subprocess.Popen([program, "netboot", "--interface", "br0", "--address", f"{BOOT}:80",
                                          "--images", images, "--machines", machines])
+        for _ in range(100):
+            with socket.socket() as s:
+                if s.connect_ex((BOOT, 80)) == 0:
+                    return
+            assert self.process.poll() is None, "the boot server didn't start"
+            time.sleep(0.1)
+        raise AssertionError("the boot server doesn't answer")
 
     def __enter__(self):
         return self
 
-    def __exit__(self, *_):
+    def __exit__(self, failure, *_):
         self.process.terminate()
-        assert self.process.wait(10) == 0, "the boot server failed"
+        code = self.process.wait(10)
+        assert failure or code == 0, f"the boot server ended with {code}"
 
 
 class Machine:
@@ -82,26 +88,36 @@ class Machine:
         with open(self.data, "r+b") as f:
             f.write(b"bluestore block device\n")
         firmware_variables(keys, self.variables)
+        self.id = machine_id(work / "tpm")
+
+    def replace_disk(self):
+        self.disk.unlink()
+        with open(self.disk, "wb") as f:
+            f.truncate(2048 * MIB)
 
     def boot(self, network):
         # A one-time network boot, as a BMC asks for.
         first = ",bootindex=1" if network else ""
+        (self.work / "qmp").unlink(missing_ok=True)
         return VM(self.work, self.disk, self.variables, memory=2048, nic=[
             "-netdev", "tap,id=n,ifname=t0,script=no,downscript=no",
             "-device", f"virtio-net-pci,netdev=n,mac={MAC}{first}",
             "-object", "rng-random,id=r,filename=/dev/urandom", "-device", "virtio-rng-pci,rng=r",
+            # Only HTTP Boot is served, and waiting for PXE takes minutes.
+            "-fw_cfg", "name=opt/org.tianocore/IPv4PXESupport,string=n",
+            "-fw_cfg", "name=opt/org.tianocore/IPv6PXESupport,string=n",
             "-drive", f"if=none,id=data,format=raw,file={self.data}",
             "-device", "virtio-blk-pci,drive=data,serial=DATA",
         ])
 
-    def run(self, network, check):
+    def run(self, name, network, check):
         vm = self.boot(network)
         start = time.monotonic()
         try:
             check(vm)
-            print(f"PASS {check.__name__} ({time.monotonic() - start:.0f}s)", flush=True)
+            print(f"PASS {name} ({time.monotonic() - start:.0f}s)", flush=True)
         except Exception:
-            print(f"FAIL {check.__name__}\n--- console ---\n{vm.output()[-12000:]}", flush=True)
+            print(f"FAIL {name}\n--- console ---\n{vm.output()[-12000:]}", flush=True)
             raise
         finally:
             vm.stop()
@@ -124,16 +140,33 @@ def installs(vm):
     vm.process.wait(60)
 
 
-def refuses(vm):
-    assert vm.wait(INSTALLED, REFUSED, timeout=900) == REFUSED, "it installed"
+def refuses(why):
+    def check(vm):
+        assert vm.wait(INSTALLED, REFUSED, timeout=900) == REFUSED, "it installed"
+        assert why in vm.output(), f"it never said {why!r}"
+    return check
 
 
-def starts(vm):
-    assert vm.wait(CONFIGURED, PANIC) == CONFIGURED, "it panicked"
-    # From the installer's boot entry, not the firmware's fallback path.
-    assert re.search(r'BdsDxe: starting Boot\d+ "crucible"', vm.output()), "not from the crucible boot entry"
-    vm.ctrl_alt_delete()
-    vm.wait_down()
+def starts(hostname, *says):
+    def check(vm):
+        configured = rf"crucible-agent: {hostname} is configured"
+        assert vm.wait(configured, r"crucible-agent: \S+ is configured", PANIC) == configured, "it isn't " + hostname
+        for line in says:
+            assert line in vm.output(), f"it never said {line!r}"
+        # From the installer's boot entry, not the firmware's fallback path.
+        assert re.search(r'BdsDxe: starting Boot\w+ "crucible"', vm.output()), "not from the crucible boot entry"
+        vm.ctrl_alt_delete()
+        vm.wait_down()
+    return check
+
+
+def config(hostname):
+    return {
+        "hostname": hostname,
+        "installDisk": {"minSize": 1 << 30},
+        "network": {"interfaces": [{"name": "node0", "mac": MAC, "addresses": [f"{NODE}/24"]}]},
+        "kubeadm": {"action": "Join", "config": ""},
+    }
 
 
 def main():
@@ -149,19 +182,15 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         machines = work / "machines"
-        files = machines / MAC
-        files.mkdir(parents=True)
-        (files / "disk.json").write_text("{}")
-        (files / "machine.json").write_text(json.dumps({
-            "hostname": "blank1",
-            "network": {"interfaces": [{"name": "node0", "mac": MAC, "addresses": [f"{NODE}/24"]}]},
-            "kubeadm": {"action": "Join", "config": f"# {SECRET}"},
-        }))
+        machines.mkdir()
         machine = Machine(work, keys)
+        ours, stranger = Site(work / "ours"), Site(work / "stranger")
+        first, second = ours.sign(machine.id, 1, config("first")), ours.sign(machine.id, 2, config("second"))
+        signature = json.loads(first)["signatures"][0]["sig"]
         data = digest(machine.data)
+        served = machines / f"{machine.id}.json"
+        program = image / "crucible"
 
-        # A server that changes one byte of the root, for a blank machine and
-        # for one that has a node.
         bad = work / "bad"
         bad.mkdir()
         for name in ("installer.signed.efi", "kernel.signed.efi", "root.erofs"):
@@ -172,34 +201,49 @@ def main():
             f.seek(-1, os.SEEK_CUR)
             f.write(bytes([byte ^ 1]))
 
-        blank = digest(machine.disk)
-        with BootServer(image / "crucible", bad, machines):
-            machine.run(True, refuses)
-        assert digest(machine.disk) == blank, "a root that was refused changed the disk"
+        served.write_text(first)
+        before = digest(machine.disk)
+        with BootServer(program, bad, machines):
+            machine.run("refuses an altered root", True, refuses("the root isn't the one"))
+        assert digest(machine.disk) == before, "a root that was refused changed the disk"
 
-        with BootServer(image / "crucible", image, machines):
-            machine.run(True, installs)
+        with BootServer(program, image, machines):
+            machine.run("installs a blank machine", True, installs)
             # Other programs than the installer's own have to agree.
             problems = subprocess.run(["sgdisk", "--verify", machine.disk], check=True, capture_output=True, text=True)
             assert "No problems found" in problems.stdout, problems.stdout
             sh("dd", f"if={machine.disk}", f"of={work}/esp", "bs=1M", "skip=1", "count=256", "status=none")
             sh("fsck.vfat", "-n", work / "esp")
-            assert holds(machine.disk, SECRET), "the machine config isn't there for the node"
-            machine.run(False, starts)
-            assert not holds(machine.disk, SECRET), "the machine config is still readable on the disk"
+            assert holds(machine.disk, signature), "the machine config isn't there for the node"
+            machine.run("starts", False, starts("first"))
+            assert not holds(machine.disk, signature), "the machine config is still readable on the disk"
 
-            # Without one to serve, it can only come from /var.
-            (files / "machine.json").unlink()
-            machine.run(True, installs)
-            machine.run(False, starts)
+            # The node told the TPM its site when it booted from the disk.
+            # Only a boot that PCR 7 doesn't tell apart from that can read it.
+            served.write_text(stranger.sign(machine.id, 9, config("evil")))
+            before = digest(machine.disk)
+            machine.run("refuses another site's config", True, refuses("another site"))
+            assert digest(machine.disk) == before, "a config that was refused changed the disk"
 
+            served.write_text(second)
+            machine.run("reinstalls", True, installs)
+            machine.run("keeps /var and takes the newer config", False,
+                        starts("second", "opened /var with the TPM's key", "took a newer machine config"))
+
+        (work / "planted").write_text(first)
+        esp = f"{machine.disk}@@1M"
+        sh("mcopy", "-o", "-i", esp, work / "planted", "::/crucible/machine.json")
+        machine.run("starts in spite of a planted config", False,
+                    starts("second", "refusing the newer machine config"))
+        machine.run("and again", False, starts("second"))
+
+        machine.replace_disk()
         before = digest(machine.disk)
-        with BootServer(image / "crucible", bad, machines):
-            machine.run(True, refuses)
-        assert digest(machine.disk) == before, "a server with a bad root changed an installed node"
-        machine.run(False, starts)
+        with BootServer(program, image, machines):
+            machine.run("refuses an empty disk when there was a /var", True, refuses("has the key of a node's /var"))
+        assert digest(machine.disk) == before, "a disk that was refused was changed"
         assert digest(machine.data) == data, "a disk with data on it was changed"
-    print("PASS a blank machine installs, starts and reinstalls, and a bad server changes nothing", flush=True)
+    print("PASS a disk with data on it was never changed", flush=True)
 
 
 if __name__ == "__main__":

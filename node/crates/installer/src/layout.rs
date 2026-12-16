@@ -6,18 +6,20 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
-use fscommon::{BufStream, StreamSlice};
 use gpt::GptConfig;
 use gpt::disk::LogicalBlockSize;
 use gpt::partition::Partition;
 use gpt::partition_types::{OperatingSystem, Type};
 
 use crate::disk::{Holds, is_zero};
+use crate::fat::Volume;
 use crate::release::Release;
 use crate::{Result, verity};
 
 const MIB: u64 = 1 << 20;
 const ESP: u64 = 256 * MIB;
+/// With 4 KiB blocks, 256 MiB has too few of them for FAT32.
+const ESP_4K: u64 = 260 * MIB;
 const ROOT: u64 = 1024 * MIB;
 const VERITY: u64 = 16 * MIB;
 /// Enough to start; a real node's /var also holds its container images.
@@ -37,18 +39,15 @@ const PARTITIONS: [(&str, &str); 4] = [
 ];
 
 /// Where the firmware looks when no boot entry says otherwise, so a machine
-/// that lost its boot entries still starts.
+/// that lost its boot entries still starts. fat.rs puts it there.
 pub const KERNEL: &str = "EFI/BOOT/BOOTX64.EFI";
-/// Where the node takes its first machine config from.
-const CONFIG: &str = "crucible/machine.json";
-
 /// Everything that goes on the disk, already checked.
 pub struct Contents<'a> {
     pub root: &'a mut dyn Read,
     pub tree: &'a [u8],
     pub kernel: &'a [u8],
-    /// For a node whose /var is still to be made.
-    pub config: Option<&'a [u8]>,
+    /// The signed machine config.
+    pub config: &'a [u8],
 }
 
 /// The EFI system partition, as a boot entry describes it.
@@ -116,12 +115,12 @@ impl Target {
         Ok(Self { file, block, size, existing })
     }
 
-    /// Whether the node will make its /var when it first boots, and so needs
-    /// a machine config. Otherwise it has both already.
-    pub fn needs_config(&mut self) -> Result<bool> {
-        let Some([.., var]) = self.existing else { return Ok(true) };
+    /// Whether there's a finished /var, which the node keeps. An error if the
+    /// node would refuse what's in its partition.
+    pub fn has_var(&mut self) -> Result<bool> {
+        let Some([.., var]) = self.existing else { return Ok(false) };
         if is_zero(&mut self.file, var.start, VAR_HEADER)? {
-            return Ok(true);
+            return Ok(false);
         }
         let mut mark = [0; VAR_MARK.len()];
         self.file.seek(SeekFrom::Start(var.start))?;
@@ -129,12 +128,13 @@ impl Target {
         if mark != VAR_MARK {
             return Err("the disk's crucible-var partition holds something a node didn't put there".into());
         }
-        Ok(false)
+        Ok(true)
     }
 
-    /// Writes a node to the disk. The kernel goes last: until it's there the
-    /// firmware finds nothing to boot and goes on to the network, so an
-    /// install that's cut off starts again.
+    /// Writes a node to the disk. The first sector of the EFI system partition
+    /// is wiped first and written last: without it the firmware finds nothing
+    /// to boot and goes on to the network, so an install that's cut off starts
+    /// again.
     pub fn install(&mut self, release: &Release, contents: Contents) -> Result<Esp> {
         if contents.tree.len() as u64 > VERITY || release.blocks * verity::BLOCK as u64 > ROOT {
             return Err("the release doesn't fit the partitions".into());
@@ -142,10 +142,11 @@ impl Target {
         let places = match self.existing {
             Some(places) => places,
             None => {
-                let var = self.size.checked_sub(MIB + ESP + ROOT + VERITY + MIB).map(|v| v / MIB * MIB);
+                let esp = if self.block == LogicalBlockSize::Lb4096 { ESP_4K } else { ESP };
+                let var = self.size.checked_sub(MIB + esp + ROOT + VERITY + MIB).map(|v| v / MIB * MIB);
                 let var = var.filter(|v| *v >= MIN_VAR).ok_or("the disk is too small")?;
                 let mut start = MIB;
-                [ESP, ROOT, VERITY, var].map(|size| {
+                [esp, ROOT, VERITY, var].map(|size| {
                     let place = Place { start, size };
                     start += size;
                     place
@@ -153,24 +154,25 @@ impl Target {
             }
         };
         let [esp, root, tree, var] = places;
+        let block = self.block.as_u64();
+        let boot = Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, contents.config)
+            .map_err(|e| format!("the EFI system partition: {e}"))?;
         if self.existing.is_none() {
             // Only its ends were known to be empty.
             self.put(var, &mut io::repeat(0).take(VAR_HEADER))?;
         }
-        self.format(esp)?;
+        self.put(esp, &mut io::repeat(0).take(block))?;
         self.file.sync_all()?;
         let id = self.write_table(places, release)?;
         self.file.sync_all()?;
         self.put(root, contents.root)?;
         self.put(tree, &mut { contents.tree })?;
         self.file.sync_all()?;
-        if let Some(config) = contents.config {
-            self.add(esp, CONFIG, config)?;
-            self.file.sync_all()?;
-        }
-        self.add(esp, KERNEL, contents.kernel)?;
+        let rest = Place { start: esp.start + block, size: esp.size - block };
+        self.put(rest, &mut boot.rest())?;
         self.file.sync_all()?;
-        let block = self.block.as_u64();
+        self.put(esp, &mut boot.first())?;
+        self.file.sync_all()?;
         Ok(Esp { number: 1, first_block: esp.start / block, blocks: esp.size / block, id })
     }
 
@@ -218,41 +220,6 @@ impl Target {
             left = left.checked_sub(n as u64).ok_or("it doesn't fit its partition")?;
             self.file.write_all(&buffer[..n])?;
         }
-    }
-
-    fn slice(&self, place: Place) -> Result<BufStream<StreamSlice<File>>> {
-        Ok(BufStream::new(StreamSlice::new(self.file.try_clone()?, place.start, place.start + place.size)?))
-    }
-
-    fn format(&self, esp: Place) -> Result<()> {
-        let block = u16::try_from(self.block.as_u64())?;
-        let sectors = u32::try_from(esp.size / self.block.as_u64())?;
-        let options = fatfs::FormatVolumeOptions::new()
-            .bytes_per_sector(block)
-            .total_sectors(sectors)
-            .volume_label(*b"CRUCIBLE   ");
-        // FAT32 whatever the size, as firmware expects, except that 4 KiB
-        // blocks make too few clusters for it here.
-        let options = if block == 512 { options.fat_type(fatfs::FatType::Fat32) } else { options };
-        let mut slice = self.slice(esp)?;
-        fatfs::format_volume(&mut slice, options)?;
-        Ok(slice.flush()?)
-    }
-
-    /// Adds a file to the EFI system partition, and its directories.
-    fn add(&self, esp: Place, path: &str, contents: &[u8]) -> Result<()> {
-        let fs = fatfs::FileSystem::new(self.slice(esp)?, fatfs::FsOptions::new())?;
-        {
-            let root = fs.root_dir();
-            for (i, _) in path.match_indices('/') {
-                root.create_dir(&path[..i])?;
-            }
-            let mut file = root.create_file(path)?;
-            file.truncate()?;
-            file.write_all(contents)?;
-            file.flush()?;
-        }
-        Ok(fs.unmount()?)
     }
 }
 
@@ -303,54 +270,55 @@ mod tests {
         Release { blocks: 1, root: [byte; 32], kernel: [0; 32] }
     }
 
-    fn install(t: &mut Target, byte: u8, config: Option<&[u8]>) -> Esp {
+    fn install(t: &mut Target, byte: u8, config: &[u8]) -> Esp {
         let root = [byte; 4096];
         t.install(&release(byte), Contents { root: &mut &root[..], tree: &[byte; 4096], kernel: &[byte; 9000], config })
             .unwrap()
     }
 
-    fn on_esp(t: &Target, path: &str) -> Option<Vec<u8>> {
-        let place = Place { start: MIB, size: ESP };
-        let fs = fatfs::FileSystem::new(t.slice(place).unwrap(), fatfs::FsOptions::new()).unwrap();
+    fn on_esp(image: &Image, path: &str) -> Vec<u8> {
+        let esp = std::io::Cursor::new(image.read(MIB, ESP as usize));
+        let fs = fatfs::FileSystem::new(esp, fatfs::FsOptions::new()).unwrap();
         let mut out = Vec::new();
-        fs.root_dir().open_file(path).ok()?.read_to_end(&mut out).unwrap();
-        Some(out)
+        fs.root_dir().open_file(path).unwrap().read_to_end(&mut out).unwrap();
+        out
     }
 
     #[test]
     fn installs_and_reinstalls() {
         for block in [512, 4096] {
             let image = Image::new(&format!("install-{block}"));
-            let var = MIB + ESP + ROOT + VERITY;
+            let root = MIB + if block == 512 { ESP } else { ESP_4K };
+            let var = root + ROOT + VERITY;
             // Left behind where the check for an empty disk doesn't look.
             image.write(var + 5000, b"old");
             assert_eq!(holds(&image.0, SIZE).unwrap(), Holds::Nothing);
             let mut t = image.open(block);
-            assert!(t.needs_config().unwrap());
-            let esp = install(&mut t, 1, Some(b"config"));
+            assert!(!t.has_var().unwrap());
+            let esp = install(&mut t, 1, b"config");
             assert_eq!((esp.number, esp.first_block), (1, MIB / u64::from(block)));
-            assert_eq!(on_esp(&t, KERNEL).unwrap(), [1; 9000]);
-            assert_eq!(on_esp(&t, CONFIG).unwrap(), b"config");
-            assert_eq!(image.read(MIB + ESP, 4096), [1; 4096]);
-            assert_eq!(image.read(MIB + ESP + ROOT, 4096), [1; 4096]);
+            assert_eq!(on_esp(&image, KERNEL), [1; 9000]);
+            assert_eq!(on_esp(&image, "crucible/machine.json"), b"config");
+            assert_eq!(image.read(root, 4096), [1; 4096]);
+            assert_eq!(image.read(root + ROOT, 4096), [1; 4096]);
 
-            // Cut off before the node ever booted: it still needs its config.
+            // Cut off before the node ever booted: there's no /var to keep.
             assert_eq!(holds(&image.0, SIZE).unwrap(), Holds::Node);
-            assert!(image.open(block).needs_config().unwrap());
+            assert!(!image.open(block).has_var().unwrap());
 
             // The node made its /var, so a reinstall leaves it as it is.
             image.write(var, VAR_MARK);
             image.write(var + VAR_HEADER, b"data");
             let mut t = image.open(block);
-            assert!(!t.needs_config().unwrap());
-            install(&mut t, 2, None);
-            assert_eq!(on_esp(&t, KERNEL).unwrap(), [2; 9000]);
-            assert_eq!(on_esp(&t, CONFIG), None);
+            assert!(t.has_var().unwrap());
+            install(&mut t, 2, b"newer");
+            assert_eq!(on_esp(&image, KERNEL), [2; 9000]);
+            assert_eq!(on_esp(&image, "crucible/machine.json"), b"newer");
             assert_eq!(image.read(var, VAR_MARK.len()), VAR_MARK);
             assert_eq!(image.read(var + VAR_HEADER, 4), b"data");
 
             image.write(var, b"LUKS");
-            assert!(image.open(block).needs_config().is_err());
+            assert!(image.open(block).has_var().is_err());
         }
     }
 

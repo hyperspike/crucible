@@ -23,6 +23,21 @@ pub struct Machine {
     pub hostname: String,
     pub network: Network,
     pub kubeadm: Kubeadm,
+    /// Which disk to install on. Only the installer reads it.
+    #[serde(default)]
+    pub install_disk: InstallDisk,
+}
+
+/// What the disk to install on has to be. What's left out matches any.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct InstallDisk {
+    /// In bytes.
+    #[serde(default)]
+    pub min_size: u64,
+    /// May end in *.
+    pub model: Option<String>,
+    pub serial: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -1,28 +1,15 @@
 //! Picks the disk to install on.
 //!
 //! A disk that holds anything crucible didn't put there is never written to,
-//! whatever the rule says: it may be Rook's, or someone's only copy. Nothing
-//! signs the rule yet, so this is also what keeps a false one harmless.
+//! whatever the machine config says: it may be Rook's, or someone's only copy.
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use crucible_config::InstallDisk;
 
 use crate::{Result, layout};
-
-/// Which disks may be installed on. What's left out matches any.
-#[derive(Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Rule {
-    /// In bytes.
-    #[serde(default)]
-    pub min_size: u64,
-    /// May end in *.
-    pub model: Option<String>,
-    pub serial: Option<String>,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Disk {
@@ -41,9 +28,9 @@ pub enum Holds {
 }
 
 /// The disk with a node on it, or else the only empty one that matches.
-pub fn pick<'a>(disks: &'a [Disk], rule: &Rule) -> Result<&'a Disk> {
+pub fn pick<'a>(disks: &'a [Disk], rule: &InstallDisk) -> Result<&'a Disk> {
     let only = |holds, what| -> Result<Option<&'a Disk>> {
-        let found: Vec<_> = disks.iter().filter(|d| d.holds == holds && rule.matches(d)).collect();
+        let found: Vec<_> = disks.iter().filter(|d| d.holds == holds && matches(rule, d)).collect();
         match found[..] {
             [] => Ok(None),
             [disk] => Ok(Some(disk)),
@@ -52,15 +39,13 @@ pub fn pick<'a>(disks: &'a [Disk], rule: &Rule) -> Result<&'a Disk> {
     };
     // A node that's there but doesn't match must not get a second one beside
     // it: which of the two boots, and whose /var is it?
-    if let Some(d) = disks.iter().find(|d| d.holds == Holds::Node && !rule.matches(d)) {
-        return Err(
-            format!("there's a node on {}, which the rule for this machine leaves out", d.path.display()).into()
-        );
+    if let Some(d) = disks.iter().find(|d| d.holds == Holds::Node && !matches(rule, d)) {
+        return Err(format!("there's a node on {}, which installDisk leaves out", d.path.display()).into());
     }
     match only(Holds::Node, "has a node")? {
         Some(disk) => Ok(disk),
         None => only(Holds::Nothing, "is empty and matches")?.ok_or_else(|| {
-            format!("no empty disk matches {rule:?}; there are: {}", list(&disks.iter().collect::<Vec<_>>())).into()
+            format!("no empty disk is {rule:?}; there are: {}", list(&disks.iter().collect::<Vec<_>>())).into()
         }),
     }
 }
@@ -72,14 +57,12 @@ fn list(disks: &[&Disk]) -> String {
     disks.iter().map(one).collect::<Vec<_>>().join(", ")
 }
 
-impl Rule {
-    fn matches(&self, disk: &Disk) -> bool {
-        let model = self.model.as_deref().is_none_or(|m| match m.strip_suffix('*') {
-            Some(start) => disk.model.starts_with(start),
-            None => disk.model == m,
-        });
-        model && disk.size >= self.min_size && self.serial.as_deref().is_none_or(|s| disk.serial == s)
-    }
+fn matches(rule: &InstallDisk, disk: &Disk) -> bool {
+    let model = rule.model.as_deref().is_none_or(|m| match m.strip_suffix('*') {
+        Some(start) => disk.model.starts_with(start),
+        None => disk.model == m,
+    });
+    model && disk.size >= rule.min_size && rule.serial.as_deref().is_none_or(|s| disk.serial == s)
 }
 
 /// The machine's disks, without partitions, virtual devices, and what's

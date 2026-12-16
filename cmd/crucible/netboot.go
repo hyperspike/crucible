@@ -18,8 +18,8 @@ func runNetboot(ctx context.Context, args []string) error {
 	fs.StringVar(&s.Interface, "interface", "", "network interface the machines are on (required)")
 	fs.StringVar(&s.Images, "images", "dist/node", "directory with the node image and its signed installer")
 	fs.StringVar(&s.Machines, "machines", "",
-		"directory with a <MAC address>/disk.json and machine.json for each machine (required). They are served "+
-			"unencrypted to anyone who asks, so keep secrets out of them unless you trust everything on the network")
+		"directory with each machine's signed config, <machine ID>.json (required). They are served unencrypted to "+
+			"anyone who asks, so keep secrets out of them unless you trust everything on the network")
 	address := fs.String("address", "", "address and port to serve on (default the interface's IPv4 address, port 80)")
 	if err := fs.Parse(args); err != nil {
 		return err

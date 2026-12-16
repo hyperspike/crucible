@@ -241,8 +241,8 @@ with, and can't be given an older kernel that was also signed.
    second slot stays empty until the first upgrade;
 7. reboots into the installed node, which joins with kubeadm.
 
-Steps 2 and 3 aren't built yet, and the boot server still speaks plain HTTP;
-see [node/README.md](../node/README.md#installing).
+Step 2 and the attestation in step 3 aren't built yet, and the boot server
+still speaks plain HTTP; see [node/README.md](../node/README.md#installing).
 
 How the agent comes to trust the boot server's certificate is an
 [open question](#open-questions).

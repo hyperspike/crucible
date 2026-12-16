@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/insomniacslk/dhcp/dhcpv4"
@@ -122,18 +123,17 @@ func TestHandler(t *testing.T) {
 	g.Expect(code).To(Equal(http.StatusPartialContent))
 	g.Expect(body).To(Equal("root.erofs"))
 
-	mac := "52:54:00:09:00:01"
-	g.Expect(os.Mkdir(filepath.Join(dir, mac), 0o700)).To(Succeed())
-	for _, name := range []string{"disk.json", "notes"} {
-		g.Expect(os.WriteFile(filepath.Join(dir, mac, name), []byte("contents of "+name), 0o600)).To(Succeed())
+	id := strings.Repeat("0a", 32)
+	for _, name := range []string{id + ".json", "notes.json"} {
+		g.Expect(os.WriteFile(filepath.Join(dir, name), []byte("contents of "+name), 0o600)).To(Succeed())
 	}
-	code, body, _ = do(http.MethodGet, "/machines/52:54:00:09:00:01/disk.json", "")
+	code, body, _ = do(http.MethodGet, "/machines/"+id+".json", "")
 	g.Expect(code).To(Equal(http.StatusOK))
-	g.Expect(body).To(Equal("contents of disk.json"))
+	g.Expect(body).To(Equal("contents of " + id + ".json"))
 
 	for _, path := range []string{
-		"/machines/" + mac + "/notes", "/machines/" + mac + "/machine.json", "/machines/52:54:00:09:00:02/disk.json",
-		"/machines/%2e%2e/disk.json", "/machines/" + mac + "/..%2f..%2fdb.key",
+		"/machines/notes.json", "/machines/" + id, "/machines/" + strings.Repeat("0b", 32) + ".json",
+		"/machines/..%2fdb.key", "/machines/",
 		"/images/db.key", "/images/", "/", "/images/%2e%2e/db.key",
 	} {
 		code, body, _ = do(http.MethodGet, path, "")

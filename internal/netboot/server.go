@@ -22,7 +22,7 @@ type Server struct {
 	Address *netip.AddrPort
 	// Images is the directory the node image was built into.
 	Images string
-	// Machines has a directory for each machine, named by its MAC address.
+	// Machines is the directory with each machine's config.
 	Machines string
 	Log      *slog.Logger
 }

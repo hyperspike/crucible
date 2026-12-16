@@ -3,11 +3,11 @@ package netboot
 import (
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
+	"regexp"
+	"strings"
 )
 
 // InstallerPath is where the installer kernel is served. The installer finds
@@ -18,17 +18,17 @@ const InstallerPath = "/images/installer.efi"
 // node-image` gives them. Nothing else in the directory is served.
 var imageFiles = []string{"installer.signed.efi", "kernel.signed.efi", "root.erofs"}
 
-// The files a machine fetches about itself: which disk to install on, and its
-// machine config.
-var machineFiles = []string{"disk.json", "machine.json"}
+// machineFile is a machine's ID and .json. The ID is the SHA-256 of its TPM's
+// endorsement key, in lower-case hex.
+var machineFile = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
 
 // Handler serves a release's files under /images/, from the directory the node
-// image was built into, and each machine's files from
-// <machines>/<its MAC address>/.
+// image was built into, and <machines>/<machine ID>.json, each machine's
+// signed config (see pkg/machineconfig).
 //
-// A machine is only known by its MAC, which anyone can claim, and nothing is
-// encrypted. So until machines prove who they are, a machine config with
-// secrets in it must only be served on a network where that's acceptable.
+// The signature keeps a config from being changed, not from being read. A
+// machine's ID is no secret and it doesn't prove yet that it's the one, so
+// whoever asks gets the config, unencrypted.
 func Handler(dir, machines string, log *slog.Logger) (http.Handler, error) {
 	mux := http.NewServeMux()
 	for _, name := range imageFiles {
@@ -52,22 +52,21 @@ func Handler(dir, machines string, log *slog.Logger) (http.Handler, error) {
 			http.ServeFile(w, r, path)
 		})
 	}
-	mux.HandleFunc("GET /machines/{mac}/{file}", func(w http.ResponseWriter, r *http.Request) {
-		// Written out again from its parsed form, the MAC can't be a path.
-		mac, err := net.ParseMAC(r.PathValue("mac"))
+	mux.HandleFunc("GET /machines/{file}", func(w http.ResponseWriter, r *http.Request) {
 		file := r.PathValue("file")
-		if err != nil || !slices.Contains(machineFiles, file) {
+		if !machineFile.MatchString(file) {
 			http.NotFound(w, r)
 			return
 		}
-		path := filepath.Join(machines, mac.String(), file)
-		contents, err := os.ReadFile(path)
+		// Before a machine is known, this line is where its ID is found.
+		log := log.With("machine", strings.TrimSuffix(file, ".json"), "to", r.RemoteAddr)
+		contents, err := os.ReadFile(filepath.Join(machines, file))
 		if err != nil {
-			log.Error("a machine asked for a file", "mac", mac.String(), "file", file, "error", err)
+			log.Error("no config for this machine", "error", err)
 			http.NotFound(w, r)
 			return
 		}
-		log.Info("serving", "file", file, "to", r.RemoteAddr, "mac", mac.String())
+		log.Info("serving a machine config")
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(contents)
 	})
