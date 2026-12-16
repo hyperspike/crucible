@@ -55,6 +55,8 @@ kernel; after that a change to the Rust code only relinks it.
   unsigned, changed, older, for another machine or from another site.
 - `test/attest.py` — checks that a node gets its join token from a server it
   can trust, and that a machine taken over with another site's config can't.
+  `make node-test` runs it against a stand-in for the server, and `make
+  node-test-install` against `crucible netboot`.
 - `test/kexec.py`, `crates/kexec-test` — check that root can't kexec a kernel
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test

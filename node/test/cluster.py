@@ -25,12 +25,12 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+from attest import TOKEN, CrucibleServer
 from vm import KVM, PANIC, VM, Site, firmware_variables, machine_id, make_disk
 
 KUBERNETES = "v1.37.4"
 RUNTIME = "cri-o://1.37.5"
 NETWORK = "10.10.0"
-TOKEN = "abcdef.0123456789abcdef"  # only ever valid inside this test
 MINUTES = 60 * (10 if KVM else 40)
 NODES = {"cp1": f"{NETWORK}.11", "worker1": f"{NETWORK}.21", "worker2": f"{NETWORK}.22"}
 POD_SUBNET = "10.244.0.0/16"
@@ -114,7 +114,7 @@ class Cluster:
             documents = [
                 {"apiVersion": api, "kind": "InitConfiguration", "nodeRegistration": registration,
                  "localAPIEndpoint": {"advertiseAddress": NODES[name]},
-                 "bootstrapTokens": [{"token": TOKEN, "ttl": "2h"}], "timeouts": timeouts},
+                 "bootstrapTokens": [{"token": "${CRUCIBLE_JOIN_TOKEN}", "ttl": "2h"}], "timeouts": timeouts},
                 # CoreDNS is an add-on the seed installs, and Cilium
                 # replaces kube-proxy.
                 {"apiVersion": api, "kind": "ClusterConfiguration", "kubernetesVersion": KUBERNETES,
@@ -125,7 +125,7 @@ class Cluster:
         else:
             documents = [
                 {"apiVersion": api, "kind": "JoinConfiguration", "nodeRegistration": registration, "timeouts": timeouts,
-                 "discovery": {"bootstrapToken": {"apiServerEndpoint": f"{NODES['cp1']}:6443", "token": TOKEN,
+                 "discovery": {"bootstrapToken": {"apiServerEndpoint": f"{NODES['cp1']}:6443", "token": "${CRUCIBLE_JOIN_TOKEN}",
                                                   "caCertHashes": [self.ca_hash]}}},
             ]
         return "\n---\n".join(json.dumps(d) for d in documents)  # JSON is YAML
@@ -140,7 +140,9 @@ class Node:
         mac = {"node": f"52:54:00:10:10:{index:02x}", "storage": f"52:54:00:10:20:{index:02x}"}
         nameservers = re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
         config.touch(0o600)
-        config.write_text(cluster.site.sign(machine_id(self.work / "tpm"), 1, {
+        machine = machine_id(self.work / "tpm")
+        cluster.server.accept(machine)
+        config.write_text(cluster.site.sign(machine, 1, {
             "hostname": name,
             "network": {
                 "interfaces": [
@@ -153,6 +155,7 @@ class Node:
             },
             "kubeadm": {"action": "Init" if name == "cp1" else "Join", "config": cluster.kubeadm(name),
                         "ca": cluster.ca if name == "cp1" else None},
+            "secrets": {"url": f"http://{NETWORK}.1:{cluster.server.port}", "key": cluster.server.public()},
         }))
         self.disk, self.variables = self.work / "disk", self.work / "vars"
         make_disk(image, "kernel.signed.efi", self.disk, 8192, config)
@@ -313,6 +316,8 @@ def main():
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
         make_networks()
+        # It gives each node its join token once it has attested.
+        cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", f"{NETWORK}.1")
         nodes = [Node(cluster, image, keys, i, name) for i, name in enumerate(NODES, 1)]
         start = time.monotonic()
 
@@ -323,7 +328,10 @@ def main():
             for n in nodes:
                 n.start()
             eventually("nodes join", checks.joined, nodes)
-            step("every node joined")
+            for n in nodes:
+                assert "crucible-agent: attested" in n.vm.output(), f"{n.name} joined without attesting"
+                assert TOKEN not in n.vm.output(), f"the token is in {n.name}'s log"
+            step("every node attested and joined")
 
             for addon in sorted((image / "addons").glob("*.yaml")):
                 manifest = re.sub(r"\$\{(CRUCIBLE_\w+)\}", lambda m: ADDONS[m[1]], addon.read_text())
@@ -364,6 +372,7 @@ def main():
         except AssertionError as e:
             print(f"FAIL: {e}")
             describe(cluster)
+            print("--- crucible netboot ---", cluster.server.log.read_text()[-4000:], sep="\n")
             for n in nodes:
                 # CRI-O logs its whole configuration each time it starts.
                 lines = [l[:400] for l in n.vm.output().splitlines() if "CRI-O configuration" not in l] if n.vm else []
@@ -373,6 +382,7 @@ def main():
             for n in nodes:
                 if n.vm:
                     n.vm.stop()
+            cluster.server.stop()
 
 
 if __name__ == "__main__":

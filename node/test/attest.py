@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Checks that a node gets its join token by attesting, and no other way.
 
-    attest.py <image dir> <key dir>
+    attest.py <image dir> <key dir> [<crucible>]
 
-Runs in the tools container (`make node-test`). The server here is a stand-in
-made of tpm2-tools and Python's cryptography, to check the node against other
+Runs in the tools container. Given the CLI (`make node-test-install`), it runs
+`crucible netboot` as the server. Without it (`make node-test`), the server is
+a stand-in made of tpm2-tools and Python's cryptography, to check the node against other
 code than ours. It checks identity, the quote and the site, but not the
 firmware's event log.
 """
@@ -13,6 +14,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -32,7 +34,7 @@ from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 from vm import PANIC, VM, Site, firmware_variables, machine_id, make_disk
 
-TOKEN = "abcdef.0123456789abcdef"
+TOKEN = "abcdef.0123456789abcdef"  # only ever valid inside these tests
 JOINED = r"crucible-agent: attested, and got the join token"
 FAILED = r"crucible-agent: get the join token: .*"
 P256 = ec.ECDSA(hashes.SHA256())
@@ -49,6 +51,53 @@ def sha256(*parts):
 def sized(data):
     n = struct.unpack(">H", data[:2])[0]
     return data[2:2 + n], data[2 + n:]
+
+
+class CrucibleServer:
+    """`crucible netboot`, which also checks the firmware's event log."""
+
+    def __init__(self, program, images, keys, site, interface="eth0", address="127.0.0.1", port=18080):
+        self.port, self.work = port, Path(tempfile.mkdtemp())
+        self.secrets = self.work / "secrets"
+        self.secrets.mkdir()
+        key, public = self.work / "key", self.work / "site"
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        key.write_bytes(self.key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+                                               serialization.NoEncryption()))
+        public.write_bytes(serialization.load_der_public_key(site.public).public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
+        self.log = self.work / "log"
+        self.process = subprocess.Popen(
+            [program, "netboot", "--interface", interface, "--address", f"{address}:{port}", "--images", images,
+             "--machines", self.work, "--secrets", self.secrets, "--secrets-key", key, "--site-key", public,
+             "--kernel-certificate", keys / "db.crt"], stderr=open(self.log, "wb"))
+        for _ in range(100):
+            if "serving network boots" in self.log.read_text():
+                return
+            assert self.process.poll() is None, self.log.read_text()
+            time.sleep(0.1)
+        raise AssertionError("crucible netboot didn't start")
+
+    def accept(self, machine):
+        (self.secrets / f"{machine}.json").write_text(json.dumps({"joinToken": TOKEN}))
+
+    def public(self):
+        return public_key(self.key)
+
+    @property
+    def refused(self):
+        found = re.findall(r"refused a node.*", self.log.read_text())
+        return found[-1] if found else None
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait()
+        shutil.rmtree(self.work)
+
+
+def public_key(key):
+    return b64(key.public_key().public_bytes(serialization.Encoding.DER,
+                                             serialization.PublicFormat.SubjectPublicKeyInfo))
 
 
 class Server:
@@ -82,8 +131,10 @@ class Server:
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
 
     def public(self):
-        return b64(self.key.public_key().public_bytes(serialization.Encoding.DER,
-                                                      serialization.PublicFormat.SubjectPublicKeyInfo))
+        return public_key(self.key)
+
+    def stop(self):
+        self.http.shutdown()
 
     def begin(self, body):
         asked = json.loads(body)
@@ -149,6 +200,7 @@ def config(port, key):
 
 def main():
     image, keys = Path(sys.argv[1]), Path(sys.argv[2])
+    program = sys.argv[3] if len(sys.argv) > 3 else None
     failed = False
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
@@ -156,10 +208,14 @@ def main():
         ours, theirs = Site(tmp / "ours"), Site(tmp / "theirs")
         nic = ["-netdev", "user,id=n", "-device", "virtio-net-pci,netdev=n,mac=52:54:00:10:10:01"]
 
-        def case(name, config_site, accepted, key, log, refusal, boots=1):
+        def case(name, config_site, accepted, key, log, refusal, boots=1, images=image):
             nonlocal failed
             start = time.monotonic()
-            server = Server(accepted, ours)
+            if program:
+                server = CrucibleServer(program, images, keys, ours)
+                server.accept(accepted)
+            else:
+                server = Server(accepted, ours)
             work = tmp / name.replace(" ", "-")
             work.mkdir()
             shutil.copytree(tmp / "new", work / "tpm")
@@ -179,19 +235,29 @@ def main():
                         vm.wait(r"crucible-agent: running kubeadm join")
                         assert TOKEN not in vm.output(), "the token is in the log"
                     print(f"PASS {name} ({time.monotonic() - start:.0f}s)", flush=True)
+                    if server.refused:
+                        print(f"     the server: {server.refused}", flush=True)
                 except AssertionError as e:
                     failed = True
                     print(f"FAIL {name}: {e}\n--- console ---\n{vm.output()[-8000:]}", flush=True)
                 finally:
                     vm.stop()
-            server.http.shutdown()
+            server.stop()
 
         # The second boot shows that a reset lets a node that never joined try again.
         case("an accepted node gets its token", ours, machine, None, None, None, boots=2)
-        case("an unknown machine gets nothing", ours, "0" * 64, None, "403", "not an accepted machine")
-        case("a node taken over by another site gets nothing", theirs, machine, None, "403", "another site's node")
-        stranger = Server(machine, ours)
-        case("a node believes only its site's server", ours, machine, stranger.public(),
+        case("an unknown machine gets nothing", ours, "0" * 64, None, "403", "accepted")
+        case("a node taken over by another site gets nothing", theirs, machine, None, "403", "site")
+        if program:
+            # The server knows a release whose kernel isn't the one that runs.
+            release = tmp / "release"
+            release.mkdir()
+            for name in ("root.erofs", "installer.signed.efi"):
+                (release / name).symlink_to(image / name)
+            (release / "kernel.signed.efi").symlink_to(image / "installer.signed.efi")
+            case("a kernel of another release gets nothing", ours, machine, None, "403", "isn't a current kernel",
+                 images=release)
+        case("a node believes only its site's server", ours, machine, public_key(ec.generate_private_key(ec.SECP256R1())),
              "isn't from the site's secrets server", None)
     sys.exit(failed)
 
