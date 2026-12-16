@@ -4,23 +4,25 @@
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
 //! The gRPC API comes later; see docs/self-managed.md.
 
-mod config;
 mod host;
 mod kubeadm;
-mod network;
 
 use std::fs;
 use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use config::Machine;
-use crucible_init_api::{SOCKET, ServiceStatus, status};
+use crucible_config::{self as config, JOIN_TOKEN, Machine, Secrets};
+use crucible_init_api::{Request, SOCKET, ServiceStatus, call, status};
+use crucible_tpm::Tpm;
+use crucible_trust::Attesting;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// How long to go on trying to join with one token.
+const TOKEN_LIFE: Duration = Duration::from_secs(30 * 60);
 const CRIO: &str = "/run/crio/crio.sock";
 
 fn main() {
@@ -28,19 +30,81 @@ fn main() {
     wait("devices", || services().is_ok_and(|s| s.iter().any(|s| s.name == "udev-trigger" && s.state == "done")));
     log(&format!("devices are ready: {} disks by partition", partitions()));
 
+    // What a machine config has to name.
+    match Tpm::open().and_then(|mut tpm| crucible_trust::machine_id(&mut tpm)) {
+        Ok(id) => log(&format!("this is machine {id}")),
+        Err(e) => log(&format!("can't tell which machine this is: {e}")),
+    }
+    match config::adopt(Path::new(config::NEW), Path::new(config::PATH), |signed| {
+        crucible_trust::verify(signed, &mut Tpm::open()?).and_then(|json| Machine::parse(&json)).map(|_| ())
+    }) {
+        Ok(true) => log("took a newer machine config"),
+        Ok(false) => {}
+        Err(e) => log(&format!("refusing the newer machine config: {e}")),
+    }
     let machine = load();
     if !Path::new(host::CONFIGURED).exists() {
-        retry("configure the network", || network::configure(&machine.network));
+        retry("configure the network", || crucible_net::configure(&machine.network));
         retry("prepare the host", || host::prepare(&machine));
+        // The rest of the node starts after this, pods included.
+        if kubeadm::is_done() || machine.secrets.is_none() {
+            retry("give up attesting", || crucible_trust::close(&mut Tpm::open()?));
+        } else {
+            retry("hold kubelet back", kubeadm::hold_kubelet);
+        }
         retry("say the node is configured", || host::write(Path::new(host::CONFIGURED), "", 0o644));
         log(&format!("{} is configured", machine.hostname));
     }
     // Its socket outlives a CRI-O that crashed, so only a connection counts.
     wait("CRI-O", || UnixStream::connect(CRIO).is_ok());
     if !kubeadm::is_done() {
-        retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm));
+        match &machine.secrets {
+            Some(from) => join_with_secrets(&machine, from),
+            None => retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm, &machine.kubeadm.config)),
+        }
     }
     watch();
+}
+
+/// Gets the node's secrets, and bootstraps it with them. The node can attest
+/// only until it has them, so if they're lost or stop working it starts again
+/// from a reset. It has never been in the cluster, so it runs nothing that
+/// would miss it.
+fn join_with_secrets(machine: &Machine, from: &Secrets) {
+    let mut config = String::new();
+    retry("get the join token", || {
+        match crucible_trust::attesting(&mut Tpm::open()?)? {
+            Attesting::Open => {}
+            Attesting::Closed => reboot("the node can't attest again until it's reset"),
+            // A reset wouldn't change that.
+            Attesting::Foreign => return Err("something else has measured into the PCR kept for the site".into()),
+        }
+        let secrets = crucible_attest::fetch(&from.url, &from.key, log)?;
+        config = machine.kubeadm.config.replace(JOIN_TOKEN, &secrets.join_token);
+        Ok(())
+    });
+    retry("give up attesting", || crucible_trust::close(&mut Tpm::open()?));
+    log("attested, and got the join token");
+    let deadline = Instant::now() + TOKEN_LIFE;
+    retry("bootstrap", || {
+        let result = kubeadm::bootstrap(&machine.kubeadm, &config);
+        if let Err(e) = &result
+            && Instant::now() > deadline
+        {
+            reboot(&format!("it can't join with the token it got: {e}"));
+        }
+        result
+    });
+}
+
+fn reboot(why: &str) -> ! {
+    log(&format!("rebooting: {why}"));
+    loop {
+        if let Err(e) = call(Path::new(SOCKET), &Request::Reboot) {
+            log(&format!("ask crucible-init to reboot: {e}"));
+        }
+        sleep(Duration::from_secs(60));
+    }
 }
 
 /// Reads the machine config, waiting for one that isn't there yet or isn't
@@ -48,10 +112,15 @@ fn main() {
 fn load() -> Machine {
     let mut last = String::new();
     loop {
-        let problem = match fs::read_to_string(config::PATH) {
-            Ok(json) => match Machine::parse(&json) {
+        let problem = match fs::read(config::PATH) {
+            // Checked at every boot, not only when it's installed.
+            Ok(signed) => match Tpm::open()
+                .and_then(|mut tpm| crucible_trust::accept(&signed, &mut tpm))
+                .map_err(|e| format!("refusing {}: {e}", config::PATH))
+                .and_then(|json| Machine::parse(&json).map_err(|e| format!("{} isn't valid: {e}", config::PATH)))
+            {
                 Ok(machine) => return machine,
-                Err(e) => format!("{} isn't valid: {e}", config::PATH),
+                Err(e) => e,
             },
             Err(e) if e.kind() == ErrorKind::NotFound => format!("no machine config at {}", config::PATH),
             Err(e) => format!("{}: {e}", config::PATH),

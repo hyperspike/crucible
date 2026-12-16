@@ -219,26 +219,30 @@ single signed UEFI executable that firmware can fetch over the network.
 A node's own kernel can't install it. Its command line is built in and
 expects a root on a disk, and a blank machine has none. So each release has
 a second signed kernel, the **installer**: the same kernel build, with an
-initramfs that holds `crucible-init`, the agent, udevd, and the network and
-storage drivers. It needs no root. Its command line selects install mode and
-carries the release's verity root hash, so an installer can only install the
-release it was signed with.
+initramfs that holds only `crucible-init` and `crucible-installer`. It needs
+no root. Its command line carries the hashes of the release's root and of the
+node's kernel, so an installer can only install the release it was signed
+with, and can't be given an older kernel that was also signed.
 
-`crucible-init` runs in the installer's initramfs as PID 1 and starts the
-agent in install mode. PID 1 still never touches the network. The agent:
+`crucible-init` runs in the installer's initramfs as PID 1 and starts
+`crucible-installer`. PID 1 still never touches the network. The installer:
 
 1. finds the boot server from the DHCP and proxyDHCP answers, because a
    built-in command line can't name it;
 2. syncs the clock, so the boot server's certificate checks out;
 3. attests with the TPM and fetches the machine config (see
    [Machine identity](#machine-identity));
-4. fetches the root image and the node's signed kernel, and checks the root
-   against the verity hash in the installer's command line;
-5. picks the install disk by rule (size or `/dev/disk/by-id`), and leaves
-   disks meant for Rook alone;
-6. writes the first slot, its boot entry and `BootOrder`. The second slot
-   stays empty until the first upgrade;
-7. reboots, or kexecs, into the installed node, which joins with kubeadm.
+4. fetches the root image and the node's signed kernel into memory, and checks
+   both against its command line. The disk isn't touched before that;
+5. picks the install disk by rule (size, model or serial). It writes only to
+   an empty disk or to one that has a node on it, so Rook's are left alone;
+6. writes the first slot, its boot entry and `BootOrder`, and the kernel last,
+   so a machine that loses power halfway boots from the network again. The
+   second slot stays empty until the first upgrade;
+7. reboots into the installed node, which joins with kubeadm.
+
+Step 2 and the attestation in step 3 aren't built yet, and the boot server
+still speaks plain HTTP; see [node/README.md](../node/README.md#installing).
 
 The agent trusts the machine config's signature rather than the server it
 came from; see [Signed machine configs](node-trust.md#signed-machine-configs).

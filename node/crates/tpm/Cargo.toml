@@ -1,0 +1,9 @@
+[package]
+name = "crucible-tpm"
+description = "The few TPM 2.0 commands a crucible node uses"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true

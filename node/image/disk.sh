@@ -1,9 +1,11 @@
 #!/bin/sh
 # Makes a bootable disk of an image, as an installer would lay it out:
-# disk.sh <image dir> <kernel> <disk> [<MiB of /var> [<directory to fill it from>]].
+# disk.sh <image dir> <kernel> <disk> [<MiB of /var> [<machine config>]].
+# The node encrypts and formats /var itself when it first boots, so it's left
+# empty, and moves the machine config there from the EFI system partition.
 # It needs no root and no loop devices.
 set -eu
-image=$1 kernel=$2 disk=$3 var=${4:-512} files=${5:-}
+image=$1 kernel=$2 disk=$3 var=${4:-512} config=${5:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -38,9 +40,10 @@ truncate -s ${esp}M "$work/esp"
 mkfs.vfat -F 32 -n CRUCIBLE "$work/esp" >/dev/null
 mmd -i "$work/esp" ::/EFI ::/EFI/BOOT
 mcopy -i "$work/esp" "$kernel" ::/EFI/BOOT/BOOTX64.EFI
+if [ -n "$config" ]; then
+	mmd -i "$work/esp" ::/crucible
+	mcopy -i "$work/esp" "$config" ::/crucible/machine.json
+fi
 put "$work/esp" 1
 put "$image/root.erofs" $((1 + esp))
 put "$image/root.verity" $((1 + esp + root))
-truncate -s ${var}M "$work/var"
-mkfs.ext4 -q -L crucible-var ${files:+-d "$files"} "$work/var"
-put "$work/var" $((1 + esp + root + verity))

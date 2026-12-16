@@ -1,0 +1,15 @@
+[package]
+name = "crucible-net"
+description = "Configures a node's network interfaces over netlink"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+crucible-config.workspace = true
+futures-util = { version = "0.3", default-features = false }
+rtnetlink = "0.20"
+tokio = { version = "1", features = ["rt", "time", "net"] }
+
+[lints]
+workspace = true

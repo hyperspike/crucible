@@ -1,0 +1,15 @@
+[package]
+name = "crucible-var"
+description = "Makes and opens a node's encrypted /var, with a key only its TPM gives out"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+crucible-dm.workspace = true
+crucible-tpm.workspace = true
+libc.workspace = true
+nix = { version = "0.32", features = ["fs", "mount"] }
+
+[lints]
+workspace = true

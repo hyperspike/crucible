@@ -4,6 +4,8 @@
 //! dm-verity root and switches into it. Stage 2 runs from that root, mounts
 //! what a node needs and supervises a fixed list of services.
 //!
+//! In the installer's initramfs stage 1 runs crucible-installer instead.
+//!
 //! Returning an error ends the process, so the kernel panics and, with
 //! `panic=` on the command line, reboots. That is deliberate: a node that
 //! can't boot should fall back to its other slot, not wait for a person.
@@ -11,6 +13,7 @@
 mod block;
 mod cmdline;
 mod control;
+mod install;
 mod log;
 mod ring;
 mod service;

@@ -1,15 +1,21 @@
 //! The machine config: the one document that describes a node.
 //!
-//! The installer writes it to /var, so it survives upgrades. It holds a
-//! bootstrap token and may hold the cluster CA's key, so only root reads it.
+//! The installer leaves it on the node, signed by the site (crates/trust), and
+//! /var keeps it, so it survives upgrades. It holds a bootstrap token and may
+//! hold the cluster CA's key, so only root reads it.
 
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::net::IpAddr;
+use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::Result;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const PATH: &str = "/var/lib/crucible/machine.json";
+/// Where a reinstall that kept /var leaves a newer one. Nobody has checked it.
+pub const NEW: &str = "/var/lib/crucible/machine.json.new";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -17,6 +23,24 @@ pub struct Machine {
     pub hostname: String,
     pub network: Network,
     pub kubeadm: Kubeadm,
+    /// Where the node gets what mustn't be in this document, which anyone
+    /// near the boot server can read.
+    pub secrets: Option<Secrets>,
+    /// Which disk to install on. Only the installer reads it.
+    #[serde(default)]
+    pub install_disk: InstallDisk,
+}
+
+/// What the disk to install on has to be. What's left out matches any.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct InstallDisk {
+    /// In bytes.
+    #[serde(default)]
+    pub min_size: u64,
+    /// May end in *.
+    pub model: Option<String>,
+    pub serial: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -113,8 +137,26 @@ impl Machine {
                 }
             }
         }
+        if m.secrets.is_some() != m.kubeadm.config.contains(JOIN_TOKEN) {
+            return Err(
+                format!("kubeadm's config needs {JOIN_TOKEN} if there's a secrets server, and only then").into()
+            );
+        }
         Ok(m)
     }
+}
+
+/// Stands for the join token in kubeadm's configuration.
+pub const JOIN_TOKEN: &str = "${CRUCIBLE_JOIN_TOKEN}";
+
+/// A server that gives an attested node its secrets
+/// (docs/node-attestation.md).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Secrets {
+    pub url: String,
+    /// Its P-256 public key, in base64.
+    pub key: String,
 }
 
 fn is_dns_name(s: &str) -> bool {
@@ -129,9 +171,45 @@ fn is_dns_name(s: &str) -> bool {
         })
 }
 
+/// Puts a newer config in place of the current one if the check passes, and
+/// removes it if not, so a bad one can't stop a node that has a good one.
+pub fn adopt(new: &Path, current: &Path, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<bool> {
+    let signed = match fs::read(new) {
+        Ok(signed) => signed,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = check(&signed) {
+        fs::remove_file(new)?;
+        return Err(e);
+    }
+    fs::rename(new, current)?;
+    // The TPM is told of it next, and then the old one would be refused.
+    File::open(current.parent().ok_or("no directory")?)?.sync_all()?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_config_that_passes_replaces_the_current_one() {
+        let dir = std::env::temp_dir().join(format!("crucible-agent-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (new, current) = (dir.join("new"), dir.join("current"));
+        fs::write(&current, "old").unwrap();
+        let check = |signed: &[u8]| if signed == b"good" { Ok(()) } else { Err("bad".into()) };
+        assert!(!adopt(&new, &current, check).unwrap());
+        fs::write(&new, "planted").unwrap();
+        assert!(adopt(&new, &current, check).is_err());
+        assert!(!new.exists());
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        fs::write(&new, "good").unwrap();
+        assert!(adopt(&new, &current, check).unwrap());
+        assert_eq!(fs::read(&current).unwrap(), b"good");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn json(hostname: &str, interfaces: &str) -> String {
         format!(
@@ -147,6 +225,18 @@ mod tests {
         let m = Machine::parse(&json("cp1", NODE0)).unwrap();
         assert_eq!(m.network.interfaces[0].addresses[0], Cidr { address: "10.0.0.11".parse().unwrap(), prefix: 24 });
         assert_eq!(m.kubeadm.action, Action::Join);
+    }
+
+    #[test]
+    fn a_token_is_fetched_only_if_it_has_a_place() {
+        let with = |secrets: &str, config: &str| {
+            let kubeadm = format!(r#""config": "{config}"}}{secrets}"#);
+            Machine::parse(&json("cp1", NODE0).replace(r#""config": ""}"#, &kubeadm))
+        };
+        let secrets = r#", "secrets": {"url": "http://10.0.0.5", "key": ""}"#;
+        assert!(with(secrets, JOIN_TOKEN).is_ok());
+        assert!(with(secrets, "abcdef.0123456789abcdef").is_err());
+        assert!(with("", JOIN_TOKEN).is_err());
     }
 
     #[test]

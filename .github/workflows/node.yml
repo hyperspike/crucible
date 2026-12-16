@@ -2,9 +2,9 @@ name: Node image
 
 on:
   push:
-    paths: [node/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
   pull_request:
-    paths: [node/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
 
 permissions: {}
 
@@ -21,6 +21,11 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Set up Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+
       - name: Let the VM use KVM
         run: sudo chmod 0666 /dev/kvm
 
@@ -29,6 +34,9 @@ jobs:
 
       - name: Build the image and boot it
         run: make node-test
+
+      - name: Install a blank machine over the network
+        run: make node-test-install
 
       - name: Make a cluster of three nodes and reboot it
         run: make node-test-cluster
