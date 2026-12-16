@@ -61,11 +61,16 @@ struct Answer {
 /// Attests to a server, and returns the secrets it has for this machine. Only
 /// an answer signed with the server's key is believed, and only this
 /// machine's TPM can have decrypted it.
-pub fn fetch(url: &str, server: &str) -> Result<Secrets> {
+pub fn fetch(url: &str, server: &str, log: impl Fn(&str)) -> Result<Secrets> {
     let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
         .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
     let mut tpm = Tpm::open()?;
-    let certificate = tpm.endorsement_certificate()?;
+    // Optional, and makers differ in how they store it. Whether to do without
+    // is up to the server.
+    let certificate = tpm.endorsement_certificate().unwrap_or_else(|e| {
+        log(&format!("attesting without the TPM maker's certificate: {e}"));
+        None
+    });
     let mut attester = Attester::new(&mut tpm)?;
 
     let begin = serde_json::to_vec(&Begin {

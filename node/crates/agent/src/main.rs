@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use crucible_config::{self as config, JOIN_TOKEN, Machine, Secrets};
 use crucible_init_api::{Request, SOCKET, ServiceStatus, call, status};
 use crucible_tpm::Tpm;
+use crucible_trust::Attesting;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -72,10 +73,13 @@ fn main() {
 fn join_with_secrets(machine: &Machine, from: &Secrets) {
     let mut config = String::new();
     retry("get the join token", || {
-        if !crucible_trust::can_attest(&mut Tpm::open()?)? {
-            reboot("the node can't attest again until it's reset");
+        match crucible_trust::attesting(&mut Tpm::open()?)? {
+            Attesting::Open => {}
+            Attesting::Closed => reboot("the node can't attest again until it's reset"),
+            // A reset wouldn't change that.
+            Attesting::Foreign => return Err("something else has measured into the PCR kept for the site".into()),
         }
-        let secrets = crucible_attest::fetch(&from.url, &from.key)?;
+        let secrets = crucible_attest::fetch(&from.url, &from.key, log)?;
         config = machine.kubeadm.config.replace(JOIN_TOKEN, &secrets.join_token);
         Ok(())
     });
