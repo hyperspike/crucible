@@ -4,8 +4,8 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::config::{Action, Kubeadm};
 use crate::{Result, host};
+use crucible_config::{Action, Kubeadm};
 
 /// Written once kubeadm has succeeded. Until then a failed or interrupted
 /// attempt is undone and made again.

@@ -10,7 +10,7 @@ use nix::mount::{MsFlags, mount};
 use nix::unistd::sethostname;
 
 use crate::Result;
-use crate::config::Machine;
+use crucible_config::Machine;
 
 /// crucible-init starts CRI-O, and then kubelet, once this exists.
 pub const CONFIGURED: &str = "/run/crucible/configured";

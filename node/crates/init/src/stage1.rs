@@ -7,7 +7,7 @@ use std::fs;
 use nix::mount::{MsFlags, mount};
 use nix::unistd::{chdir, chroot, execv};
 
-use crate::{Result, STAGE2, block, cmdline, log};
+use crate::{Result, STAGE2, block, cmdline, install, log};
 
 const ROOT: &str = "/sysroot";
 
@@ -21,7 +21,11 @@ pub fn run() -> Result<Infallible> {
         mount(Some(kind), target, Some(kind), flags, None::<&str>).map_err(|e| format!("mount {target}: {e}"))?;
     }
 
-    let root = cmdline::root(&fs::read_to_string("/proc/cmdline")?)?;
+    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    if cmdline::is_installer(&cmdline) {
+        return install::run();
+    }
+    let root = cmdline::root(&cmdline)?;
     let data = block::wait("PARTUUID", &root.data_uuid(), None)?;
     let hash = block::wait("PARTUUID", &root.hash_uuid(), None)?;
     let dev = root.open(&block::node(&data), &block::node(&hash))?;

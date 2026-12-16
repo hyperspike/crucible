@@ -4,10 +4,8 @@
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
 //! The gRPC API comes later; see docs/self-managed.md.
 
-mod config;
 mod host;
 mod kubeadm;
-mod network;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -16,7 +14,7 @@ use std::path::Path;
 use std::thread::sleep;
 use std::time::Duration;
 
-use config::Machine;
+use crucible_config::{self as config, Machine};
 use crucible_init_api::{SOCKET, ServiceStatus, status};
 use crucible_tpm::Tpm;
 
@@ -43,7 +41,7 @@ fn main() {
     }
     let machine = load();
     if !Path::new(host::CONFIGURED).exists() {
-        retry("configure the network", || network::configure(&machine.network));
+        retry("configure the network", || crucible_net::configure(&machine.network));
         retry("prepare the host", || host::prepare(&machine));
         retry("say the node is configured", || host::write(Path::new(host::CONFIGURED), "", 0o644));
         log(&format!("{} is configured", machine.hostname));
