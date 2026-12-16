@@ -86,6 +86,10 @@ class CrucibleServer:
     def accept(self, machine):
         (self.secrets / f"{machine}.json").write_text(json.dumps({"joinToken": TOKEN}))
 
+    def made(self, machine):
+        """The CA and the admin's certificate of the cluster a machine made."""
+        return [self.secrets / f"{machine}.{name}.crt" for name in ("ca", "admin")]
+
     def serve(self, machine, config):
         """Gives a machine its config when it boots the installer."""
         (self.work / f"{machine}.json").write_text(config)

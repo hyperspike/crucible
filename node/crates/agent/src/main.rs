@@ -4,6 +4,7 @@
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
 //! The gRPC API comes later; see docs/self-managed.md.
 
+mod ca;
 mod host;
 mod kubeadm;
 mod recovery;
@@ -13,8 +14,11 @@ use std::io::ErrorKind;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use crucible_attest::NewCluster;
 use crucible_config::{self as config, JOIN_TOKEN, Machine, Secrets};
 use crucible_init_api::{Request, SOCKET, ServiceStatus, call, status};
 use crucible_tpm::Tpm;
@@ -67,7 +71,7 @@ fn main() {
     if !kubeadm::is_done() {
         match &machine.secrets {
             Some(from) => join_with_secrets(&machine, from),
-            None => retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm, &machine.kubeadm.config)),
+            None => retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm, &machine.kubeadm.config, None)),
         }
     }
     watch();
@@ -79,6 +83,16 @@ fn main() {
 /// would miss it.
 fn join_with_secrets(machine: &Machine, from: &Secrets) {
     let mut config = String::new();
+    let mut ca = None;
+    if machine.kubeadm.admin.is_some() {
+        retry("make the cluster's CA", || {
+            ca = Some(ca::load_or_make()?);
+            Ok(())
+        });
+        if machine.recovery_key.is_none() {
+            log("there's no recoveryKey: if this machine's TPM is lost, so is its copy of the cluster's CA key");
+        }
+    }
     retry("get the join token", || {
         match crucible_trust::attesting(&mut Tpm::open()?)? {
             Attesting::Open => {}
@@ -86,7 +100,14 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
             // A reset wouldn't change that.
             Attesting::Foreign => return Err("something else has measured into the PCR kept for the site".into()),
         }
-        let secrets = crucible_attest::fetch(&from.url, &from.key, log)?;
+        let cluster = match (&ca, &machine.kubeadm.admin) {
+            (Some(ca), Some(admin)) => Some(NewCluster {
+                ca: ca.certificate.clone(),
+                admin: ca.admin(&STANDARD.decode(admin)?, SystemTime::now())?,
+            }),
+            _ => None,
+        };
+        let secrets = crucible_attest::fetch(&from.url, &from.key, cluster.as_ref(), log)?;
         config = machine.kubeadm.config.replace(JOIN_TOKEN, &secrets.join_token);
         Ok(())
     });
@@ -94,7 +115,7 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
     log("attested, and got the join token");
     let deadline = Instant::now() + TOKEN_LIFE;
     retry("bootstrap", || {
-        let result = kubeadm::bootstrap(&machine.kubeadm, &config);
+        let result = kubeadm::bootstrap(&machine.kubeadm, &config, ca.as_ref());
         if let Err(e) = &result
             && Instant::now() > deadline
         {

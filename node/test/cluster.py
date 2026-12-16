@@ -47,7 +47,7 @@ CONTROL_PLANE = ["etcd-cp1", "kube-apiserver-cp1", "kube-controller-manager-cp1"
 
 
 def run(*args, **kwargs):
-    return subprocess.run([str(a) for a in args], check=True, capture_output=True, **kwargs).stdout
+    return subprocess.run([str(a) for a in args], capture_output=True, **{"check": True, **kwargs}).stdout
 
 
 def make_networks():
@@ -69,34 +69,29 @@ def tap(bridge, index):
 
 
 class Cluster:
-    """The cluster's CA, made here so the test can sign its own client
-    certificate instead of fetching credentials from a node."""
+    """The cluster, and the key of its admin. Its CA is made by the first node,
+    and never leaves it."""
 
     def __init__(self, work):
         self.work = work
         self.site = Site(work / "site.key")
-        ca_key, ca = work / "ca.key", work / "ca.crt"
-        run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=kubernetes",
-            "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
-            "-keyout", ca_key, "-out", ca)
-        run("openssl", "req", "-newkey", "rsa:2048", "-nodes", "-subj", "/O=system:masters/CN=test",
-            "-keyout", work / "admin.key", "-out", work / "admin.csr")
-        (work / "ext").write_text("extendedKeyUsage=clientAuth\n")
-        run("openssl", "x509", "-req", "-in", work / "admin.csr", "-CA", ca, "-CAkey", ca_key, "-CAcreateserial",
-            "-days", "2", "-extfile", work / "ext", "-out", work / "admin.crt")
-        self.ca = {"cert": ca.read_text(), "key": ca_key.read_text()}
-        public = run("openssl", "x509", "-in", ca, "-noout", "-pubkey").decode()
-        der = base64.b64decode("".join(public.splitlines()[1:-1]))
-        self.ca_hash = "sha256:" + hashlib.sha256(der).hexdigest()
+        self.key, self.kubeconfig = work / "admin.key", work / "kubeconfig"
+        run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", self.key)
+        self.admin = base64.b64encode(run("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")).decode()
+
+    def use(self, ca, admin):
+        """Trusts a CA, and uses the certificate it made for the admin."""
+        days = run("openssl", "x509", "-in", admin, "-noout", "-checkend", str(25 * 3600), check=False)
+        assert b"will expire" in days, "the admin's certificate is good for more than a day"
+        der = run("openssl", "x509", "-in", ca, "-noout", "-pubkey").decode()
+        self.ca_hash = "sha256:" + hashlib.sha256(base64.b64decode("".join(der.splitlines()[1:-1]))).hexdigest()
         self.tls = ssl.create_default_context(cafile=str(ca))
-        self.tls.load_cert_chain(work / "admin.crt", work / "admin.key")
-        self.kubeconfig = work / "kubeconfig"
+        self.tls.load_cert_chain(admin, self.key)
         self.kubeconfig.write_text(json.dumps({
             "apiVersion": "v1", "kind": "Config", "current-context": "test",
             "clusters": [{"name": "test", "cluster": {"server": f"https://{NODES['cp1']}:6443",
                                                       "certificate-authority": str(ca)}}],
-            "users": [{"name": "test", "user": {"client-certificate": str(work / "admin.crt"),
-                                                "client-key": str(work / "admin.key")}}],
+            "users": [{"name": "test", "user": {"client-certificate": str(admin), "client-key": str(self.key)}}],
             "contexts": [{"name": "test", "context": {"cluster": "test", "user": "test"}}],
         }))
 
@@ -175,7 +170,7 @@ class Node:
                 "nameservers": nameservers,
             },
             "kubeadm": {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
-                        "ca": self.cluster.ca if self.name == "cp1" else None},
+                        "admin": self.cluster.admin if self.name == "cp1" else None},
             "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
         }
 
@@ -384,11 +379,15 @@ def main():
             cluster.server.accept(machine[1])
             cp1.install(machine[1])
             step("the first machine was installed")
+            made = cluster.server.made(machine[1])
+            cp1.vm.wait(r"crucible-agent: attested", PANIC, timeout=MINUTES)
+            # Its server's files go with the server, and this one is replaced.
+            cluster.use(*[f.rename(cluster.work / f.name) for f in made])
+            step("it attested, and sent back its CA's certificate and one for the admin")
             eventually("the API server runs", lambda: cluster.apply((image / "machines.yaml").read_text()), [cp1])
             eventually("the API server has Machines", lambda: cluster.get(MACHINES), [cp1])
-            assert "crucible-agent: attested" in cp1.vm.output(), "cp1 made a cluster without attesting"
             assert TOKEN not in cp1.vm.output(), "the token is in cp1's log"
-            step("it attested, and made a cluster")
+            step("it made a cluster that the admin can use")
 
             # From here on the cluster takes its machines in.
             cluster.server.stop()

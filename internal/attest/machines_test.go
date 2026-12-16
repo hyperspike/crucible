@@ -11,7 +11,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -63,10 +62,7 @@ func newMaker(g Gomega, name string) *maker {
 }
 
 func (m *maker) bundle(g Gomega) *Makers {
-	block := func(c *x509.Certificate) []byte {
-		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-	}
-	makers, err := ParseMakers(slices.Concat(block(m.intermediate), block(m.root)))
+	makers, err := ParseMakers([]byte(inPEM(m.intermediate) + inPEM(m.root)))
 	g.Expect(err).NotTo(HaveOccurred())
 	return makers
 }
@@ -125,7 +121,7 @@ func TestOnlyATrustedMakersCertificateIsVerified(t *testing.T) {
 	g.Expect(state).To(Equal(v1alpha1.TPMUnverified))
 	g.Expect(err).To(MatchError(ContainSubstring("no TPM maker is trusted")))
 
-	_, err = ParseMakers(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ours.intermediate.Raw}))
+	_, err = ParseMakers([]byte(inPEM(ours.intermediate)))
 	g.Expect(err).To(HaveOccurred())
 }
 

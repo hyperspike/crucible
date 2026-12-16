@@ -40,7 +40,10 @@ const (
 	AnnounceBeginPath  = "/v1/machines/begin"
 	AnnounceFinishPath = "/v1/machines/finish"
 
-	quoteLabel  = "crucible attest v1 quote\n"
+	quoteLabel = "crucible attest v1 quote\n"
+	// The quote of a node that makes a cluster also vouches for its CA.
+	clusterQuoteLabel = "crucible attest v1 quote, new cluster\n"
+
 	answerInfo  = "crucible attest v1 answer"
 	answerLabel = answerInfo + "\n"
 
@@ -80,6 +83,9 @@ type Machines interface {
 	// Secrets returns what an accepted machine may have, or ErrNotAccepted.
 	// It's asked only once the machine has attested.
 	Secrets(ctx context.Context, machine Identity) (*Secrets, error)
+	// Made records the CA of the cluster that an accepted machine makes. It
+	// comes before Secrets, and may come again if the machine has to retry.
+	Made(ctx context.Context, machine Identity, cluster NewCluster) error
 }
 
 // Server answers nodes that attest.
@@ -249,6 +255,8 @@ type finishRequest struct {
 	Signature []byte   `json:"signature"`
 	PCRs      [][]byte `json:"pcrs"`
 	EventLog  []byte   `json:"eventLog"`
+	// Cluster is a NewCluster as JSON, as the bytes that the quote covers.
+	Cluster []byte `json:"cluster,omitempty"`
 }
 
 type finishAnswer struct {
@@ -266,11 +274,20 @@ func (s *Server) finish(ctx context.Context, body []byte) (string, []byte, error
 		return "", nil, err
 	}
 	fresh := sha256.Sum256(append([]byte(quoteLabel), session.secret...))
+	if len(req.Cluster) > 0 {
+		digest := sha256.Sum256(req.Cluster)
+		fresh = sha256.Sum256(slices.Concat([]byte(clusterQuoteLabel), session.secret, digest[:]))
+	}
 	if err := checkQuote(session.ak, req.Quote, req.Signature, fresh[:], req.PCRs); err != nil {
 		return session.machine.ID, nil, fmt.Errorf("quote: %w", err)
 	}
 	if err := s.policy.check(req.PCRs, req.EventLog); err != nil {
 		return session.machine.ID, nil, fmt.Errorf("what it booted: %w", err)
+	}
+	if len(req.Cluster) > 0 {
+		if err := s.made(ctx, session.machine, req.Cluster); err != nil {
+			return session.machine.ID, nil, fmt.Errorf("the cluster it makes: %w", err)
+		}
 	}
 	// Asked again, because it may have been dropped in the meantime.
 	secrets, err := s.machines.Secrets(ctx, session.machine)

@@ -74,30 +74,17 @@ pub struct Kubeadm {
     pub action: Action,
     /// kubeadm's own configuration, passed to it as it is.
     pub config: String,
-    /// The cluster's CA, for the node that runs `kubeadm init`. Without it
-    /// kubeadm makes one. A stopgap for test clusters: a real one's key must
-    /// not travel in its machine config (docs/self-managed.md, "The cluster's
-    /// CA").
-    pub ca: Option<Ca>,
+    /// For the node that runs `kubeadm init`, and only there: the public half
+    /// of the admin's key, P-256, as base64 of its DER. The node makes the
+    /// cluster's CA, and sends back a certificate for this key
+    /// (docs/self-managed.md, "The cluster's CA").
+    pub admin: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Action {
     Init,
     Join,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Ca {
-    pub cert: String,
-    pub key: String,
-}
-
-impl std::fmt::Debug for Ca {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Ca(..)")
-    }
 }
 
 /// An address and its prefix length, such as 10.0.0.11/24.
@@ -144,6 +131,12 @@ impl Machine {
             return Err(
                 format!("kubeadm's config needs {JOIN_TOKEN} if there's a secrets server, and only then").into()
             );
+        }
+        if (m.kubeadm.action == Action::Init) != m.kubeadm.admin.is_some() {
+            return Err("kubeadm.admin is for the node that makes the cluster, which needs it".into());
+        }
+        if m.kubeadm.admin.is_some() && m.secrets.is_none() {
+            return Err("a node that makes a cluster needs a secrets server, to send the admin's certificate to".into());
         }
         if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
             return Err("recoveryKey isn't what `crucible recovery keygen` prints".into());
@@ -279,8 +272,18 @@ mod tests {
     }
 
     #[test]
-    fn debug_does_not_print_the_key() {
-        let ca = Ca { cert: "c".into(), key: "secret".into() };
-        assert!(!format!("{ca:?}").contains("secret"));
+    fn only_the_node_that_makes_the_cluster_has_an_admin() {
+        let with = |action: &str, admin: &str, secrets: &str| {
+            let kubeadm = format!(r#""action": "{action}", "config": "{JOIN_TOKEN}"{admin}}}{secrets}"#);
+            Machine::parse(&json("cp1", NODE0).replace(r#""action": "Join", "config": ""}"#, &kubeadm))
+        };
+        let admin = r#", "admin": "MFkw""#;
+        let secrets = r#", "secrets": {"url": "http://10.0.0.5", "key": ""}"#;
+        assert!(with("Init", admin, secrets).is_ok());
+        assert!(with("Join", "", secrets).is_ok());
+        assert!(with("Init", "", secrets).is_err());
+        assert!(with("Join", admin, secrets).is_err());
+        // Refused, and not just ignored: no private key belongs in here.
+        assert!(with("Init", r#", "admin": "MFkw", "ca": {"cert": "", "key": ""}"#, secrets).is_err());
     }
 }
