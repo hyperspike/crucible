@@ -103,14 +103,7 @@ fn load(kernel: &str, initramfs: Option<&str>) -> std::io::Result<()> {
     // SAFETY: both descriptors are open for the call, and the command line is
     // valid for the length given, which counts its NUL.
     let done = unsafe {
-        libc::syscall(
-            KEXEC_FILE_LOAD,
-            kernel.as_raw_fd(),
-            fd,
-            cmdline.count_bytes() + 1,
-            cmdline.as_ptr(),
-            flags,
-        )
+        libc::syscall(KEXEC_FILE_LOAD, kernel.as_raw_fd(), fd, cmdline.count_bytes() + 1, cmdline.as_ptr(), flags)
     };
     if done == 0 { Ok(()) } else { Err(Error::last_os_error()) }
 }
