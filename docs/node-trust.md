@@ -83,9 +83,12 @@ disk.
 1. The node reads its signed machine config from the EFI system partition,
    because `/var` is still shut, and checks it against the site its TPM
    remembers. A config holds no secrets, so it can be there in the clear. It
-   says how to configure the network and where the key server is.
-2. The node [attests](node-attestation.md), as it does for a join token, and
-   the answer has its boot key.
+   says how to configure the network, and has the key server's address and
+   public key, apart from those of the server that gives out join tokens.
+2. The node measures its site into PCR 14 and [attests](node-attestation.md),
+   as it does for a join token. The request says that it wants its boot key,
+   so the server makes no join token. PCR 14 stays open, because a node that
+   hasn't joined needs it for its token; the agent closes it, as now.
 3. The TPM gives out the encrypted half, and the node opens `/var`.
 
 This runs in a program that `crucible-init` starts, as `crucible-var` is now.
@@ -93,8 +96,22 @@ PID 1 still reads nothing from the network.
 
 **A server that only checks who's on the network isn't enough** (that's how
 Clevis and Tang work): a thief who can reach it from outside gets the key too.
-Here the server knows each machine, so a stolen one is refused as soon as
-someone withdraws its `Machine`'s acceptance.
+Here the server knows each machine, and refuses a stolen one once it's told.
+
+**Withdrawing a machine isn't instant.** The key server can't ask the cluster
+at boot, because the cluster may be waiting for it. It has a list of its own,
+which is synced from the `Machine`s while the cluster is up. The design of
+that has to say how old the list may get, and a person has to be able to
+remove a machine on the server itself when the cluster is down.
+
+**The server has to know a release before the nodes run it.** It refuses a
+kernel it doesn't know, and firmware that logs something new, and then every
+node that restarts stays shut. So an upgrade adds the release to the key
+server first, and a firmware update is tried on one node.
+
+**Boot keys need a backup.** Without them every node that uses one needs the
+recovery key. The server writes a new boot key to its disk before it sends
+it, and each server has all of them.
 
 **When the server can't be reached** the node waits and goes on asking. It
 doesn't panic, reboot in a loop or fall back to opening without it. The
@@ -118,12 +135,17 @@ has to be accepted like any other, and needs the disk's key:
    disk's recovery record, which is no secret.
 2. A person accepts the new `Machine` and signs a config for it.
 3. They take the record to where the recovery key is kept. `crucible recovery
-   transfer` opens it and encrypts the disk's key to the new machine's TPM
-   (`TPM2_MakeCredential`), and only that comes back. The disk's key is never
-   on a networked machine, and the recovery key never leaves.
-4. The server gives the result to the new machine once it has attested. The
-   TPM decrypts it, the node checks that it opens `/var`, and the TPM keeps it
-   under PCR 7 as if the node had made it.
+   transfer` opens it and encrypts the disk's key for the new machine, and
+   only that comes back. `TPM2_MakeCredential` carries at most 32 bytes and
+   the disk's key has 64, so it carries a random key, and the disk's key is
+   encrypted with that, bound to both machines' IDs. Nothing on the network
+   ever has the disk's key in the clear, except the node itself, and the
+   recovery key never leaves.
+4. The installer installs the node and keeps `/var`. The program that opens
+   `/var` then measures the site into PCR 14, attests, and asks for the result
+   of step 3. The installer can't ask: its kernel isn't one the server
+   accepts. The TPM decrypts the result, the node checks that it opens `/var`,
+   and the TPM keeps it under PCR 7 as if the node had made it.
 5. The node writes a new recovery record in place of the old one. A person
    deletes the old `Machine`, so it can't attest if it's ever repaired.
 
@@ -132,9 +154,14 @@ read every disk it transfers. Without the server's, a thief with the machine
 could start an OS of their own on it and ask the TPM to decrypt the key, which
 `TPM2_ActivateCredential` does whatever was booted.
 
-The person has to compare the new machine's ID with what its console says,
-because the TPM they encrypt to is the one that can read the disk. The
+The TPM they encrypt to can read the disk, and anyone who has a copy of the
+record can announce it from a machine of their own. So the command shows the
+old machine's ID, and the person types the new one's from its console. The
 command checks the TPM maker's certificate too, if there is one.
+
+This encrypts to the attestation key before the machine asks, so that key has
+to be the same at every boot. It is, because the TPM derives it from a fixed
+template; a test has to keep it so.
 
 A control-plane node keeps its name and its etcd data this way. If the rest of
 the control plane is healthy, it's simpler to remove the member and install
