@@ -1,0 +1,8 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: rook-ceph
+  labels:
+    # OSDs open the host's disks, and the CSI node plugins mount volumes for
+    # kubelet.
+    pod-security.kubernetes.io/enforce: privileged

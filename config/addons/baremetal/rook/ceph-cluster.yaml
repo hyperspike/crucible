@@ -1,0 +1,167 @@
+# A Ceph cluster on the nodes' own disks, with its replication on the
+# storage network. A starting point: git takes it over after the handoff.
+#
+# CRUCIBLE_STORAGE_CIDR is the storage network's range for pods, and
+# CRUCIBLE_STORAGE_NODES a JSON list of the nodes with disks for Ceph:
+#
+#   [{"name": "n1", "devices": [{"name": "/dev/disk/by-id/nvme-..."}]}]
+apiVersion: k8s.cni.cncf.io/v1
+kind: NetworkAttachmentDefinition
+metadata:
+  name: ceph-cluster
+  namespace: rook-ceph
+spec:
+  config: |
+    {"cniVersion": "0.3.1", "type": "macvlan", "master": "storage0", "mode": "bridge",
+     "ipam": {"type": "whereabouts", "range": "${CRUCIBLE_STORAGE_CIDR}"}}
+---
+apiVersion: ceph.rook.io/v1
+kind: CephCluster
+metadata:
+  name: rook-ceph
+  namespace: rook-ceph
+spec:
+  cephVersion:
+    image: quay.io/ceph/ceph:v20.2.4
+  dataDirHostPath: /var/lib/rook
+  # An upgrade waits for every placement group, not just for the OSD.
+  upgradeOSDRequiresHealthyPGs: true
+  security:
+    cephx:
+      csi:
+        # Ceph's newer key type needs Linux 7.0 on the nodes.
+        keyType: aes
+  mon:
+    count: 3
+    allowMultiplePerNode: false
+  mgr:
+    count: 2
+    allowMultiplePerNode: false
+  dashboard:
+    enabled: false
+  network:
+    provider: multus
+    selectors:
+      # No public network here: clients reach Ceph over Cilium.
+      cluster: rook-ceph/ceph-cluster
+    # Given, so Rook doesn't take an address to find it out each time it
+    # reconciles.
+    addressRanges:
+      cluster:
+        - ${CRUCIBLE_STORAGE_CIDR}
+  placement:
+    all:
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+  resources:
+    # An OSD sizes its cache from this.
+    osd:
+      requests:
+        cpu: "1"
+        memory: 4Gi
+      limits:
+        memory: 4Gi
+    mon:
+      requests:
+        cpu: 500m
+        memory: 1Gi
+      limits:
+        memory: 2Gi
+    mgr:
+      requests:
+        cpu: 250m
+        memory: 512Mi
+      limits:
+        memory: 1Gi
+  storage:
+    # Only the disks named for Ceph. useAllDevices would take any empty one.
+    useAllNodes: false
+    useAllDevices: false
+    nodes: ${CRUCIBLE_STORAGE_NODES}
+  disruptionManagement:
+    # What makes a drain wait while data is short of a copy.
+    managePodBudgets: true
+---
+apiVersion: ceph.rook.io/v1
+kind: CephBlockPool
+metadata:
+  name: block
+  namespace: rook-ceph
+spec:
+  failureDomain: host
+  replicated:
+    size: 3
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ceph-block
+  annotations:
+    storageclass.kubernetes.io/is-default-class: "true"
+provisioner: rook-ceph.rbd.csi.ceph.com
+parameters:
+  clusterID: rook-ceph
+  pool: block
+  imageFormat: "2"
+  imageFeatures: layering,fast-diff,object-map,deep-flatten,exclusive-lock
+  # Not xfs: it can deadlock when the volume's OSD is on the same node.
+  csi.storage.k8s.io/fstype: ext4
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-publish-secret-name: rook-csi-rbd-provisioner
+  csi.storage.k8s.io/controller-publish-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-rbd-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+reclaimPolicy: Delete
+allowVolumeExpansion: true
+---
+apiVersion: ceph.rook.io/v1
+kind: CephFilesystem
+metadata:
+  name: shared
+  namespace: rook-ceph
+spec:
+  metadataPool:
+    failureDomain: host
+    replicated:
+      size: 3
+  dataPools:
+    - name: data0
+      failureDomain: host
+      replicated:
+        size: 3
+  metadataServer:
+    activeCount: 1
+    activeStandby: true
+    priorityClassName: system-cluster-critical
+    resources:
+      requests:
+        cpu: 250m
+        memory: 1Gi
+      limits:
+        memory: 4Gi
+---
+# For volumes several nodes mount at once.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: ceph-filesystem
+provisioner: rook-ceph.cephfs.csi.ceph.com
+parameters:
+  clusterID: rook-ceph
+  fsName: shared
+  pool: shared-data0
+  csi.storage.k8s.io/provisioner-secret-name: rook-csi-cephfs-provisioner
+  csi.storage.k8s.io/provisioner-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-expand-secret-name: rook-csi-cephfs-provisioner
+  csi.storage.k8s.io/controller-expand-secret-namespace: rook-ceph
+  csi.storage.k8s.io/controller-publish-secret-name: rook-csi-cephfs-provisioner
+  csi.storage.k8s.io/controller-publish-secret-namespace: rook-ceph
+  csi.storage.k8s.io/node-stage-secret-name: rook-csi-cephfs-node
+  csi.storage.k8s.io/node-stage-secret-namespace: rook-ceph
+reclaimPolicy: Delete
+allowVolumeExpansion: true
