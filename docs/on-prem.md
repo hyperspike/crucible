@@ -49,9 +49,10 @@ cluster side on Multus, the public side on Cilium.**
   address and a route to the pods' range.
 
 The public side is worth its shim when client traffic saturates the node
-network. It comes second (milestone 4), and isn't a different design. Ceph allows the networks to change on a running cluster, but each
-daemon moves only when it restarts, and old and new must reach each other
-meanwhile. So choose before installing where possible.
+network. It comes second (milestone 7), and isn't a different design. Ceph
+allows the networks to change on a running cluster, but each daemon moves
+only when it restarts, and old and new must reach each other meanwhile. So
+choose before installing where possible.
 
 Monitors, managers and RGW listen on the pod network in both cases: Rook
 documents that daemons behind a Service don't listen on the Multus network.
@@ -240,12 +241,12 @@ need:
 | --- | --- |
 | 1. Boot | The kernel options above, which are easiest to add while the kernel config is being written |
 | 2. Kubernetes with Cilium and Multus | Interfaces named by role, the CNI directories, and `config/addons/baremetal/` with Cilium, Multus, Whereabouts and CoreDNS |
-| 3. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, and RBD and CephFS StorageClasses |
-| 4. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
-| 5. Real machines | `storageDisks` on the `Machine`, and the storage checks in the site survey |
-| 6. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
+| 4. Network install | `storageDisks` on the `Machine`, and the storage checks in the site survey |
+| 6. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, and RBD and CephFS StorageClasses |
+| 7. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
+| 8. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
 
-Until milestone 6 adds the API, the definitions and the `CephCluster` are
+Until milestone 8 adds the API, the definitions and the `CephCluster` are
 written by hand for the test VMs.
 
 ## Open questions
