@@ -1,0 +1,34 @@
+# Cilium on a crucible node, replacing kube-proxy. Multus runs it for each
+# pod's eth0 (docs/on-prem.md).
+kubeProxyReplacement: true
+# There is no kube-proxy to reach the API through its Service.
+k8sServiceHost: ${CRUCIBLE_API_HOST}
+k8sServicePort: ${CRUCIBLE_API_PORT}
+# Each node's range comes from kubeadm's podSubnet. Cilium's own default is
+# all of 10.0.0.0/8, which many sites already use.
+ipam:
+  mode: kubernetes
+k8s:
+  requireIPv4PodCIDR: true
+routingMode: tunnel
+tunnelProtocol: vxlan
+bpf:
+  masquerade: true
+# The agent names interfaces by role, so this is the same on every node. It
+# keeps Cilium's BPF programs off the storage NIC.
+devices: node0
+cni:
+  # Only Multus reads this directory. CRI-O reads /etc/cni/net.d, so no pod
+  # starts before Multus is there to give it all of its interfaces.
+  confPath: /etc/cni/cilium.d
+  binPath: /var/lib/cni/bin
+  # Never rename another plugin's config.
+  exclusive: false
+# crucible-init mounts the cgroup hierarchy.
+cgroup:
+  autoMount:
+    enabled: false
+  hostRoot: /sys/fs/cgroup
+# This overrides what systemd sets, which isn't here.
+sysctlfix:
+  enabled: false

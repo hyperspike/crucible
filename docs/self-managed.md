@@ -16,7 +16,7 @@ reconciled by the cluster's own crucible-operator.
 | AWS, GCP, Azure, DigitalOcean | managed | done |
 | Linode | self-managed | once self-managed works; standard LKE can't join a VPC |
 | Scaleway, OVHcloud | managed | if users ask |
-| Bare metal, on-prem | self-managed | the first self-managed target |
+| Bare metal, on-prem | self-managed | the first self-managed target; see the [on-prem plan](on-prem.md) |
 | Hetzner | self-managed | if users ask |
 
 Not planned: Oracle Cloud (OKE). Not used as dependencies: Talos, k3s and
@@ -174,7 +174,7 @@ user-data. The machine config holds:
 The agent reads it from `/var/lib/crucible/machine.json`. So far it holds
 the hostname, interfaces (found by MAC address, with static addresses), name
 servers and kubeadm's configuration. Test clusters also pass the cluster's CA
-in it, which real ones must not (see [Open questions](#open-questions)).
+in it, which real ones must not (see [The cluster's CA](#the-clusters-ca)).
 DHCP, bonds and VLANs aren't implemented yet.
 
 The first control-plane node runs `kubeadm init`, without kube-proxy or
@@ -316,6 +316,26 @@ status:
 
 On clouds, crucible creates a NodePool's machines itself. On bare metal,
 a NodePool draws from accepted Machines assigned to it.
+
+### The cluster's CA
+
+Decided, not built yet. No private key travels in a machine config or
+user-data:
+
+- The first control-plane node makes the CA itself, and its key stays on the
+  encrypted `/var`.
+- The machine config holds only a public key, the seed's. The seed sends the
+  first node's agent a certificate request signed with its own key, and gets
+  back a short-lived admin certificate and the CA's hash.
+- The node signs that answer with a key its TPM attested, so the seed knows
+  which machine made the CA.
+- The seed puts the hash in the other nodes' join configuration. Further
+  control-plane nodes get the CA over the agents' API, encrypted to each
+  one's attested TPM key, rather than from kubeadm's `--upload-certs`.
+
+This needs the agent's API, disk encryption and TPM attestation. Until they
+exist, the test clusters put the CA's key in the first node's machine config,
+which a real cluster must not.
 
 ### Site survey
 
@@ -489,6 +509,9 @@ needs no iptables rules and no iptables binary.
   either.
 - **LoadBalancer Services** use Cilium's LB-IPAM, with BGP or L2
   announcements.
+- **Multus sits beside Cilium on-prem**, where Rook/Ceph gets a storage
+  network of its own. Cilium still provides every pod's main interface.
+  See the [on-prem plan](on-prem.md#making-cilium-and-multus-share-a-node).
 - **The kernel** is built with the eBPF features Cilium needs, and
   `crucible-init` mounts the BPF filesystem (`/sys/fs/bpf`) alongside the
   cgroup v2 hierarchy.
@@ -714,7 +737,7 @@ The image carries what these stacks need on the host:
 | Multipath | multipathd, its udev rules, `/etc/multipath.conf` |
 | iSCSI CSI drivers (Longhorn, democratic-csi, Trident and others) | iscsid and `iscsiadm`, and a per-node initiator name |
 | NVMe over Fabrics | nvme-cli and a per-node host NQN |
-| Rook/Ceph | the `rbd` and `ceph` kernel modules (`nbd` optional) |
+| Rook/Ceph | the `rbd` and `ceph` drivers, built into the kernel, and macvlan for its storage network (see the [on-prem plan](on-prem.md)) |
 
 **Optional services.** iscsid, multipathd and dmeventd are on
 `crucible-init`'s fixed list of services, but start only when the machine
@@ -945,25 +968,10 @@ leaked token from reaching any other cluster.
 
 ## Open questions
 
-- **Delivering the PKI.** How the cluster gets its CA, and the seed its
-  admin credentials, without a private key travelling in a machine config or
-  user-data. Undecided. The test clusters put the CA's key in the first
-  node's machine config; that is a stopgap for tests, not the design. The
-  leading option is that no private key is ever delivered:
-  - The first control-plane node makes the CA itself, and its key stays on
-    the encrypted `/var`.
-  - The machine config holds only a public key, the seed's. The seed sends
-    the first node's agent a certificate request signed with that key, and
-    gets back a short-lived admin certificate and the CA's hash.
-  - The node signs that answer with a key its TPM attested, so the seed
-    knows which machine made the CA.
-  - The seed puts the hash in the other nodes' join configuration. Further
-    control-plane nodes get the CA over the agents' API, encrypted to each
-    one's attested TPM key, rather than from kubeadm's `--upload-certs`.
-
-  Still to settle: clouds whose VMs have no TPM, backing up the CA in case
-  every control-plane node is lost, and whether a site can keep the key in
-  its own HSM or KMS instead.
+- **The CA where there's no TPM, and losing it.** How the
+  [cluster's CA](#the-clusters-ca) is handed over on clouds whose VMs have no
+  TPM, how it's backed up in case every control-plane node is lost, and
+  whether a site can keep its key in an HSM or KMS of its own.
 - **Secure Boot keys.** Whether nodes trust crucible's own keys, enrolled
   in the firmware (possible on bare metal, and on clouds that allow custom
   UEFI keys), or a Microsoft-signed shim, which brings shim's review
@@ -1025,6 +1033,8 @@ Bare metal is built first. Milestones 1 to 4 need only VMs: QEMU with OVMF,
 and virtual disks and networks for Ceph. Milestone 5 starts in VMs too, with
 a software TPM (swtpm) and an emulated Redfish BMC, but `BootNext`, HTTP
 Boot and real BMCs need testing on hardware.
+What Rook and its storage network add to each milestone is in the
+[on-prem plan](on-prem.md#what-this-adds-to-each-milestone).
 
 1. **Boot.** Build the image, `crucible-init` (both stages and the service
    supervisor) and a stub agent. Done when a UEFI VM boots the signed

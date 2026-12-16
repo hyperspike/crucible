@@ -195,3 +195,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
         qemu-system-x86 sbsigntool \
     && rm -rf /var/lib/apt/lists/*
+# For the cluster test.
+ARG TARGETARCH KUBERNETES_VERSION=1.37.4
+ARG KUBECTL_SHA256_amd64=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e1497f4ca8
+ARG KUBECTL_SHA256_arm64=266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871
+ADD --chmod=0755 https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/${TARGETARCH}/kubectl /usr/local/bin/
+RUN eval "echo \"\$KUBECTL_SHA256_$TARGETARCH  /usr/local/bin/kubectl\"" | sha256sum -c -
