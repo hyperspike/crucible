@@ -50,15 +50,10 @@ jobs:
         run: echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
 
       - name: crucible-operator image
-        run: |
-          docker buildx create --use
-          docker buildx build --push --platform linux/amd64,linux/arm64 -t "$IMG" .
+        run: make docker-buildx
 
       - name: Seed manifests and image
-        run: |
-          make seed-manifests IMG="$IMG" SEED_MANIFESTS=dist/seed
-          docker buildx build --push --platform linux/amd64,linux/arm64 -f Dockerfile.seed \
-            --build-arg VERSION="$VERSION" --build-context manifests=dist/seed -t "$SEED_IMG" .
+        run: make seed-buildx
 
       - name: CLI
         run: |

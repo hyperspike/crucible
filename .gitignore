@@ -5,7 +5,7 @@
 *.so
 *.dylib
 bin/*
-Dockerfile.cross
+.node-cache*
 
 # Test binary, built with `go test -c`
 *.test

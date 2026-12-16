@@ -1,12 +1,16 @@
-# syntax=docker/dockerfile:1
 # Builds a node's unsigned kernel, root and hash tree. `make node-image`
 # runs it, then signs the kernel.
 #
 # Nodes are x86_64. Everything that can be is cross-compiled on the build
 # machine; only udevd, a C program with C libraries, is built under
 # emulation where that machine isn't x86_64.
-ARG ALPINE=alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
-ARG RUST=rust:1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+#
+# The Rust project publishes its image on GHCR too. Alpine and Debian don't, so
+# theirs are Docker Hub's from Google's mirror. Each digest is the same there
+# as on Docker Hub.
+ARG ALPINE=mirror.gcr.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+ARG RUST=ghcr.io/rust-lang/rust:1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
+ARG DEBIAN=mirror.gcr.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 FROM --platform=$BUILDPLATFORM ${RUST} AS rust
 RUN apk add --no-cache musl-dev && rustup target add x86_64-unknown-linux-musl && rustup component add clippy rustfmt
@@ -80,7 +84,7 @@ RUN set -eu; \
 
 # Upstream's kubelet is the one program here that isn't static or linked to
 # musl. Nodes run that exact build, so they carry the glibc files it loads.
-FROM --platform=linux/amd64 debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS glibc
+FROM --platform=linux/amd64 ${DEBIAN} AS glibc
 
 # The container runtime and Kubernetes, from upstream's builds.
 FROM --platform=$BUILDPLATFORM ${ALPINE} AS kubernetes
@@ -206,8 +210,13 @@ COPY --from=root /out/ /
 COPY --from=kernel /out/ /
 COPY --from=installer-kernel /installer/ /
 
+# What takes long and rarely changes, for `make node-cache`.
+FROM scratch AS slow
+COPY --from=kernel-objects /linux/System.map /
+COPY --from=udev /udev/usr/bin/udevadm /
+
 # What signs the kernel, makes a disk of the image and boots it in a VM.
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
+FROM ${DEBIAN} AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
         dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
         qemu-system-x86 sbsigntool swtpm tpm2-tools \
