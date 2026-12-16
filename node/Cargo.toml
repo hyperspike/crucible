@@ -10,6 +10,8 @@ publish = false
 [workspace.dependencies]
 libc = "0.2"
 crucible-dm = { path = "crates/dm" }
+crucible-tpm = { path = "crates/tpm" }
+crucible-trust = { path = "crates/trust" }
 crucible-init-api = { path = "crates/init-api" }
 
 [workspace.lints.clippy]

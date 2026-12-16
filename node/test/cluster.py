@@ -25,7 +25,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
-from vm import KVM, PANIC, VM, firmware_variables, make_disk
+from vm import KVM, PANIC, VM, Site, firmware_variables, machine_id, make_disk
 
 KUBERNETES = "v1.37.4"
 RUNTIME = "cri-o://1.37.5"
@@ -64,6 +64,7 @@ class Cluster:
 
     def __init__(self, work):
         self.work = work
+        self.site = Site(work / "site.key")
         ca_key, ca = work / "ca.key", work / "ca.crt"
         run("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=kubernetes",
             "-addext", "keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign",
@@ -139,7 +140,7 @@ class Node:
         mac = {"node": f"52:54:00:10:10:{index:02x}", "storage": f"52:54:00:10:20:{index:02x}"}
         nameservers = re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
         config.touch(0o600)
-        config.write_text(json.dumps({
+        config.write_text(cluster.site.sign(machine_id(self.work / "tpm"), 1, {
             "hostname": name,
             "network": {
                 "interfaces": [

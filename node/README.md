@@ -29,6 +29,9 @@ kernel; after that a change to the Rust code only relinks it.
   up.
 - `crates/var` — `crucible-var`, which makes and opens the encrypted `/var`.
   Stage 2 runs it before anything on `/var` is read.
+- `crates/trust` — checks a machine config's signature, machine and serial
+  number. `pkg/machineconfig` signs them, in Go.
+- `crates/tpm` — the few TPM commands a node uses.
 - `crates/dm` — creates device-mapper devices, for the root and `/var`.
 - `crates/init-api` — the protocol of the socket between them.
 - `image/` — the kernel config, the files on the root, and the scripts that
@@ -40,6 +43,8 @@ kernel; after that a change to the Rust code only relinks it.
   that a node opens it again after a reboot, and that it refuses one that's
   unencrypted, swapped, empty, in another machine, or opened under other
   Secure Boot keys.
+- `test/config.py` — checks that a node refuses a machine config that's
+  unsigned, changed, older, for another machine or from another site.
 - `test/kexec.py`, `crates/kexec-test` — check that root can't kexec a kernel
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test
@@ -57,8 +62,20 @@ each role. It holds a private key and a token, so it's readable only by root.
 
 An installer leaves it at `crucible/machine.json` on the EFI system
 partition. The node moves it to `/var` when it makes `/var`, and never reads
-it from there again. Until then it isn't encrypted or signed, which is why
+it from there again. Until then it isn't encrypted, which is why
 [the design](../docs/self-managed.md) takes the secrets out of it.
+
+The config is signed, and the agent checks it at every boot:
+
+- It's a [DSSE](https://github.com/secure-systems-lab/dsse) envelope, signed
+  with the site's ECDSA P-256 key.
+- It names the one machine it's for, by the SHA-256 of its TPM's endorsement
+  key (the P-256 one, from the TCG's template L-2). The agent writes that to
+  the console at every boot.
+- Its serial number only goes up. The TPM remembers the last one.
+- A machine belongs to the first site whose config it takes. The TPM
+  remembers the site's key, and nothing signed by another is taken again
+  until the TPM is cleared.
 
 ## /var
 

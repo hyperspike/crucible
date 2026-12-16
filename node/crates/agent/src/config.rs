@@ -1,15 +1,21 @@
 //! The machine config: the one document that describes a node.
 //!
-//! The installer writes it to /var, so it survives upgrades. It holds a
-//! bootstrap token and may hold the cluster CA's key, so only root reads it.
+//! The installer leaves it on the node, signed by the site (crates/trust), and
+//! /var keeps it, so it survives upgrades. It holds a bootstrap token and may
+//! hold the cluster CA's key, so only root reads it.
 
+use std::fs::{self, File};
+use std::io::ErrorKind;
 use std::net::IpAddr;
+use std::path::Path;
 
 use serde::Deserialize;
 
 use crate::Result;
 
 pub const PATH: &str = "/var/lib/crucible/machine.json";
+/// Where a reinstall that kept /var leaves a newer one. Nobody has checked it.
+pub const NEW: &str = "/var/lib/crucible/machine.json.new";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -129,9 +135,45 @@ fn is_dns_name(s: &str) -> bool {
         })
 }
 
+/// Puts a newer config in place of the current one if the check passes, and
+/// removes it if not, so a bad one can't stop a node that has a good one.
+pub fn adopt(new: &Path, current: &Path, check: impl FnOnce(&[u8]) -> Result<()>) -> Result<bool> {
+    let signed = match fs::read(new) {
+        Ok(signed) => signed,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if let Err(e) = check(&signed) {
+        fs::remove_file(new)?;
+        return Err(e);
+    }
+    fs::rename(new, current)?;
+    // The TPM is told of it next, and then the old one would be refused.
+    File::open(current.parent().ok_or("no directory")?)?.sync_all()?;
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_config_that_passes_replaces_the_current_one() {
+        let dir = std::env::temp_dir().join(format!("crucible-agent-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (new, current) = (dir.join("new"), dir.join("current"));
+        fs::write(&current, "old").unwrap();
+        let check = |signed: &[u8]| if signed == b"good" { Ok(()) } else { Err("bad".into()) };
+        assert!(!adopt(&new, &current, check).unwrap());
+        fs::write(&new, "planted").unwrap();
+        assert!(adopt(&new, &current, check).is_err());
+        assert!(!new.exists());
+        assert_eq!(fs::read(&current).unwrap(), b"old");
+        fs::write(&new, "good").unwrap();
+        assert!(adopt(&new, &current, check).unwrap());
+        assert_eq!(fs::read(&current).unwrap(), b"good");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn json(hostname: &str, interfaces: &str) -> String {
         format!(

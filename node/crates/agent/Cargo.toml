@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 crucible-init-api.workspace = true
+crucible-tpm.workspace = true
+crucible-trust.workspace = true
 futures-util = { version = "0.3", default-features = false }
 nix = { version = "0.32", features = ["fs", "hostname", "mount"] }
 rtnetlink = "0.20"
