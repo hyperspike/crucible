@@ -4,6 +4,7 @@
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
 //! The gRPC API comes later; see docs/self-managed.md.
 
+mod api_proxy;
 mod boot_key;
 mod ca;
 mod host;
@@ -81,6 +82,8 @@ fn main() {
         retry("say the node is configured", || host::write(Path::new(host::CONFIGURED), "", 0o644));
         log(&format!("{} is configured", machine.hostname));
     }
+    // kubelet and kubeadm may need it, and it ends with the agent.
+    retry("listen for the API server's clients", || api_proxy::start(&machine));
     // Its socket outlives a CRI-O that crashed, so only a connection counts.
     wait("CRI-O", || UnixStream::connect(CRIO).is_ok());
     if !kubeadm::is_done() {

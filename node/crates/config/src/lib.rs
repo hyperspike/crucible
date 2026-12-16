@@ -31,6 +31,10 @@ pub struct Machine {
     pub recovery_key: Option<String>,
     /// Servers that the node needs to open /var.
     pub boot_key: Option<BootKey>,
+    /// The API servers of the cluster's control-plane nodes. The agent passes
+    /// connections to 127.0.0.1:7443 on to one that answers.
+    #[serde(default)]
+    pub api_servers: Vec<SocketAddr>,
     /// Which disk to install on. Only the installer reads it.
     #[serde(default)]
     pub install_disk: InstallDisk,
@@ -153,6 +157,9 @@ impl Machine {
             if m.recovery_key.is_none() {
                 return Err("bootKey needs a recoveryKey, or losing the servers would lose /var".into());
             }
+        }
+        if m.api_servers.iter().any(|s| s.ip().is_loopback() || s.ip().is_unspecified() || s.port() == 0) {
+            return Err("apiServers are the control-plane nodes' own addresses and ports".into());
         }
         Ok(m)
     }
@@ -314,6 +321,18 @@ mod tests {
             assert_eq!(parse(&format!(r#"{recovery}, "bootKey": {servers}"#)).is_ok(), good, "{url}");
         }
         assert!(parse(&format!(r#", "bootKey": {{{servers}}}"#)).is_err(), "no recovery key");
+    }
+
+    #[test]
+    fn api_servers_are_other_machines_addresses() {
+        let parse = |servers: &str| {
+            let fields = format!(r#""apiServers": [{servers}], "hostname""#);
+            Machine::parse(&json("n1", NODE0).replacen(r#""hostname""#, &fields, 1))
+        };
+        assert_eq!(parse(r#""10.0.0.11:6443", "[fd00::11]:6443""#).unwrap().api_servers.len(), 2);
+        for bad in ["10.0.0.11", "cp1:6443", "127.0.0.1:7443", "0.0.0.0:6443", "10.0.0.11:0"] {
+            assert!(parse(&format!("{bad:?}")).is_err(), "{bad}");
+        }
     }
 
     #[test]
