@@ -73,7 +73,8 @@ another cluster's cloud resources.
   the encrypted `/var` with the TPM's key, `crates/trust` what checks a
   signed machine config (`pkg/machineconfig` signs it), `crates/attest` what
   gets a node its join token, `crates/recovery` what seals the disk's key to
-  the site's offline key (`internal/recovery` opens it), `crates/installer`
+  the site's offline key (`internal/recovery` opens it), `crates/boot-key` what
+  makes the TPM need a key server as well, `crates/installer`
   what installs a blank machine. `Dockerfile` builds the
   kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM,
   `test/kexec.py` tries to kexec past Secure Boot (with `crates/kexec-test`),
