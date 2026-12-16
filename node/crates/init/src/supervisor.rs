@@ -79,7 +79,7 @@ impl Supervisor {
         }
         for unit in &mut self.units {
             match unit.state {
-                State::Waiting if unit.service.after.is_none_or(|p| Path::new(p).exists()) => unit.start(now),
+                State::Waiting if unit.service.after.iter().all(|p| Path::new(p).exists()) => unit.start(now),
                 State::Backoff { until } if until <= now => unit.start(now),
                 State::Stopping { pid, deadline, again } if deadline <= now => {
                     log::error(&format!("{} didn't stop in time, killing it", unit.service.name));
@@ -229,6 +229,7 @@ impl Unit {
         cmd.args(&self.service.argv[1..])
             .env_clear()
             .env("PATH", "/usr/bin:/usr/sbin")
+            .env("HOME", "/")
             .current_dir("/")
             .stdin(Stdio::null())
             .stdout(Stdio::from(write.try_clone()?))
@@ -250,7 +251,8 @@ impl Unit {
 
     fn exited(&mut self, how: &str, success: bool, now: Instant) {
         // Workers the service left behind would hold on to its devices and
-        // sockets, and so get in the way of its next run.
+        // sockets, and so get in the way of its next run. Containers aren't
+        // among them: they and their monitors run in their pods' cgroups.
         self.kill_cgroup();
         self.output = None;
         match self.state {
@@ -328,8 +330,8 @@ mod tests {
     use super::*;
 
     static SERVICES: &[Service] = &[
-        Service { name: "daemon", argv: &["/x"], kind: Kind::Daemon, after: Some("/nonexistent") },
-        Service { name: "once", argv: &["/x"], kind: Kind::Oneshot, after: Some("/nonexistent") },
+        Service { name: "daemon", argv: &["/x"], kind: Kind::Daemon, after: &["/nonexistent"] },
+        Service { name: "once", argv: &["/x"], kind: Kind::Oneshot, after: &["/nonexistent"] },
     ];
 
     fn running(now: Instant) -> Supervisor {

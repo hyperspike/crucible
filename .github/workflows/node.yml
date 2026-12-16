@@ -29,3 +29,6 @@ jobs:
 
       - name: Build the image and boot it
         run: make node-test
+
+      - name: Make a cluster of two nodes and reboot it
+        run: make node-test-cluster

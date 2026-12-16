@@ -1,15 +1,16 @@
 #!/bin/sh
 # Makes a bootable disk of an image, as an installer would lay it out:
-# disk.sh <image dir> <kernel> <disk>. It needs no root and no loop devices.
+# disk.sh <image dir> <kernel> <disk> [<MiB of /var> [<directory to fill it from>]].
+# It needs no root and no loop devices.
 set -eu
-image=$1 kernel=$2 disk=$3
+image=$1 kernel=$2 disk=$3 var=${4:-512} files=${5:-}
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 uuid() { echo "$1" | sed -E 's/^(.{8})(.{4})(.{4})(.{4})(.{12})$/\1-\2-\3-\4-\5/'; }
 hash=$(cat "$image/root.hash")
 mib=1048576
-esp=256 root=1024 verity=16 var=512
+esp=256 root=1024 verity=16
 for part in "root.erofs $root" "root.verity $verity"; do
 	# shellcheck disable=SC2086 # a name and a size
 	set -- $part
@@ -41,5 +42,5 @@ put "$work/esp" 1
 put "$image/root.erofs" $((1 + esp))
 put "$image/root.verity" $((1 + esp + root))
 truncate -s ${var}M "$work/var"
-mkfs.ext4 -q -L crucible-var "$work/var"
+mkfs.ext4 -q -L crucible-var ${files:+-d "$files"} "$work/var"
 put "$work/var" $((1 + esp + root + verity))

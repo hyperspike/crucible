@@ -4,6 +4,7 @@
 use std::convert::Infallible;
 use std::fs::{self, File};
 use std::os::fd::AsFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -36,6 +37,9 @@ pub fn run() -> Result<Infallible> {
     mask.thread_block()?;
     let signals = SignalFd::with_flags(&mask, SfdFlags::SFD_NONBLOCK | SfdFlags::SFD_CLOEXEC)?;
 
+    // Mounts made in a pod have to reach the host and the other way round,
+    // which is how CSI drivers hand volumes to kubelet.
+    mount(None::<&str>, "/", None::<&str>, MsFlags::MS_SHARED | MsFlags::MS_REC, None::<&str>)?;
     mount_all()?;
     mount_var()?;
     let how = supervise(&signals)?;
@@ -72,6 +76,24 @@ fn mount_var() -> Result<()> {
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
     mount(Some(&block::node(&part)), "/var", Some("ext4"), flags, None::<&str>)
         .map_err(|e| format!("mount /var from {part}: {e}"))?;
+    // Two places have to allow programs to run. Pods run what they put in
+    // an emptyDir, and the CNI plugins are copied onto the node.
+    for dir in ["/var/lib/kubelet", "/var/lib/cni/bin"] {
+        fs::create_dir_all(dir)?;
+        let exec = flags.difference(MsFlags::MS_NOEXEC);
+        mount(Some(dir), dir, None::<&str>, MsFlags::MS_BIND, None::<&str>)
+            .and_then(|()| {
+                mount(None::<&str>, dir, None::<&str>, MsFlags::MS_BIND | MsFlags::MS_REMOUNT | exec, None::<&str>)
+            })
+            .map_err(|e| format!("mount {dir}: {e}"))?;
+    }
+    // Programs still use the old name, some from a chroot of the host.
+    if fs::symlink_metadata("/var/run").is_err() {
+        std::os::unix::fs::symlink("/run", "/var/run")?;
+    }
+    fs::create_dir_all("/var/tmp")?;
+    // Set afterwards, because creating it applies the umask.
+    fs::set_permissions("/var/tmp", fs::Permissions::from_mode(0o1777))?;
     log::info(&format!("/var on {part}"));
     Ok(())
 }
@@ -194,17 +216,89 @@ fn reap(supervisor: &mut Supervisor, now: Instant) {
     }
 }
 
+/// How long containers have to exit. Draining the node is what stops them
+/// properly; this is for what a drain leaves, such as etcd.
+const CONTAINERS_TIMEOUT: Duration = Duration::from_secs(20);
+
 fn shut_down(how: RebootMode) -> Result<Infallible> {
-    // Anything still running, so nothing keeps /var busy.
     let everyone = Pid::from_raw(-1);
+    let _ = kill(everyone, Signal::SIGTERM);
+    let deadline = Instant::now() + CONTAINERS_TIMEOUT;
+    while Instant::now() < deadline {
+        match waitpid(everyone, Some(WaitPidFlag::WNOHANG)) {
+            Err(Errno::ECHILD) => break,
+            Ok(WaitStatus::StillAlive) => std::thread::sleep(Duration::from_millis(50)),
+            _ => {}
+        }
+    }
     let _ = kill(everyone, Signal::SIGKILL);
     while waitpid(everyone, None).is_ok() {}
     sync();
-    match umount2("/var", MntFlags::empty()) {
-        Ok(()) => log::info("/var unmounted"),
-        // It has been synced, and its journal covers the rest.
-        Err(e) => log::error(&format!("unmount /var: {e}")),
+    // The last mounted first, so whatever is on top of another goes before it.
+    let mounts = mounts_on_var(&fs::read_to_string("/proc/self/mountinfo")?);
+    for target in mounts.iter().rev() {
+        if let Err(e) = umount2(target.as_str(), MntFlags::empty()) {
+            // It has been synced, and its journal covers the rest.
+            log::error(&format!("unmount {target}: {e}"));
+        }
+    }
+    if mounts_on_var(&fs::read_to_string("/proc/self/mountinfo")?).is_empty() {
+        log::info("/var unmounted");
     }
     log::info("going down");
     match reboot(how)? {}
+}
+
+/// The mounts that keep /var busy, in the order they were made: everything
+/// under it, and what is bound from it into /etc.
+fn mounts_on_var(mountinfo: &str) -> Vec<String> {
+    mountinfo
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .filter(|t| {
+            ["/var", "/etc"].iter().any(|d| t.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+        })
+        .map(unescape)
+        .collect()
+}
+
+/// Undoes the octal escapes mountinfo uses for spaces and the like.
+fn unescape(s: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = s.as_bytes();
+    while let [first, tail @ ..] = rest {
+        let code = tail.get(..3).and_then(|d| u8::from_str_radix(std::str::from_utf8(d).ok()?, 8).ok());
+        match code {
+            Some(code) if *first == b'\\' => {
+                out.push(code);
+                rest = &tail[3..];
+            }
+            _ => {
+                out.push(*first);
+                rest = tail;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_what_keeps_var_busy() {
+        let mountinfo = "20 1 253:4 / /var rw - ext4 /dev/vda4 rw\n\
+                         21 1 0:20 / /run rw - tmpfs tmpfs rw\n\
+                         22 20 0:30 / /var/lib/kubelet/a\\040b rw shared:1 - tmpfs tmpfs rw\n\
+                         23 1 0:31 / /etc rw - tmpfs tmpfs rw\n\
+                         24 1 0:32 / /various rw - tmpfs tmpfs rw\n";
+        assert_eq!(mounts_on_var(mountinfo), ["/var", "/var/lib/kubelet/a b", "/etc"]);
+    }
+
+    #[test]
+    fn timeouts_round_up() {
+        assert_eq!(timeout(Some(Duration::from_micros(1))), PollTimeout::from(1u8));
+        assert_eq!(timeout(None), PollTimeout::NONE);
+    }
 }

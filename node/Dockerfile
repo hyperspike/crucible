@@ -42,6 +42,7 @@ RUN meson setup out --prefix=/usr --sysconfdir=/etc --localstatedir=/var --build
     && ninja -C out udevadm systemd-hwdb ata_id scsi_id \
         rules.d/50-udev-default.rules rules.d/60-persistent-storage.rules
 # Only the rules and hardware data a server uses.
+COPY image/collect.sh /
 RUN set -eu; \
     install -D out/udevadm /udev/usr/bin/udevadm; \
     install -d /udev/usr/lib/systemd/network /udev/usr/lib/udev/rules.d /udev/usr/lib/udev/hwdb.d; \
@@ -56,28 +57,71 @@ RUN set -eu; \
        hwdb.d/20-pci-vendor-model.hwdb /udev/usr/lib/udev/hwdb.d/; \
     out/systemd-hwdb update --usr --strict --root=/udev; \
     rm -r /udev/usr/lib/udev/hwdb.d; \
-    install -d /udev/lib; \
-    cp -L /lib/ld-musl-x86_64.so.1 /udev/lib/; \
-    for f in out/udevadm out/ata_id out/scsi_id /usr/lib/libblkid.so.1; do \
-        ldd "$f" | awk '$2 == "=>" && $3 ~ /^\/(usr\/)?lib\/lib/ {print $3}'; \
-    done | sort -u | xargs -I{} cp -L {} /udev/usr/lib/; \
-    cp -L /usr/lib/libblkid.so.1 /udev/usr/lib/
+    /collect.sh /udev out/udevadm /usr/lib/libblkid.so.1; \
+    for f in out/ata_id out/scsi_id; do /collect.sh /tmp/unused "$f"; done; \
+    cp -n /tmp/unused/usr/lib/* /udev/usr/lib/
+
+# The programs kubelet and CSI drivers run on the host.
+FROM --platform=linux/amd64 ${ALPINE} AS host-tools
+RUN apk add --no-cache blkid ca-certificates-bundle coreutils e2fsprogs e2fsprogs-extra lsblk losetup mount \
+    umount util-linux-misc xfsprogs xfsprogs-extra
+COPY image/collect.sh /
+RUN set -eu; \
+    for p in blkid cp e2fsck fsck.ext4 fsck.xfs losetup lsblk mkfs.ext4 mkfs.xfs mount nsenter resize2fs umount \
+             xfs_growfs; do \
+        /collect.sh /tools "$(command -v $p)"; \
+    done; \
+    install -D -m 0644 /etc/ssl/certs/ca-certificates.crt /tools/etc/ssl/certs/ca-certificates.crt
+
+# Upstream's kubelet is the one program here that isn't static or linked to
+# musl. Nodes run that exact build, so they carry the glibc files it loads.
+FROM --platform=linux/amd64 debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS glibc
+
+# The container runtime and Kubernetes, from upstream's builds.
+FROM --platform=$BUILDPLATFORM ${ALPINE} AS kubernetes
+ARG CRIO_VERSION=1.37.5
+ARG CRIO_SHA256=6066bcf180d052e1d6a568fa2e5f32c0122449daf7b253e60afd1541898e9f39
+ARG KUBERNETES_VERSION=1.37.4
+ARG KUBELET_SHA256=a5ff029af81e589483737d40bf1e1a755bdee0cc84eebddcb270999cfbe209cf
+ARG KUBEADM_SHA256=f1f1220ac7efed54cae24a273207986317677c086f45c0ef95e4359b20bd7acd
+WORKDIR /build
+ADD https://storage.googleapis.com/cri-o/artifacts/cri-o.amd64.v${CRIO_VERSION}.tar.gz cri-o.tar.gz
+ADD https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/amd64/kubelet kubelet
+ADD https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/amd64/kubeadm kubeadm
+RUN set -eu; \
+    printf '%s  %s\n' "$CRIO_SHA256" cri-o.tar.gz "$KUBELET_SHA256" kubelet "$KUBEADM_SHA256" kubeadm | sha256sum -c -; \
+    tar xzf cri-o.tar.gz; \
+    mkdir -p /out/usr/bin /out/usr/lib/cni; \
+    install -m 0755 kubelet kubeadm cri-o/bin/crio cri-o/bin/crun cri-o/bin/conmonrs cri-o/bin/pinns /out/usr/bin/; \
+    cd cri-o/cni-plugins; \
+    install -m 0755 bandwidth bridge host-device host-local ipvlan loopback macvlan sbr static tuning vlan \
+        /out/usr/lib/cni/
 
 # The root: read-only, with a dm-verity hash tree beside it.
 FROM --platform=$BUILDPLATFORM ${ALPINE} AS root
-RUN apk add --no-cache erofs-utils cryptsetup
+RUN apk add --no-cache erofs-utils cryptsetup pax-utils
 WORKDIR /build
 COPY image/rootfs root
 COPY --from=udev /udev/usr root/usr
-COPY --from=udev /udev/lib/ root/usr/lib/
+COPY --from=host-tools /tools/ root/
+COPY --from=kubernetes /out/usr root/usr
+COPY --from=glibc /usr/lib64/ld-linux-x86-64.so.2 root/usr/lib64/
+COPY --from=glibc /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libpthread.so.0 \
+    /usr/lib/x86_64-linux-gnu/libresolv.so.2 root/usr/lib/x86_64-linux-gnu/
 COPY --from=binaries /out/ root/usr/bin/
 # The hash tree has no superblock and no salt; crates/init/src/verity.rs
 # says why. Times and UUID are fixed, so the same files make the same hash.
 RUN set -eu; \
     cd root; \
-    mkdir dev proc sys run tmp var; \
-    ln -s usr/bin bin; ln -s usr/bin sbin; ln -s bin usr/sbin; ln -s usr/lib lib; \
+    mkdir -p dev proc sys run tmp var usr/lib/modules usr/libexec/kubernetes/kubelet-plugins/volume/exec; \
+    ln -s usr/bin bin; ln -s usr/bin sbin; ln -s bin usr/sbin; ln -s usr/lib lib; ln -s usr/lib64 lib64; \
     ln -s ld-musl-x86_64.so.1 usr/lib/libc.musl-x86_64.so.1; \
+    : "a program whose loader or library is missing fails only when it runs"; \
+    scanelf -qRBF '%i#F' usr | sort -u | while read -r f; do test -e ".$f" || { echo "no loader $f"; exit 1; }; done; \
+    scanelf -qRBF '%n#F' usr | tr , '\n' | sort -u | while read -r f; do \
+        test -e "usr/lib/$f" || test -e "usr/lib/x86_64-linux-gnu/$f" || test -e "usr/lib64/$f" \
+            || { echo "no library $f"; exit 1; }; \
+    done; \
     cd ..; mkdir /out; \
     mkfs.erofs --quiet --all-root -T0 -U 00000000-0000-0000-0000-000000000000 -zlz4hc /out/root.erofs root; \
     blocks=$(($(stat -c %s /out/root.erofs) / 4096)); \
@@ -126,6 +170,6 @@ COPY --from=kernel /out/ /
 # What signs the kernel, makes a disk of the image and boots it in a VM.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        dosfstools e2fsprogs gdisk mtools openssl ovmf python3 python3-virt-firmware \
+        dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
         qemu-system-x86 sbsigntool \
     && rm -rf /var/lib/apt/lists/*

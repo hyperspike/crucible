@@ -7,6 +7,12 @@ publish.workspace = true
 
 [dependencies]
 crucible-init-api.workspace = true
+futures-util = { version = "0.3", default-features = false }
+nix = { version = "0.32", features = ["fs", "hostname", "mount"] }
+rtnetlink = "0.20"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "time", "net"] }
 
 [lints]
 workspace = true
