@@ -120,9 +120,11 @@ key.
 
 **The server can't run on the nodes that need it.** After a power cut
 everything would wait for everything else. It needs its own machine, or
-better two, that start without it. It doesn't protect against someone who
-takes that machine as well, so it belongs in another room, or at least
-another rack. A boot key alone opens nothing.
+better two, that start without it: a [site
+server](self-managed.md#site-servers), which can serve network boots, DHCP and
+DNS as well. It doesn't protect against someone who takes that machine as
+well, so it belongs in another room, or at least another rack. A boot key
+alone opens nothing.
 
 ### A new TPM for an old /var
 
@@ -302,7 +304,9 @@ and waits for it to become Ready after each:
 ### After a power cut
 
 Every node starts with no network service to depend on: the firmware boots
-the disk, the TPM opens `/var`, and the machine config is already there.
+the disk, the TPM opens `/var`, and the machine config is already there. Only a
+node that's set to need [a key from the network](#a-key-from-the-network) waits
+for that.
 Control-plane nodes form quorum, and workers keep retrying until they do. The
 boot server runs in the cluster, so nothing about a normal boot may need it.
 
@@ -323,9 +327,8 @@ attacking it:
 
 ## Open questions
 
-- **Where the key server runs** (see [A key from the
-  network](#a-key-from-the-network)), and whether control-plane nodes should
-  need it too.
+- **Which nodes need [a key from the network](#a-key-from-the-network),** and
+  whether control-plane nodes should.
 - **Machines without a TPM.** The proposal is to refuse them. Accepting one
   means trusting its network port.
 - **Who holds the keys.** The firmware keys sign revocations, and a leaked
