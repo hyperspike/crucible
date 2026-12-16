@@ -129,6 +129,11 @@ func (c Cluster) Secrets(ctx context.Context, id Identity) (*Secrets, error) {
 	return &Secrets{JoinToken: tokenID + "." + secret}, nil
 }
 
+// Made implements Machines. The cluster with the Machines is there already.
+func (Cluster) Made(context.Context, Identity, NewCluster) error {
+	return errors.New("this boot server belongs to a cluster, and its machines can't make another")
+}
+
 func (c Cluster) get(ctx context.Context, id string) (*v1alpha1.Machine, error) {
 	m := &v1alpha1.Machine{}
 	return m, c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: id}, m)

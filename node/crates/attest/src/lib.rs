@@ -21,6 +21,7 @@ pub use announce::{Facts, announce};
 
 const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
 const QUOTE: &[u8] = b"crucible attest v1 quote\n";
+const CLUSTER_QUOTE: &[u8] = b"crucible attest v1 quote, new cluster\n";
 const ANSWER_KEY: &[u8] = b"crucible attest v1 answer";
 const ANSWER: &[u8] = b"crucible attest v1 answer\n";
 
@@ -54,6 +55,17 @@ struct Finish {
     signature: String,
     pcrs: Vec<String>,
     event_log: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cluster: Option<String>,
+}
+
+/// What the node that makes a cluster tells the site about it. Both are
+/// certificates in PEM.
+#[derive(Serialize)]
+pub struct NewCluster {
+    pub ca: String,
+    /// For the admin's key, from that CA.
+    pub admin: String,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +77,10 @@ struct Answer {
 /// Attests to a server, and returns the secrets it has for this machine. Only
 /// an answer signed with the server's key is believed, and only this
 /// machine's TPM can have decrypted it.
-pub fn fetch(url: &str, server: &str, log: impl Fn(&str)) -> Result<Secrets> {
+///
+/// The TPM vouches for the cluster this machine is about to make, if it is, so
+/// the site knows whose CA it is.
+pub fn fetch(url: &str, server: &str, cluster: Option<&NewCluster>, log: impl Fn(&str)) -> Result<Secrets> {
     let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
         .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
     let mut tpm = Tpm::open()?;
@@ -73,17 +88,27 @@ pub fn fetch(url: &str, server: &str, log: impl Fn(&str)) -> Result<Secrets> {
     let mut attester = Attester::new(&mut tpm)?;
     let Begun { begin, challenged, session, secret } = begin(&mut attester, certificate, url, "attest/begin")?;
 
-    let extra = Sha256::new().chain_update(QUOTE).chain_update(&secret.0).finalize();
-    let quote = attester.quote(&extra.into())?;
+    let cluster = cluster.map(serde_json::to_vec).transpose()?;
+    let quote = attester.quote(&extra_data(&secret, cluster.as_deref()))?;
     let finish = serde_json::to_vec(&Finish {
         session,
         quote: STANDARD.encode(quote.attest),
         signature: STANDARD.encode(quote.signature),
         pcrs: quote.pcrs.iter().map(|p| STANDARD.encode(p)).collect(),
         event_log: STANDARD.encode(fs::read(EVENT_LOG).map_err(|e| format!("the firmware's event log: {e}"))?),
+        cluster: cluster.map(|c| STANDARD.encode(c)),
     })?;
     let answer = post(url, "attest/finish", &finish)?;
     open(&answer, &server, &secret, &transcript([&begin, &challenged, &finish]))
+}
+
+fn extra_data(secret: &Secret, cluster: Option<&[u8]>) -> [u8; 32] {
+    match cluster {
+        None => Sha256::new().chain_update(QUOTE).chain_update(&secret.0),
+        Some(c) => Sha256::new().chain_update(CLUSTER_QUOTE).chain_update(&secret.0).chain_update(Sha256::digest(c)),
+    }
+    .finalize()
+    .into()
 }
 
 /// Optional, and makers differ in how they store it. Whether to do without is

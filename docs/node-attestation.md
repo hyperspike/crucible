@@ -91,6 +91,7 @@ Only a TPM that holds both keys can recover the session secret
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
 | `eventLog` | The firmware's event log (`binary_bios_measurements`) |
+| `cluster` | Only from a node that makes a cluster, see [below](#a-new-cluster) |
 
 The quote's `extraData` is
 `SHA-256("crucible attest v1 quote\n" || session secret)`, so it's fresh and
@@ -134,6 +135,24 @@ second request's body, byte for byte as sent:
 
 Inside is JSON: `{"joinToken": "abcdef.0123456789abcdef"}`. The node refuses
 fields it doesn't know.
+
+## A new cluster
+
+The node that runs `kubeadm init` makes the cluster's CA, and has to tell the
+site which one it is. `cluster` is JSON, in base64, with two certificates in
+PEM: `ca`, and `admin`, which the CA issued for the admin key in the node's
+machine config. The quote's `extraData` is then
+`SHA-256("crucible attest v1 quote, new cluster\n" || session secret ||
+SHA-256(cluster))`, so the TPM vouches for the CA as it does for what the
+machine booted.
+
+The server also checks that the CA signed both certificates, and that the
+admin's is for a client, isn't a CA and is good for at most a day from now. A
+node whose clock is wrong fails that, and the server's log says what the clock
+was. It then keeps `<machine ID>.ca.crt` and `<machine ID>.admin.crt` in the
+`--secrets` directory. If the machine comes back with another CA, it's refused
+until someone removes the first. A boot server that belongs to a cluster
+(`--namespace`) takes no new ones.
 
 ## Announcing a machine
 
