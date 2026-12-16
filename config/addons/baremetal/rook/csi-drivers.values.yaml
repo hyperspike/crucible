@@ -1,0 +1,37 @@
+# ceph-csi's RBD and CephFS drivers. Rook finds them by name: its
+# namespace, then the driver.
+operatorConfig:
+  namespace: rook-ceph
+  driverSpecDefaults:
+    imageSet:
+      # Written by Rook's chart: the versions it was tested with.
+      name: rook-csi-operator-image-set-configmap
+# The chart writes its own defaults into each driver, where they win over
+# driverSpecDefaults, so these are set per driver.
+drivers:
+  rbd:
+    name: rook-ceph.rbd.csi.ceph.com
+    # Snapshots need the snapshot controller and its CRDs, which no add-on
+    # installs yet.
+    snapshotPolicy: none
+    nodePlugin: &node
+      priorityClassName: system-node-critical
+      # Any node may run a pod with a volume.
+      tolerations:
+        - operator: Exists
+    controllerPlugin: &controller
+      priorityClassName: system-cluster-critical
+      replicas: 2
+      tolerations:
+        - key: node-role.kubernetes.io/control-plane
+          operator: Exists
+          effect: NoSchedule
+  cephfs:
+    name: rook-ceph.cephfs.csi.ceph.com
+    snapshotPolicy: none
+    nodePlugin: *node
+    controllerPlugin: *controller
+  nfs:
+    enabled: false
+  nvmeof:
+    enabled: false
