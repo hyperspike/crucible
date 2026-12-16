@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+
+	"hyperspike.io/crucible/api/v1alpha1"
 )
 
 var machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
@@ -20,8 +22,46 @@ var machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // TPM's certificate says.
 type Dir string
 
-// Announce implements Machines. The server logs it, and nobody else asks.
-func (Dir) Announce(context.Context, Identity, Facts) error { return nil }
+// What Made adds to the machine's ID.
+const (
+	caSuffix    = ".ca.crt"
+	adminSuffix = ".admin.crt"
+	// What Announce does.
+	announcedSuffix = ".announced.json"
+)
+
+// Announce implements Machines. It writes <machine ID>.announced.json, the
+// Machine that a cluster would have made.
+func (d Dir) Announce(_ context.Context, id Identity, facts Facts) error {
+	if !machineID.MatchString(id.ID) {
+		return errors.New("the machine's ID is malformed")
+	}
+	path := filepath.Join(string(d), id.ID+announcedSuffix)
+	m := v1alpha1.Machine{}
+	raw, err := os.ReadFile(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		known, err := filepath.Glob(filepath.Join(string(d), "*"+announcedSuffix))
+		if err != nil {
+			return err
+		}
+		if len(known) >= maxWaiting {
+			return fmt.Errorf("%d machines already announced themselves; delete the files that aren't yours", len(known))
+		}
+	case err != nil:
+		return err
+	default:
+		if err := json.Unmarshal(raw, &m); err != nil {
+			return fmt.Errorf("%s: %w", path, err)
+		}
+	}
+	m.APIVersion, m.Kind, m.Name = v1alpha1.SchemeGroupVersion.String(), "Machine", id.ID
+	m.Status = facts.status(id, m.Status)
+	if raw, err = json.MarshalIndent(m, "", "  "); err != nil {
+		return err
+	}
+	return replace(path, string(raw)+"\n")
+}
 
 // Accepted implements Machines.
 func (d Dir) Accepted(_ context.Context, machine Identity) error {
@@ -30,8 +70,61 @@ func (d Dir) Accepted(_ context.Context, machine Identity) error {
 }
 
 // Secrets implements Machines.
-func (d Dir) Secrets(_ context.Context, machine Identity) (*Secrets, error) {
-	return d.read(machine.ID)
+func (d Dir) Secrets(_ context.Context, machine Identity, want []Secret) (*Secrets, error) {
+	has, err := d.read(machine.ID)
+	if err != nil {
+		return nil, err
+	}
+	out := &Secrets{}
+	for _, w := range want {
+		switch {
+		case w == WantJoinToken && has.JoinToken != "":
+			out.JoinToken = has.JoinToken
+		case w == WantVarKey && len(has.VarKey) > 0:
+			out.VarKey = has.VarKey
+		default:
+			return nil, fmt.Errorf("it wants %s, and %s.json has none", w, machine.ID)
+		}
+	}
+	return out, nil
+}
+
+// Made implements Machines. It writes <machine ID>.ca.crt and
+// <machine ID>.admin.crt. A machine that already made a cluster can't replace
+// it with another: if it was meant to start over, the files have to go first.
+func (d Dir) Made(_ context.Context, machine Identity, cluster NewCluster) error {
+	if _, err := d.read(machine.ID); err != nil {
+		return err
+	}
+	ca := filepath.Join(string(d), machine.ID+caSuffix)
+	known, err := os.ReadFile(ca)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		if err := replace(ca, cluster.CA); err != nil {
+			return err
+		}
+	case err != nil:
+		return err
+	case string(known) != cluster.CA:
+		return fmt.Errorf("the machine already made a cluster with another CA; delete %s if it's to start over", ca)
+	}
+	return replace(filepath.Join(string(d), machine.ID+adminSuffix), cluster.Admin)
+}
+
+// replace writes a file whole or not at all.
+func replace(path, text string) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".new-*")
+	if err != nil {
+		return err
+	}
+	_, err = f.WriteString(text)
+	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+	}
+	return err
 }
 
 func (d Dir) read(machine string) (*Secrets, error) {
@@ -50,8 +143,8 @@ func (d Dir) read(machine string) (*Secrets, error) {
 		// Without the error, which could quote the token.
 		return nil, fmt.Errorf("%s.json isn't valid", machine)
 	}
-	if s.JoinToken == "" {
-		return nil, fmt.Errorf("%s.json has no joinToken", machine)
+	if s.JoinToken == "" && len(s.VarKey) == 0 {
+		return nil, fmt.Errorf("%s.json has neither joinToken nor varKey", machine)
 	}
 	return &s, nil
 }

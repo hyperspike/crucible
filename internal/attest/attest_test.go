@@ -304,7 +304,7 @@ func (w *world) attest(g Gomega, change func(*finishRequest)) *Secrets {
 
 	extra := sha256.Sum256(append([]byte("crucible attest v1 quote\n"), secret...))
 	quote, signature := w.quote(g, extra[:])
-	req := finishRequest{Session: first.Session, Quote: quote, Signature: signature, PCRs: w.pcrs, EventLog: w.log}
+	req := finishRequest{Session: first.Session, Want: []Secret{WantJoinToken}, Quote: quote, Signature: signature, PCRs: w.pcrs, EventLog: w.log}
 	if change != nil {
 		change(&req)
 	}
@@ -489,7 +489,7 @@ func TestASessionEnds(t *testing.T) {
 	g.Expect(w.attest(g, func(r *finishRequest) {
 		g.Expect(os.Remove(w.file())).To(Succeed())
 	})).To(BeNil(), "no longer accepted")
-	_, err := w.secrets.Secrets(context.Background(), Identity{ID: "../" + w.id()})
+	_, err := w.secrets.Secrets(context.Background(), Identity{ID: "../" + w.id()}, []Secret{WantJoinToken})
 	g.Expect(err).To(MatchError(ErrNotAccepted))
 }
 

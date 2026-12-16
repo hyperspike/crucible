@@ -2,9 +2,9 @@ name: Node image
 
 on:
   push:
-    paths: [node/**, internal/attest/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
   pull_request:
-    paths: [node/**, internal/attest/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
 
 permissions: {}
 
@@ -38,5 +38,5 @@ jobs:
       - name: Install a blank machine over the network
         run: make node-test-install
 
-      - name: Make a cluster of three nodes and reboot it
+      - name: Make a cluster of three blank machines and reboot it
         run: make node-test-cluster

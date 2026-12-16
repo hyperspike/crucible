@@ -40,7 +40,10 @@ const (
 	AnnounceBeginPath  = "/v1/machines/begin"
 	AnnounceFinishPath = "/v1/machines/finish"
 
-	quoteLabel  = "crucible attest v1 quote\n"
+	quoteLabel = "crucible attest v1 quote\n"
+	// The quote of a node that makes a cluster also vouches for its CA.
+	clusterQuoteLabel = "crucible attest v1 quote, new cluster\n"
+
 	answerInfo  = "crucible attest v1 answer"
 	answerLabel = answerInfo + "\n"
 
@@ -52,9 +55,21 @@ const (
 	maxFinish = 4 << 20
 )
 
-// Secrets is what a node is given.
+// Secret is something a node can ask for.
+type Secret string
+
+const (
+	// WantJoinToken is a token to join the cluster with.
+	WantJoinToken Secret = "joinToken"
+	// WantVarKey is the key of a /var that another machine made.
+	WantVarKey Secret = "varKey"
+)
+
+// Secrets is what a node is given: what it asked for, and nothing else.
 type Secrets struct {
-	JoinToken string `json:"joinToken"`
+	JoinToken string `json:"joinToken,omitempty"`
+	// VarKey is encrypted to the node's TPM already, so it's opaque here.
+	VarKey []byte `json:"varKey,omitempty"`
 }
 
 // ErrNotAccepted means a machine isn't one of the site's.
@@ -69,6 +84,10 @@ type Identity struct {
 	Certificate v1alpha1.TPMCertificate
 	// Issuer of the certificate, if it's Verified.
 	Issuer string
+
+	// EndorsementKey and AttestationKey are TPMT_PUBLICs, and
+	// EndorsementCertificate is in DER, if there is one.
+	EndorsementKey, EndorsementCertificate, AttestationKey []byte
 }
 
 // Machines knows which machines are the site's.
@@ -77,9 +96,13 @@ type Machines interface {
 	Announce(ctx context.Context, machine Identity, facts Facts) error
 	// Accepted returns nil for an accepted machine, or ErrNotAccepted.
 	Accepted(ctx context.Context, machine Identity) error
-	// Secrets returns what an accepted machine may have, or ErrNotAccepted.
-	// It's asked only once the machine has attested.
-	Secrets(ctx context.Context, machine Identity) (*Secrets, error)
+	// Secrets returns all that an accepted machine wants, or an error, which
+	// is ErrNotAccepted if it isn't accepted. It's asked only once the machine
+	// has attested.
+	Secrets(ctx context.Context, machine Identity, want []Secret) (*Secrets, error)
+	// Made records the CA of the cluster that an accepted machine makes. It
+	// comes before Secrets, and may come again if the machine has to retry.
+	Made(ctx context.Context, machine Identity, cluster NewCluster) error
 }
 
 // Server answers nodes that attest.
@@ -183,7 +206,10 @@ func (s *Server) begin(purpose purpose) func(context.Context, []byte) (string, [
 			return "", nil, err
 		}
 		digest := sha256.Sum256(req.EndorsementKey)
-		machine := Identity{ID: hex.EncodeToString(digest[:])}
+		machine := Identity{
+			ID: hex.EncodeToString(digest[:]), EndorsementKey: req.EndorsementKey,
+			EndorsementCertificate: req.EndorsementCertificate, AttestationKey: req.AttestationKey,
+		}
 		var unverified error
 		machine.Certificate, machine.Issuer, unverified = s.makers.check(req.EndorsementKey, req.EndorsementCertificate)
 		if unverified != nil {
@@ -245,10 +271,13 @@ func (s *Server) take(token string, purpose purpose) (*session, error) {
 
 type finishRequest struct {
 	Session   string   `json:"session"`
+	Want      []Secret `json:"want"`
 	Quote     []byte   `json:"quote"`
 	Signature []byte   `json:"signature"`
 	PCRs      [][]byte `json:"pcrs"`
 	EventLog  []byte   `json:"eventLog"`
+	// Cluster is a NewCluster as JSON, as the bytes that the quote covers.
+	Cluster []byte `json:"cluster,omitempty"`
 }
 
 type finishAnswer struct {
@@ -265,15 +294,27 @@ func (s *Server) finish(ctx context.Context, body []byte) (string, []byte, error
 	if err != nil {
 		return "", nil, err
 	}
+	if err := checkWant(req.Want); err != nil {
+		return session.machine.ID, nil, err
+	}
 	fresh := sha256.Sum256(append([]byte(quoteLabel), session.secret...))
+	if len(req.Cluster) > 0 {
+		digest := sha256.Sum256(req.Cluster)
+		fresh = sha256.Sum256(slices.Concat([]byte(clusterQuoteLabel), session.secret, digest[:]))
+	}
 	if err := checkQuote(session.ak, req.Quote, req.Signature, fresh[:], req.PCRs); err != nil {
 		return session.machine.ID, nil, fmt.Errorf("quote: %w", err)
 	}
 	if err := s.policy.check(req.PCRs, req.EventLog); err != nil {
 		return session.machine.ID, nil, fmt.Errorf("what it booted: %w", err)
 	}
+	if len(req.Cluster) > 0 {
+		if err := s.made(ctx, session.machine, req.Cluster); err != nil {
+			return session.machine.ID, nil, fmt.Errorf("the cluster it makes: %w", err)
+		}
+	}
 	// Asked again, because it may have been dropped in the meantime.
-	secrets, err := s.machines.Secrets(ctx, session.machine)
+	secrets, err := s.machines.Secrets(ctx, session.machine, req.Want)
 	if err != nil {
 		return session.machine.ID, nil, err
 	}
@@ -283,6 +324,18 @@ func (s *Server) finish(ctx context.Context, body []byte) (string, []byte, error
 	}
 	answer, err := s.seal(plain, session, body)
 	return session.machine.ID, answer, err
+}
+
+func checkWant(want []Secret) error {
+	for i, w := range want {
+		if w != WantJoinToken && w != WantVarKey || slices.Contains(want[:i], w) {
+			return fmt.Errorf("it wants %q, which isn't a secret, or asks for it twice", w)
+		}
+	}
+	if len(want) == 0 {
+		return errors.New("it doesn't say what it wants")
+	}
+	return nil
 }
 
 // seal encrypts the secrets so that only the TPM that recovered the session's

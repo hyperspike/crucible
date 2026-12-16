@@ -87,10 +87,12 @@ Only a TPM that holds both keys can recover the session secret
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
+| `want` | What it asks for, a list: `joinToken`, `varKey` |
 | `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
 | `eventLog` | The firmware's event log (`binary_bios_measurements`) |
+| `cluster` | Only from a node that makes a cluster, see [below](#a-new-cluster) |
 
 The quote's `extraData` is
 `SHA-256("crucible attest v1 quote\n" || session secret)`, so it's fresh and
@@ -132,8 +134,33 @@ second request's body, byte for byte as sent:
 - `signature` is over `"crucible attest v1 answer\n" || T || sealed`. The node
   checks it before it decrypts.
 
-Inside is JSON: `{"joinToken": "abcdef.0123456789abcdef"}`. The node refuses
-fields it doesn't know.
+Inside is JSON with what the node asked for, and nothing else:
+
+| Field | What it is |
+| --- | --- |
+| `joinToken` | A token to join the cluster with, such as `abcdef.0123456789abcdef`. A server in a cluster makes it only when it's asked for |
+| `varKey` | The key of a `/var` that another machine made, encrypted to this machine's TPM by `crucible recovery transfer`, in base64 |
+
+If one of them isn't there the server refuses the request. The node refuses
+fields it doesn't know, and an answer without what it asked for.
+
+## A new cluster
+
+The node that runs `kubeadm init` makes the cluster's CA, and has to tell the
+site which one it is. `cluster` is JSON, in base64, with two certificates in
+PEM: `ca`, and `admin`, which the CA issued for the admin key in the node's
+machine config. The quote's `extraData` is then
+`SHA-256("crucible attest v1 quote, new cluster\n" || session secret ||
+SHA-256(cluster))`, so the TPM vouches for the CA as it does for what the
+machine booted.
+
+The server also checks that the CA signed both certificates, and that the
+admin's is for a client, isn't a CA and is good for at most a day from now. A
+node whose clock is wrong fails that, and the server's log says what the clock
+was. It then keeps `<machine ID>.ca.crt` and `<machine ID>.admin.crt` in the
+`--secrets` directory. If the machine comes back with another CA, it's refused
+until someone removes the first. A boot server that belongs to a cluster
+(`--namespace`) takes no new ones.
 
 ## Announcing a machine
 
@@ -147,7 +174,7 @@ installer announces it, so that someone can accept it:
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer. It's no good for `/v1/attest/finish` |
-| `facts` | JSON, in base64: `manufacturer`, `model`, `serial` and `macs` |
+| `facts` | JSON, in base64: `manufacturer`, `model`, `serial`, `macs`, and the `recoveryRecord` of a `/var` on the disk, 4096 bytes in base64 |
 | `proof` | HMAC-SHA256, with the session secret as key, over `"crucible machine v1 announce\n" \|\| T` |
 
 `T` is as above, over the first request's body, its answer's body, and the

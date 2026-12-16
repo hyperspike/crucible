@@ -68,7 +68,8 @@ kernel; after that a change to the Rust code only relinks it.
   a blank machine becomes a node over the network, that a reinstall keeps
   `/var` and takes a newer config, and that an altered root, another site's
   config or a planted one changes nothing.
-- `test/cluster.py` — checks that three VMs form a cluster, that pods on
+- `test/cluster.py` — checks that three blank VMs become a cluster, the last two
+  through its own `Machine`s, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
   it comes back after every node reboots at once.
@@ -77,12 +78,12 @@ kernel; after that a change to the Rust code only relinks it.
 
 The agent waits for `/var/lib/crucible/machine.json`;
 `crates/config` describes it. `test/cluster.py` makes one for
-each role. It holds a private key and a token, so it's readable only by root.
+each role. It holds no secrets: the node
+[attests](../docs/node-attestation.md) for its join token.
 
 An installer leaves it at `crucible/machine.json` on the EFI system
 partition. The node moves it to `/var` the next time it boots, beside the one
-it has if this was a reinstall. Until then it isn't encrypted, which is why
-[the design](../docs/self-managed.md) takes the secrets out of it.
+it has if this was a reinstall. Until then it isn't encrypted.
 
 The config is signed, and the agent checks it at every boot:
 
@@ -95,6 +96,32 @@ The config is signed, and the agent checks it at every boot:
 - A machine belongs to the first site whose config it takes. The TPM
   remembers the site's key, and nothing signed by another is taken again
   until the TPM is cleared.
+
+### Making a cluster
+
+The first node's config has `"action": "Init"` and the public half of the
+admin's key, which you make and keep:
+
+```sh
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out admin.key
+openssl pkey -in admin.key -pubout -outform DER | base64    # kubeadm.admin
+```
+
+The node makes the [cluster's CA](../docs/self-managed.md#the-clusters-ca). When
+it attests, `crucible netboot` writes `<machine ID>.ca.crt` and
+`<machine ID>.admin.crt` to the `--secrets` directory, and logs the CA's hash
+for the other nodes' `caCertHashes`. With those and your key:
+
+```sh
+export KUBECONFIG=admin.conf
+kubectl config set-cluster site --server https://<first node>:6443 --certificate-authority <machine ID>.ca.crt
+kubectl config set-credentials admin --client-key admin.key --client-certificate <machine ID>.admin.crt
+kubectl config set-context site --cluster site --user admin
+kubectl config use-context site
+```
+
+The certificate is good for a day, so set up another way in before then. The
+node's clock has to be right, or the server refuses it.
 
 ## /var
 
@@ -205,7 +232,7 @@ flags:
 | --- | --- |
 | `--secrets-key`, `--site-key`, `--kernel-certificate` | What the server signs with, and what it expects of a node |
 | `--namespace` | The namespace of the cluster's [`Machine`s](../docs/resources.md#machine). The machine appears there, and once you accept it, it gets a join token |
-| `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. The server logs the ones that announce themselves |
+| `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. One that announces itself is logged, and written to `<machine ID>.announced.json` |
 | `--tpm-makers` | The TPM makers' certificates, to tell a TPM from a program that pretends to be one |
 
 The installer fetches the root and the kernel into memory, and checks both

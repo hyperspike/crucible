@@ -325,23 +325,29 @@ a NodePool draws from accepted Machines assigned to it.
 
 ### The cluster's CA
 
-Decided, not built yet. No private key travels in a machine config or
-user-data:
+No private key travels in a machine config or user-data:
 
 - The first control-plane node makes the CA itself, and its key stays on the
   encrypted `/var`.
-- The machine config holds only a public key, the seed's. The seed sends the
-  first node's agent a certificate request signed with its own key, and gets
-  back a short-lived admin certificate and the CA's hash.
-- The node signs that answer with a key its TPM attested, so the seed knows
-  which machine made the CA.
-- The seed puts the hash in the other nodes' join configuration. Further
-  control-plane nodes get the CA over the agents' API, encrypted to each
-  one's attested TPM key, rather than from kubeadm's `--upload-certs`.
+- The machine config holds only a public key, the admin's, as
+  `kubeadm.admin`. The seed will have one of its own.
+- While the node [attests](node-attestation.md#a-new-cluster) it sends back the
+  CA's certificate and one it issued for that key. The TPM vouches for both,
+  so the site knows which machine made the CA. The node opens no port for it.
+- The admin's certificate is good for a day, which is meant for setting up
+  another way in. It's in the group `kubeadm:cluster-admins`, whose rights
+  come from a ClusterRoleBinding and can be taken away.
+- The CA's hash goes in the other nodes' join configuration.
 
-This needs the agent's API, disk encryption and TPM attestation. Until they
-exist, the test clusters put the CA's key in the first node's machine config,
-which a real cluster must not.
+**Who else can get the key.** Whoever is root on the node, and whoever holds
+the site's offline `recoveryKey`, because that opens `/var`. Without a
+`recoveryKey` there's another risk: if the node's TPM is lost, so is the CA's
+key. The node logs a warning then.
+
+**Not built yet: more than one control-plane node.** The others need the same
+CA. They'll get it from the first, encrypted to each one's attested TPM key,
+rather than from kubeadm's `--upload-certs`. Until then the only copy of the key
+is on the first node.
 
 ### Site survey
 

@@ -57,7 +57,9 @@ class CrucibleServer:
     """`crucible netboot`, which also checks the firmware's event log."""
 
     def __init__(self, program, images, keys, site, interface="eth0", address="127.0.0.1", port=18080,
-                 makers=None):
+                 makers=None, kubeconfig=None):
+        """With a kubeconfig, machines are the cluster's. Without, accept() is
+        how they're accepted."""
         self.port, self.work = port, Path(tempfile.mkdtemp())
         self.secrets = self.work / "secrets"
         self.secrets.mkdir()
@@ -70,8 +72,10 @@ class CrucibleServer:
         self.log = self.work / "log"
         self.process = subprocess.Popen(
             [program, "netboot", "--interface", interface, "--address", f"{address}:{port}", "--images", images,
-             "--machines", self.work, "--secrets", self.secrets, "--secrets-key", key, "--site-key", public,
-             "--kernel-certificate", keys / "db.crt", *(["--tpm-makers", makers] if makers else [])], stderr=open(self.log, "wb"))
+             "--machines", self.work, *(["--namespace", "default"] if kubeconfig else ["--secrets", self.secrets]),
+             "--secrets-key", key, "--site-key", public,
+             "--kernel-certificate", keys / "db.crt", *(["--tpm-makers", makers] if makers else [])], stderr=open(self.log, "wb"),
+            env={**os.environ, "KUBECONFIG": str(kubeconfig or "")})
         for _ in range(100):
             if "serving network boots" in self.log.read_text():
                 return
@@ -81,6 +85,14 @@ class CrucibleServer:
 
     def accept(self, machine):
         (self.secrets / f"{machine}.json").write_text(json.dumps({"joinToken": TOKEN}))
+
+    def made(self, machine):
+        """The CA and the admin's certificate of the cluster a machine made."""
+        return [self.secrets / f"{machine}.{name}.crt" for name in ("ca", "admin")]
+
+    def serve(self, machine, config):
+        """Gives a machine its config when it boots the installer."""
+        (self.work / f"{machine}.json").write_text(config)
 
     def public(self):
         return public_key(self.key)

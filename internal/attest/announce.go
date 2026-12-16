@@ -1,6 +1,7 @@
 package attest
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,12 +10,19 @@ import (
 	"net"
 	"unicode"
 	"unicode/utf8"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"hyperspike.io/crucible/api/v1alpha1"
 )
 
 const (
 	announceLabel = "crucible machine v1 announce\n"
 	maxFact       = 128
 	maxMACs       = 64
+
+	recordSize  = 4096
+	recordStart = "crucible-recovery 1\n"
 )
 
 // Facts are what a machine says of itself before it's accepted. Its TPM doesn't
@@ -24,6 +32,24 @@ type Facts struct {
 	Model        string   `json:"model,omitempty"`
 	Serial       string   `json:"serial,omitempty"`
 	MACs         []string `json:"macs,omitempty"`
+	// RecoveryRecord is from the start of the disk's /var, if it has one.
+	RecoveryRecord []byte `json:"recoveryRecord,omitempty"`
+}
+
+// status is a Machine's after it announced itself.
+func (f Facts) status(id Identity, before v1alpha1.MachineStatus) v1alpha1.MachineStatus {
+	now := metav1.Now()
+	s := before
+	s.Certificate, s.CertificateIssuer = id.Certificate, id.Issuer
+	s.Manufacturer, s.Model, s.Serial, s.MACs = f.Manufacturer, f.Model, f.Serial, f.MACs
+	s.EndorsementKey, s.EndorsementCertificate = id.EndorsementKey, id.EndorsementCertificate
+	s.AttestationKey, s.LastAnnounced = id.AttestationKey, &now
+	// An installer that doesn't find one, because a disk is slow to appear
+	// for example, doesn't make the last one wrong.
+	if f.RecoveryRecord != nil {
+		s.RecoveryRecord = f.RecoveryRecord
+	}
+	return s
 }
 
 func (f Facts) check() error {
@@ -37,6 +63,9 @@ func (f Facts) check() error {
 				return errors.New("a fact has characters that can't be printed")
 			}
 		}
+	}
+	if r := f.RecoveryRecord; r != nil && (len(r) != recordSize || !bytes.HasPrefix(r, []byte(recordStart))) {
+		return errors.New("the recovery record isn't one")
 	}
 	if len(f.MACs) > maxMACs {
 		return errors.New("there are too many MAC addresses")
@@ -84,6 +113,7 @@ func (s *Server) announce(ctx context.Context, body []byte) (string, []byte, err
 	}
 	s.log.Info("a machine announced itself", "machine", session.machine.ID,
 		"certificate", session.machine.Certificate, "issuer", session.machine.Issuer,
-		"manufacturer", facts.Manufacturer, "model", facts.Model, "serial", facts.Serial, "macs", facts.MACs)
+		"manufacturer", facts.Manufacturer, "model", facts.Model, "serial", facts.Serial, "macs", facts.MACs,
+		"recoveryRecord", facts.RecoveryRecord != nil)
 	return session.machine.ID, []byte("{}"), nil
 }

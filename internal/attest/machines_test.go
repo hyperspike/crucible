@@ -11,7 +11,6 @@ import (
 	"crypto/x509/pkix"
 	"encoding/asn1"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"math/big"
 	"net/http"
@@ -21,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/go-tpm/tpm2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -63,10 +63,7 @@ func newMaker(g Gomega, name string) *maker {
 }
 
 func (m *maker) bundle(g Gomega) *Makers {
-	block := func(c *x509.Certificate) []byte {
-		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
-	}
-	makers, err := ParseMakers(slices.Concat(block(m.intermediate), block(m.root)))
+	makers, err := ParseMakers([]byte(inPEM(m.intermediate) + inPEM(m.root)))
 	g.Expect(err).NotTo(HaveOccurred())
 	return makers
 }
@@ -125,7 +122,7 @@ func TestOnlyATrustedMakersCertificateIsVerified(t *testing.T) {
 	g.Expect(state).To(Equal(v1alpha1.TPMUnverified))
 	g.Expect(err).To(MatchError(ContainSubstring("no TPM maker is trusted")))
 
-	_, err = ParseMakers(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ours.intermediate.Raw}))
+	_, err = ParseMakers([]byte(inPEM(ours.intermediate)))
 	g.Expect(err).To(HaveOccurred())
 }
 
@@ -170,7 +167,10 @@ func TestAMachineAnnouncesOnlyItself(t *testing.T) {
 	facts := Facts{Manufacturer: "Supermicro", Serial: "S1", MACs: []string{testMAC}}
 
 	g.Expect(w.announce(g, facts, nil)).To(Equal(http.StatusOK))
-	g.Expect(known.announced).To(Equal([]Identity{{ID: w.id(), Certificate: v1alpha1.TPMMissing}}))
+	g.Expect(known.announced).To(Equal([]Identity{{
+		ID: w.id(), Certificate: v1alpha1.TPMMissing,
+		EndorsementKey: tpm2.Marshal(w.ekPublic), AttestationKey: tpm2.Marshal(w.akPublic),
+	}}))
 	g.Expect(known.facts).To(Equal([]Facts{facts}))
 
 	// Someone with another TPM, who has only seen this one's key.
@@ -185,6 +185,7 @@ func TestAMachineAnnouncesOnlyItself(t *testing.T) {
 		Facts{Serial: "\x1b[2J"}, Facts{Model: string(slices.Repeat([]byte("x"), 129))},
 		Facts{MACs: []string{"not one"}}, Facts{MACs: slices.Repeat([]string{testMAC}, 65)},
 		map[string]string{"accepted": "true"},
+		Facts{RecoveryRecord: []byte(recordStart)}, Facts{RecoveryRecord: make([]byte, recordSize)},
 	} {
 		g.Expect(w.announce(g, bad, nil)).To(Equal(http.StatusForbidden), fmt.Sprint(bad))
 	}
@@ -197,6 +198,55 @@ func TestAMachineAnnouncesOnlyItself(t *testing.T) {
 	code, _ := w.post(FinishPath, must(g, finishRequest{Session: first.Session}))
 	g.Expect(code).To(Equal(http.StatusForbidden))
 	g.Expect(w.server.sessions).NotTo(HaveKey(first.Session))
+}
+
+func record(text string) []byte {
+	return append([]byte(recordStart+text), make([]byte, recordSize-len(recordStart)-len(text))...)
+}
+
+func TestMachinesInADirectory(t *testing.T) {
+	g := NewWithT(t)
+	w := newWorld(t, g)
+	announced := func() *v1alpha1.Machine {
+		raw, err := os.ReadFile(filepath.Join(string(w.secrets), w.id()+announcedSuffix))
+		g.ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		m := &v1alpha1.Machine{}
+		g.ExpectWithOffset(1, json.Unmarshal(raw, m)).To(Succeed())
+		return m
+	}
+	g.Expect(w.announce(g, Facts{Serial: "S1", RecoveryRecord: record("a")}, nil)).To(Equal(http.StatusOK))
+	m := announced()
+	g.Expect(m.Name).To(Equal(w.id()))
+	g.Expect(m.Kind).To(Equal("Machine"))
+	g.Expect(m.Status.EndorsementKey).To(Equal(tpm2.Marshal(w.ekPublic)))
+	g.Expect(m.Status.AttestationKey).To(Equal(tpm2.Marshal(w.akPublic)))
+	g.Expect(m.Status.RecoveryRecord).To(Equal(record("a")))
+	// The file that says so isn't one that accepts a machine.
+	g.Expect(os.Remove(w.file())).To(Succeed())
+	g.Expect(w.secrets.Accepted(t.Context(), Identity{ID: w.id()})).To(MatchError(ErrNotAccepted))
+
+	g.Expect(w.announce(g, Facts{Serial: "S2"}, nil)).To(Equal(http.StatusOK))
+	m = announced()
+	g.Expect(m.Status.Serial).To(Equal("S2"))
+	g.Expect(m.Status.RecoveryRecord).To(Equal(record("a")))
+
+	g.Expect(os.WriteFile(w.file(), must(g, Secrets{VarKey: []byte("sealed")}), 0o600)).To(Succeed())
+	want := func(want ...Secret) *Secrets {
+		return w.attest(g, func(r *finishRequest) { r.Want = want })
+	}
+	g.Expect(want(WantVarKey)).To(Equal(&Secrets{VarKey: []byte("sealed")}))
+	g.Expect(want(WantJoinToken)).To(BeNil(), "it has none")
+	g.Expect(want(WantVarKey, WantJoinToken)).To(BeNil(), "it has only one of them")
+	g.Expect(want()).To(BeNil(), "nothing")
+	g.Expect(want("caKey")).To(BeNil(), "something unknown")
+	g.Expect(want(WantVarKey, WantVarKey)).To(BeNil(), "twice")
+
+	for i := range maxWaiting - 1 {
+		g.Expect(os.WriteFile(filepath.Join(string(w.secrets), fmt.Sprint(i)+announcedSuffix), nil, 0o600)).To(Succeed())
+	}
+	g.Expect(w.announce(g, Facts{}, nil)).To(Equal(http.StatusOK), "a known machine")
+	w.machine = newMachine(g)
+	g.Expect(w.announce(g, Facts{}, nil)).To(Equal(http.StatusForbidden), "one too many")
 }
 
 func TestMachinesInACluster(t *testing.T) {
@@ -270,6 +320,21 @@ func TestMachinesInACluster(t *testing.T) {
 	g.Expect(w.attest(g, nil)).To(BeNil())
 	g.Expect(tokens()).To(HaveLen(2))
 	w.boot(w.site, w.good())
+
+	// Another machine's disk: its key is given out without a token.
+	wantKey := func(r *finishRequest) { r.Want = []Secret{WantVarKey} }
+	g.Expect(w.attest(g, wantKey)).To(BeNil(), "there's none yet")
+	g.Expect(w.announce(g, Facts{Serial: "S1", RecoveryRecord: record("b")}, nil)).To(Equal(http.StatusOK))
+	m = get()
+	g.Expect(m.Status.RecoveryRecord).To(Equal(record("b")))
+	g.Expect(m.Status.EndorsementCertificate).To(Equal(w.certificate))
+	m.Spec.VarKey = make([]byte, 4096)
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(w.attest(g, wantKey)).To(Equal(&Secrets{VarKey: m.Spec.VarKey}))
+	g.Expect(tokens()).To(HaveLen(2))
+	m = get()
+	m.Spec.VarKey = make([]byte, 4200)
+	g.Expect(c.Update(ctx, m)).NotTo(Succeed())
 
 	// Announcing again leaves it accepted, and no certificate needs saying so.
 	certificate := w.certificate

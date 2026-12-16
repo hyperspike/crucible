@@ -75,10 +75,24 @@ spec:
                   what it booted, it gets a token to join this cluster with. Check that
                   the machine is yours first, by its serial number for example.
                 type: boolean
+              varKey:
+                description: |-
+                  varKey gives the machine the key of a /var that another machine made,
+                  for a disk that outlived its machine's TPM. `crucible recovery transfer`
+                  makes it. It's encrypted to this machine's TPM, which decrypts it
+                  whatever OS is running. So remove it once the node has started: until
+                  then, whoever can read it and has the machine can get the disk's key.
+                format: byte
+                maxLength: 5464
+                type: string
             type: object
           status:
             description: status is what the machine said of itself
             properties:
+              attestationKey:
+                description: attestationKey is the key the TPM attests with, a TPMT_PUBLIC.
+                format: byte
+                type: string
               certificate:
                 description: certificate says whether a maker vouches for the machine's
                   TPM.
@@ -91,13 +105,26 @@ spec:
                 description: certificateIssuer is who issued the TPM's certificate,
                   if it's Verified.
                 type: string
+              endorsementCertificate:
+                description: |-
+                  endorsementCertificate is the TPM maker's certificate for that key, in
+                  DER, if the TPM has one.
+                format: byte
+                type: string
+              endorsementKey:
+                description: |-
+                  endorsementKey is the TPM's endorsement key, a TPMT_PUBLIC. The
+                  machine's name is its SHA-256.
+                format: byte
+                type: string
               lastAnnounced:
                 description: lastAnnounced is when the machine last booted the installer.
                 format: date-time
                 type: string
               lastAttested:
-                description: lastAttested is when the machine last got a token to
-                  join with.
+                description: |-
+                  lastAttested is when the machine last attested and got what it asked
+                  for, such as a token to join with.
                 format: date-time
                 type: string
               macs:
@@ -111,6 +138,13 @@ spec:
                 type: string
               model:
                 description: model of the machine, as its firmware has it.
+                type: string
+              recoveryRecord:
+                description: |-
+                  recoveryRecord is what the site's recovery key needs to open the /var on
+                  the machine's disk. It's no secret. If the disk came from another
+                  machine, `crucible recovery transfer` makes varKey from it.
+                format: byte
                 type: string
               serial:
                 description: serial number of the machine, as its firmware has it.
