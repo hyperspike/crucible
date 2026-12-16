@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use crucible_init_api::{Request, SOCKET};
@@ -25,6 +26,11 @@ use crate::{Result, block, cmdline, log};
 
 /// The GPT name of the persistent partition.
 const VAR: &str = "crucible-var";
+/// The GPT name of the EFI system partition, where an installer leaves the
+/// machine config.
+const ESP: &str = "crucible-esp";
+/// Opens /var with a key from the TPM.
+const VAR_OPENER: &str = "/usr/bin/crucible-var";
 
 pub fn run() -> Result<Infallible> {
     // Ctrl-Alt-Del becomes a SIGINT to PID 1, and so a clean reboot, instead
@@ -57,6 +63,8 @@ fn mount_all() -> Result<()> {
         ("tmpfs", "/dev/shm", sealed, "mode=1777"),
         ("cgroup2", "/sys/fs/cgroup", sealed, "nsdelegate"),
         ("bpf", "/sys/fs/bpf", sealed, "mode=0700"),
+        // Where the kernel shows the firmware's log of what it measured.
+        ("securityfs", "/sys/kernel/security", sealed, ""),
         ("efivarfs", "/sys/firmware/efi/efivars", sealed, ""),
     ] {
         // /dev is a devtmpfs, so directories in it have to be made.
@@ -68,13 +76,21 @@ fn mount_all() -> Result<()> {
     Ok(())
 }
 
-/// Mounts /var from the disk the root is on.
+/// Mounts /var, encrypted, from the disk the root is on. Static pods run as
+/// root from /var, so one that this node didn't make must never be mounted.
 fn mount_var() -> Result<()> {
     let root = cmdline::root(&fs::read_to_string("/proc/cmdline")?)?;
     let disk = block::root_disk(&root.data_uuid())?;
     let part = block::wait("PARTNAME", VAR, Some(&disk))?;
+    let esp = block::wait("PARTNAME", ESP, Some(&disk))?;
+    // It says in the kernel log why it fails.
+    let opened = Command::new(VAR_OPENER).arg(block::node(&part)).arg(block::node(&esp)).output()?;
+    if !opened.status.success() {
+        return Err(format!("{VAR_OPENER} didn't open {part}: {}", opened.status).into());
+    }
+    let device = String::from_utf8(opened.stdout)?;
     let flags = MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
-    mount(Some(&block::node(&part)), "/var", Some("ext4"), flags, None::<&str>)
+    mount(Some(device.trim_end()), "/var", Some("ext4"), flags, None::<&str>)
         .map_err(|e| format!("mount /var from {part}: {e}"))?;
     // Two places have to allow programs to run. Pods run what they put in
     // an emptyDir, and the CNI plugins are copied onto the node.
@@ -94,7 +110,7 @@ fn mount_var() -> Result<()> {
     fs::create_dir_all("/var/tmp")?;
     // Set afterwards, because creating it applies the umask.
     fs::set_permissions("/var/tmp", fs::Permissions::from_mode(0o1777))?;
-    log::info(&format!("/var on {part}"));
+    log::info(&format!("/var on {part}, encrypted"));
     Ok(())
 }
 

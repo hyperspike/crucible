@@ -1,11 +1,14 @@
 """UEFI VMs that run a node image, for the tests beside this file."""
 
+import base64
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -21,12 +24,25 @@ PANIC = r"Kernel panic - not syncing"
 
 
 class VM:
-    """A VM with its serial console in a file."""
+    """A VM with its serial console in a file. Its software TPM keeps its state
+    in the directory tpm, or it has none if that's None."""
 
-    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=()):
+    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=(), tpm="tpm"):
         self.console = work / "console"
         self.console.write_bytes(b"")
         qmp = work / "qmp"
+        self.tpm, device = None, []
+        if tpm:
+            state, control = work / tpm, work / "tpm.sock"
+            state.mkdir(exist_ok=True)
+            control.unlink(missing_ok=True)
+            self.tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}", "--terminate",
+                                         "--ctrl", f"type=unixio,path={control}"])
+            while not control.exists():
+                assert self.tpm.poll() is None, "swtpm didn't start"
+                time.sleep(0.05)
+            device = ["-chardev", f"socket,id=tpm,path={control}", "-tpmdev", "emulator,id=tpm0,chardev=tpm",
+                      "-device", "tpm-crb,tpmdev=tpm0"]
         self.process = subprocess.Popen([
             "qemu-system-x86_64", "-nodefaults", "-display", "none", "-no-reboot",
             "-machine", "q35,smm=on", "-accel", ACCEL,
@@ -36,7 +52,7 @@ class VM:
             "-drive", f"if=pflash,format=raw,unit=1,file={variables}",
             "-drive", f"if=none,id=disk,format=raw,file={disk}",
             "-device", "virtio-blk-pci,drive=disk",
-            *nic,
+            *device, *nic,
             "-serial", f"file:{self.console}", "-qmp", f"unix:{qmp},server,wait=off",
         ])
         while not qmp.exists():
@@ -76,6 +92,9 @@ class VM:
     def stop(self):
         self.process.kill()
         self.process.wait()
+        if self.tpm:
+            self.tpm.kill()
+            self.tpm.wait()
 
     def ctrl_alt_delete(self):
         """Asks crucible-init to reboot."""
@@ -88,14 +107,61 @@ class VM:
         assert "/var unmounted" in self.output(), "/var wasn't unmounted"
 
 
-def firmware_variables(keys, path):
-    """Makes a variable store with Secure Boot on and only our key enrolled."""
+def machine_id(state):
+    """Makes a machine's software TPM in the directory, and returns what the
+    node will call the machine. tpm2-tools works it out, not our own code."""
+    state.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}", "--server",
+                                "type=tcp,port=2321", "--ctrl", "type=tcp,port=2322", "--flags",
+                                "not-need-init,startup-clear"])
+        try:
+            for attempt in range(50):
+                done = subprocess.run(["tpm2_createek", "-T", "swtpm:host=127.0.0.1,port=2321", "-G", "ecc",
+                                       "-c", f"{tmp}/context", "-u", f"{tmp}/public"], capture_output=True, text=True)
+                if done.returncode == 0:
+                    break
+                time.sleep(0.1)
+            assert done.returncode == 0, done.stderr
+            # A TPM2B_PUBLIC: two bytes of length, then what the name covers.
+            return hashlib.sha256(Path(f"{tmp}/public").read_bytes()[2:]).hexdigest()
+        finally:
+            tpm.kill()
+            tpm.wait()
+
+
+class Site:
+    """A site's key, which signs machine configs as pkg/machineconfig does."""
+
+    TYPE = "application/vnd.crucible.machine-config.v1+json"
+
+    def __init__(self, path):
+        self.key = path
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path], check=True)
+        self.public = subprocess.run(["openssl", "ec", "-in", path, "-pubout", "-outform", "DER"], check=True,
+                                     capture_output=True).stdout
+
+    def sign(self, machine, serial, config):
+        payload = json.dumps({"machine": machine, "serial": serial, "config": config}).encode()
+        signed = f"DSSEv1 {len(self.TYPE)} {self.TYPE} {len(payload)} ".encode() + payload
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key], input=signed, check=True,
+                             capture_output=True).stdout
+        b64 = lambda b: base64.b64encode(b).decode()
+        return json.dumps({"payloadType": self.TYPE, "payload": b64(payload),
+                           "signatures": [{"keyid": b64(self.public), "sig": b64(sig)}]})
+
+
+def firmware_variables(keys, path, *others):
+    """Makes a variable store with Secure Boot on and only our key enrolled,
+    and any other certificates given."""
     shutil.copy(FIRMWARE / "OVMF_VARS_4M.fd", path)
     cert = str(keys / "db.crt")
     subprocess.run(["virt-fw-vars", "--loglevel", "ERROR", "--inplace", path,
                     "--set-pk", OWNER, cert, "--add-kek", OWNER, cert,
-                    "--add-db", OWNER, cert, "--sb"], check=True)
+                    "--add-db", OWNER, cert, *(a for c in others for a in ("--add-db", OWNER, str(c))), "--sb"],
+                   check=True)
 
 
 def make_disk(image, kernel, disk, *var):
+    """Makes a disk, with /var's size in MiB and a machine config if given."""
     subprocess.run(["sh", HERE.parent / "image/disk.sh", image, image / kernel, disk, *map(str, var)], check=True)

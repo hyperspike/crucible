@@ -16,6 +16,11 @@ pub fn root(cmdline: &str) -> Result<verity::Root> {
     verity::Root::new(blocks.parse()?, hash)
 }
 
+/// Whether this kernel is a release's installer, not a node's.
+pub fn is_installer(cmdline: &str) -> bool {
+    cmdline.split_ascii_whitespace().any(|w| w.starts_with("crucible.install="))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

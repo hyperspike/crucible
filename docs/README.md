@@ -25,6 +25,8 @@
   the control plane.
 - [Trusting and repairing nodes](node-trust.md) (design): what a node proves
   when it boots, what survives on `/var`, kexec, and repair without a person.
+- [Attesting a node](node-attestation.md): how a node proves which machine it
+  is and what it booted, and gets its join token.
 - [On-prem plan](on-prem.md) (design): running Rook/Ceph on bare metal,
   with Multus beside Cilium.
 

@@ -10,6 +10,7 @@ make node-lint    # rustfmt, clippy, unit tests
 make node-image   # dist/node: the signed kernel, root and hash tree
 make node-test    # boot them in a UEFI VM with Secure Boot on
 make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts and CoreDNS
+make node-test-install  # install a blank VM over the network
 make node-test-cluster  # make a cluster of three VMs, and reboot it
 ```
 
@@ -27,16 +28,42 @@ kernel; after that a change to the Rust code only relinks it.
 - `crates/agent` — `crucible-agent`. It reads the machine config, configures
   the network, builds `/etc`, runs kubeadm once, and reports when the node is
   up.
+- `crates/var` — `crucible-var`, which makes and opens the encrypted `/var`.
+  Stage 2 runs it before anything on `/var` is read.
+- `crates/trust` — checks a machine config's signature, machine and serial
+  number. `pkg/machineconfig` signs them, in Go.
+- `crates/attest` — proves to the cluster which machine this is and what it
+  booted, and gets its join token
+  ([the protocol](../docs/node-attestation.md)).
+- `crates/tpm` — the few TPM commands a node uses.
+- `crates/dm` — creates device-mapper devices, for the root and `/var`.
+- `crates/installer` — `crucible-installer`, which installs a node from the
+  network (see [Installing](#installing)).
+- `crates/config`, `crates/net` — the machine config, and what applies its
+  network part. The agent and the installer share them.
 - `crates/init-api` — the protocol of the socket between them.
 - `image/` — the kernel config, the files on the root, and the scripts that
   sign a kernel and lay out a disk.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
+- `test/var.py` — checks that nothing on `/var` can be read from the disk,
+  that a node opens it again after a reboot, and that it refuses one that's
+  unencrypted, swapped, empty, in another machine, or opened under other
+  Secure Boot keys.
+- `test/config.py` — checks that a node refuses a machine config that's
+  unsigned, changed, older, for another machine or from another site.
+- `test/attest.py` — checks that a node gets its join token from a server it
+  can trust, and that a machine taken over with another site's config can't.
+  `make node-test` runs it against a stand-in for the server, and `make
+  node-test-install` against `crucible netboot`.
 - `test/kexec.py`, `crates/kexec-test` — check that root can't kexec a kernel
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test
   kernel, and never in the image.
+- `test/install.py` — checks that a blank machine becomes a node over the
+  network, that a reinstall keeps `/var` and takes a newer config, and that an
+  altered root, another site's config or a planted one changes nothing.
 - `test/cluster.py` — checks that three VMs form a cluster, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
@@ -44,10 +71,89 @@ kernel; after that a change to the Rust code only relinks it.
 
 ## The machine config
 
-The agent waits for `/var/lib/crucible/machine.json`, which the installer
-will write; `crates/agent/src/config.rs` describes it. `test/cluster.py`
-makes one for each role. It holds a private key and a token, so it's
-readable only by root.
+The agent waits for `/var/lib/crucible/machine.json`;
+`crates/config` describes it. `test/cluster.py` makes one for
+each role. It holds a private key and a token, so it's readable only by root.
+
+An installer leaves it at `crucible/machine.json` on the EFI system
+partition. The node moves it to `/var` the next time it boots, beside the one
+it has if this was a reinstall. Until then it isn't encrypted, which is why
+[the design](../docs/self-managed.md) takes the secrets out of it.
+
+The config is signed, and the agent checks it at every boot:
+
+- It's a [DSSE](https://github.com/secure-systems-lab/dsse) envelope, signed
+  with the site's ECDSA P-256 key.
+- It names the one machine it's for, by the SHA-256 of its TPM's endorsement
+  key (the P-256 one, from the TCG's template L-2). The agent writes that to
+  the console at every boot.
+- Its serial number only goes up. The TPM remembers the last one.
+- A machine belongs to the first site whose config it takes. The TPM
+  remembers the site's key, and nothing signed by another is taken again
+  until the TPM is cleared.
+
+## /var
+
+`/var` is encrypted with a key that only this machine's TPM has, so a node
+needs a TPM 2.0 and Secure Boot. An installer leaves the partition empty, and
+the node formats it the first time it boots.
+
+The TPM gives out the key only while PCR 7, its record of the firmware's
+Secure Boot settings and keys, is what it was then. Nothing on the disk says
+how it's encrypted, so there's nothing to tamper with: a `/var` this node
+didn't make decrypts to noise, and the node panics instead of starting.
+
+- **A disk is never formatted twice.** A machine whose TPM has a key refuses
+  an empty disk, and one without a key refuses a disk that's in use. To start
+  over on purpose, clear the TPM in the firmware's setup and empty the
+  partition.
+- **There's no other way in yet.** Clearing the TPM, replacing the mainboard
+  or changing the firmware's Secure Boot keys loses `/var`. The first 16 MiB
+  are kept free for a LUKS2 header, which will hold a recovery key.
+- **It isn't authenticated.** Someone with the disk can't read it or choose
+  what it says, but can damage it or put back older blocks.
+
+## Installing
+
+A blank machine boots the **installer** from the network: the node's kernel
+with another initramfs. It needs UEFI HTTP Boot, a TPM 2.0 and Secure Boot
+with crucible's key enrolled. `crucible netboot` serves it, on a machine on
+the same network. The site's own DHCP server keeps giving out the addresses.
+
+```sh
+sudo crucible netboot --interface eth0 --images dist/node --machines machines/
+```
+
+`machines/` has each machine's signed [config](#the-machine-config), named
+`<machine ID>.json`. A machine you don't know yet asks for one that isn't
+there, and the server logs its ID. `installDisk` in the config says which disk
+to use. Every field is optional:
+
+```json
+{"installDisk": {"minSize": 400000000000, "model": "SAMSUNG*", "serial": "S4EVNX0"}}
+```
+
+The installer fetches the root and the kernel into memory, and checks both
+against hashes in its own signed command line, so it installs its own release
+or nothing. It refuses a machine config the node would refuse. Only then does it write to the disk:
+
+- **An empty disk** gets the node, if it's the only one that matches. If two
+  do, the installer refuses.
+- **A disk with a node on it** is reinstalled, and `/var` is kept. The node
+  checks the machine config again before it replaces the one it has.
+- **Any other disk** is never written to, whatever `installDisk` says. Wipe it
+  first to use it.
+
+If it fails, it says why on the console, reboots and tries again.
+
+A machine whose TPM has the key of a `/var` that isn't there is refused.
+
+**Don't serve secrets with it yet.** Configs are signed but not encrypted, and
+anyone who knows a machine's ID can fetch its config, which still holds a
+token. A machine that has no site yet also takes the first config signed by
+anyone. Attestation closes the first
+([design](../docs/self-managed.md#machine-identity)). There is also no
+fallback for firmware without HTTP Boot.
 
 ## The image
 
@@ -55,6 +161,7 @@ readable only by root.
 | --- | --- |
 | `kernel.efi`, `kernel.signed.efi` | The kernel, with its initramfs and command line built in |
 | `root.erofs`, `root.verity` | The root and its dm-verity hash tree |
+| `installer.efi`, `installer.signed.efi` | The installer |
 | `root.hash`, `cmdline` | The root hash, and the command line that carries it |
 
 The root and hash partitions are found by their UUIDs, which are the two

@@ -6,13 +6,13 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+crucible-attest.workspace = true
+crucible-config.workspace = true
 crucible-init-api.workspace = true
-futures-util = { version = "0.3", default-features = false }
+crucible-net.workspace = true
+crucible-tpm.workspace = true
+crucible-trust.workspace = true
 nix = { version = "0.32", features = ["fs", "hostname", "mount"] }
-rtnetlink = "0.20"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["rt", "time", "net"] }
 
 [lints]
 workspace = true
