@@ -48,6 +48,10 @@ def sha256(*parts):
     return hashlib.sha256(b"".join(parts)).digest()
 
 
+def transcript(*parts):
+    return sha256(*(x for p in parts for x in (struct.pack(">Q", len(p)), p)))
+
+
 def sized(data):
     n = struct.unpack(">H", data[:2])[0]
     return data[2:2 + n], data[2 + n:]
@@ -164,7 +168,10 @@ class Server:
                            check=True, capture_output=True)
             blob = (tmp / "out").read_bytes()[8:]  # after a magic number and a version
         split = 2 + struct.unpack(">H", blob[:2])[0]
-        answer = json.dumps({"session": "one", "credential": b64(blob[:split]), "secret": b64(blob[split:])}).encode()
+        assert len(base64.b64decode(asked["nonce"])) == 32, "nothing fresh from the node"
+        said = transcript(body, b"one", blob[:split], blob[split:])
+        answer = json.dumps({"session": "one", "credential": b64(blob[:split]), "secret": b64(blob[split:]),
+                             "signature": b64(self.key.sign(b"crucible attest v1 begin\n" + said, P256))}).encode()
         self.sessions["one"] = (ak, secret, body, answer)
         return answer
 
@@ -190,7 +197,7 @@ class Server:
         assert base64.b64decode(asked["eventLog"]), "no event log"
         assert pcrs[8] == sha256(bytes(32), sha256(self.site.public)), "another site's node"
 
-        t = sha256(*(part for b in (*before, body) for part in (struct.pack(">Q", len(b)), b)))
+        t = transcript(*before, body)
         sealing = HKDF(hashes.SHA256(), 32, t, b"crucible attest v1 answer").derive(secret)
         sealed = AESGCM(sealing).encrypt(bytes(12), json.dumps({"joinToken": TOKEN}).encode(), None)
         signed = self.key.sign(b"crucible attest v1 answer\n" + t + sealed, P256)

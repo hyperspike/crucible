@@ -121,9 +121,15 @@ func replace(path, text string) error {
 	if err = errors.Join(err, f.Sync(), f.Close()); err == nil {
 		err = os.Rename(f.Name(), path)
 	}
-	if err != nil {
-		_ = os.Remove(f.Name())
+	if err == nil {
+		// The name has to outlive a power cut too.
+		dir, openErr := os.Open(filepath.Dir(path))
+		if openErr != nil {
+			return openErr
+		}
+		return errors.Join(dir.Sync(), dir.Close())
 	}
+	_ = os.Remove(f.Name())
 	return err
 }
 

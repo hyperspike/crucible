@@ -1,8 +1,10 @@
 //! The node's side of docs/node-attestation.md.
 
 mod announce;
+mod bootkey;
 
 use std::fs;
+use std::io::Read;
 use std::time::Duration;
 
 use aes_gcm::aead::{Aead, KeyInit};
@@ -18,12 +20,15 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use announce::{Facts, announce};
+pub use bootkey::{boot_key_id, fetch_boot_key, give_boot_key};
 
 const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
 const QUOTE: &[u8] = b"crucible attest v1 quote\n";
 const CLUSTER_QUOTE: &[u8] = b"crucible attest v1 quote, new cluster\n";
 const ANSWER_KEY: &[u8] = b"crucible attest v1 answer";
 const ANSWER: &[u8] = b"crucible attest v1 answer\n";
+const BEGIN: &[u8] = b"crucible attest v1 begin\n";
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a node can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -33,6 +38,8 @@ pub enum Want {
     JoinToken,
     /// The key of a /var that another machine made, encrypted to this TPM.
     VarKey,
+    /// The key this node gave the server before. `fetch_boot_key` asks for it.
+    BootKey,
 }
 
 /// The answer, with what was asked for.
@@ -46,6 +53,7 @@ pub struct Secrets {
 struct Sealed {
     join_token: Option<String>,
     var_key: Option<String>,
+    boot_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -55,6 +63,9 @@ struct Begin {
     #[serde(skip_serializing_if = "Option::is_none")]
     endorsement_certificate: Option<String>,
     attestation_key: String,
+    /// So that the server's answer can't be one from an earlier boot.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nonce: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +73,7 @@ struct Challenge {
     session: String,
     credential: String,
     secret: String,
+    signature: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -75,6 +87,10 @@ struct Finish {
     event_log: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     cluster: Option<String>,
+    #[serde(rename = "bootKeyID", skip_serializing_if = "Option::is_none")]
+    boot_key_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    give_boot_key: Option<String>,
 }
 
 /// What the node that makes a cluster tells the site about it. Both are
@@ -105,28 +121,48 @@ pub fn fetch(
     cluster: Option<&NewCluster>,
     log: impl Fn(&str),
 ) -> Result<Secrets> {
+    let ask = Ask { want, cluster, ..Ask::default() };
+    let sealed = exchange(url, server, &ask, TIMEOUT, log)?;
+    Ok(Secrets { join_token: sealed.join_token, var_key: sealed.var_key.map(|k| STANDARD.decode(k)).transpose()? })
+}
+
+#[derive(Default)]
+struct Ask<'a> {
+    want: &'a [Want],
+    cluster: Option<&'a NewCluster>,
+    boot_key_id: Option<&'a str>,
+    give_boot_key: Option<&'a Secret>,
+}
+
+fn exchange(url: &str, server: &str, ask: &Ask, timeout: Duration, log: impl Fn(&str)) -> Result<Sealed> {
     let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
         .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
     let mut tpm = Tpm::open()?;
     let certificate = certificate(&mut tpm, &log);
     let mut attester = Attester::new(&mut tpm)?;
-    let Begun { begin, challenged, session, secret } = begin(&mut attester, certificate, url, "attest/begin")?;
+    let Begun { begin, challenged, session, secret } = begin(&mut attester, certificate, url, Some(&server), timeout)?;
 
-    let cluster = cluster.map(serde_json::to_vec).transpose()?;
+    let cluster = ask.cluster.map(serde_json::to_vec).transpose()?;
     let quote = attester.quote(&extra_data(&secret, cluster.as_deref()))?;
     let finish = serde_json::to_vec(&Finish {
         session,
-        want: want.to_vec(),
+        want: ask.want.to_vec(),
         quote: STANDARD.encode(quote.attest),
         signature: STANDARD.encode(quote.signature),
         pcrs: quote.pcrs.iter().map(|p| STANDARD.encode(p)).collect(),
         event_log: STANDARD.encode(fs::read(EVENT_LOG).map_err(|e| format!("the firmware's event log: {e}"))?),
         cluster: cluster.map(|c| STANDARD.encode(c)),
+        boot_key_id: ask.boot_key_id.map(str::to_owned),
+        give_boot_key: match ask.give_boot_key {
+            Some(key) => Some(STANDARD.encode(bootkey::seal(key, &secret, &transcript(&[&begin, &challenged]))?)),
+            None => None,
+        },
     })?;
-    let answer = post(url, "attest/finish", &finish)?;
-    let secrets = open(&answer, &server, &secret, &transcript([&begin, &challenged, &finish]))?;
-    if secrets.join_token.is_some() != want.contains(&Want::JoinToken)
-        || secrets.var_key.is_some() != want.contains(&Want::VarKey)
+    let answer = post(url, "attest/finish", &finish, timeout)?;
+    let secrets = open(&answer, &server, &secret, &transcript(&[&begin, &challenged, &finish]))?;
+    if secrets.join_token.is_some() != ask.want.contains(&Want::JoinToken)
+        || secrets.var_key.is_some() != ask.want.contains(&Want::VarKey)
+        || secrets.boot_key.is_some() != ask.want.contains(&Want::BootKey)
     {
         return Err("the answer isn't what this node asked for".into());
     }
@@ -160,21 +196,39 @@ struct Begun {
     secret: Secret,
 }
 
-fn begin(attester: &mut Attester, certificate: Option<Vec<u8>>, url: &str, path: &str) -> Result<Begun> {
+/// Attests if it's given the server's key, and announces if not: a machine that
+/// isn't a node yet knows no server.
+fn begin(
+    attester: &mut Attester,
+    certificate: Option<Vec<u8>>,
+    url: &str,
+    server: Option<&VerifyingKey>,
+    timeout: Duration,
+) -> Result<Begun> {
+    let mut nonce = [0; 32];
+    fs::File::open("/dev/urandom")?.read_exact(&mut nonce)?;
     let begin = serde_json::to_vec(&Begin {
         endorsement_key: STANDARD.encode(&attester.endorsement_key),
         endorsement_certificate: certificate.map(|c| STANDARD.encode(c)),
         attestation_key: STANDARD.encode(&attester.attestation_key),
+        nonce: server.map(|_| STANDARD.encode(nonce)),
     })?;
-    let challenged = post(url, path, &begin)?;
+    let path = if server.is_some() { "attest/begin" } else { "machines/begin" };
+    let challenged = post(url, path, &begin, timeout)?;
     let challenge: Challenge = serde_json::from_slice(&challenged)?;
-    let secret = attester.activate(&STANDARD.decode(&challenge.credential)?, &STANDARD.decode(&challenge.secret)?)?;
+    let (credential, sealed) = (STANDARD.decode(&challenge.credential)?, STANDARD.decode(&challenge.secret)?);
+    if let Some(server) = server {
+        let said = transcript(&[&begin, challenge.session.as_bytes(), &credential, &sealed]);
+        let signature = challenge.signature.ok_or("the server doesn't sign its first answer; is it an older one?")?;
+        verify(server, &[BEGIN, &said].concat(), &signature)?;
+    }
+    let secret = attester.activate(&credential, &sealed)?;
     Ok(Begun { begin, challenged, session: challenge.session, secret })
 }
 
-fn post(url: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
+fn post(url: &str, path: &str, body: &[u8], timeout: Duration) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(30)))
+        .timeout_global(Some(timeout))
         // It only ever talks to the server the site named.
         .max_redirects(0)
         .proxy(None)
@@ -189,7 +243,7 @@ fn post(url: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
 }
 
 /// What both sides said, so that an answer fits no other exchange.
-fn transcript(bodies: [&[u8]; 3]) -> [u8; 32] {
+fn transcript(bodies: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
     for body in bodies {
         hash.update((body.len() as u64).to_be_bytes());
@@ -198,24 +252,30 @@ fn transcript(bodies: [&[u8]; 3]) -> [u8; 32] {
     hash.finalize().into()
 }
 
-fn open(answer: &[u8], server: &VerifyingKey, secret: &Secret, transcript: &[u8; 32]) -> Result<Secrets> {
+/// Anyone can make an answer that this TPM decrypts. Only the site's server can
+/// sign one.
+fn verify(server: &VerifyingKey, message: &[u8], signature: &str) -> Result<()> {
+    let signature = Signature::from_der(&STANDARD.decode(signature)?).map_err(|_| "its signature is malformed")?;
+    Ok(server.verify(message, &signature).map_err(|_| "the answer isn't from the site's secrets server")?)
+}
+
+/// For one message of a session: the key is used once, so the nonce can be
+/// fixed.
+fn cipher(secret: &Secret, transcript: &[u8; 32], info: &[u8]) -> Result<Aes256Gcm> {
+    let mut key = Secret(vec![0; 32]);
+    Hkdf::<Sha256>::new(Some(transcript), &secret.0).expand(info, &mut key.0).map_err(|e| e.to_string())?;
+    Ok(Aes256Gcm::new_from_slice(&key.0).map_err(|e| e.to_string())?)
+}
+
+fn open(answer: &[u8], server: &VerifyingKey, secret: &Secret, transcript: &[u8; 32]) -> Result<Sealed> {
     let answer: Answer = serde_json::from_slice(answer)?;
     let sealed = STANDARD.decode(answer.sealed)?;
-    let signature =
-        Signature::from_der(&STANDARD.decode(answer.signature)?).map_err(|_| "its signature is malformed")?;
-    server
-        .verify(&[ANSWER, transcript, &sealed].concat(), &signature)
-        .map_err(|_| "the answer isn't from the site's secrets server")?;
-
-    let mut key = Secret(vec![0; 32]);
-    Hkdf::<Sha256>::new(Some(transcript), &secret.0).expand(ANSWER_KEY, &mut key.0).map_err(|e| e.to_string())?;
-    let cipher = Aes256Gcm::new_from_slice(&key.0).map_err(|e| e.to_string())?;
-    // The key is used once, so the nonce can be fixed.
-    let opened = cipher.decrypt(&Nonce::from([0; 12]), sealed.as_slice()).map_err(|_| "the answer doesn't decrypt")?;
+    verify(server, &[ANSWER, transcript, &sealed].concat(), &answer.signature)?;
+    let opened = cipher(secret, transcript, ANSWER_KEY)?
+        .decrypt(&Nonce::from([0; 12]), sealed.as_slice())
+        .map_err(|_| "the answer doesn't decrypt")?;
     // Not serde's own message, which could quote a secret.
-    let sealed: Sealed =
-        serde_json::from_slice(&Secret(opened).0).map_err(|_| "the answer isn't what a node expects")?;
-    Ok(Secrets { join_token: sealed.join_token, var_key: sealed.var_key.map(|k| STANDARD.decode(k)).transpose()? })
+    Ok(serde_json::from_slice(&Secret(opened).0).map_err(|_| "the answer isn't what a node expects")?)
 }
 
 #[cfg(test)]
@@ -256,6 +316,6 @@ mod tests {
 
     #[test]
     fn a_transcript_keeps_the_bodies_apart() {
-        assert_ne!(transcript([b"ab", b"c", b""]), transcript([b"a", b"bc", b""]));
+        assert_ne!(transcript(&[b"ab", b"c", b""]), transcript(&[b"a", b"bc", b""]));
     }
 }
