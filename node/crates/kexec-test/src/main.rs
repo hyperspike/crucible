@@ -24,6 +24,8 @@ const SLOT: u64 = 64 << 20;
 const FILES: [&str; 5] = ["signed", "unsigned", "altered", "stranger", "initramfs"];
 /// What the initramfs on the disk would add, if the kernel unpacked it.
 const INJECTED: &str = "/injected";
+/// libc doesn't have it for every machine the linter runs on.
+const KEXEC_FILE_LOAD: libc::c_long = if cfg!(target_arch = "x86_64") { 320 } else { 294 };
 const KEXEC_FILE_NO_INITRAMFS: libc::c_ulong = 4;
 
 fn main() -> ExitCode {
@@ -88,7 +90,8 @@ fn run() -> Result<std::convert::Infallible> {
     disk.write_all(&[1])?;
     disk.sync_all()?;
     println!("kexec-test: starting the signed kernel with an unsigned initramfs");
-    Ok(reboot(RebootMode::RB_KEXEC)?)
+    let Err(e) = reboot(RebootMode::RB_KEXEC);
+    Err(format!("kexec: {e}").into())
 }
 
 fn load(kernel: &str, initramfs: Option<&str>) -> std::io::Result<()> {
@@ -101,7 +104,7 @@ fn load(kernel: &str, initramfs: Option<&str>) -> std::io::Result<()> {
     // valid for the length given, which counts its NUL.
     let done = unsafe {
         libc::syscall(
-            libc::SYS_kexec_file_load,
+            KEXEC_FILE_LOAD,
             kernel.as_raw_fd(),
             fd,
             cmdline.count_bytes() + 1,
