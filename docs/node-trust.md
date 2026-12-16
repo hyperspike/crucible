@@ -128,7 +128,7 @@ alone opens nothing.
 
 ### A new TPM for an old /var
 
-Not built. After a mainboard is replaced, the disk is fine but belongs to a
+After a mainboard is replaced, the disk is fine but belongs to a
 machine that's gone, because a machine's ID comes from its TPM. The new one
 has to be accepted like any other, and needs the disk's key:
 
@@ -149,7 +149,9 @@ has to be accepted like any other, and needs the disk's key:
    accepts. The TPM decrypts the result, the node checks that it opens `/var`,
    and the TPM keeps it under PCR 7 as if the node had made it.
 5. The node writes a new recovery record in place of the old one. A person
-   deletes the old `Machine`, so it can't attest if it's ever repaired.
+   deletes the old `Machine`, so it can't attest if it's ever repaired. They also
+   remove the transferred key from the new `Machine`: whoever can read it there
+   and has the machine no longer needs the server.
 
 Both locks in steps 3 and 4 are needed. Without the TPM's, the server could
 read every disk it transfers. Without the server's, a thief with the machine
@@ -163,7 +165,9 @@ command checks the TPM maker's certificate too, if there is one.
 
 This encrypts to the attestation key before the machine asks, so that key has
 to be the same at every boot. It is, because the TPM derives it from a fixed
-template; a test has to keep it so.
+template, and `node/test/transfer.py` depends on it.
+
+[`node/README.md`](../node/README.md#a-new-tpm-for-the-same-node) has the steps.
 
 A control-plane node keeps its name and its etcd data this way. If the rest of
 the control plane is healthy, it's simpler to remove the member and install
