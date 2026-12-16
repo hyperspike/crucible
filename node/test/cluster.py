@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import socket
 import ssl
 import subprocess
 import sys
@@ -234,7 +235,19 @@ class Checks:
             assert any(n.startswith(prefix) for n in names), f"no {prefix}* pods"
         for p in pods:
             ready = [c["ready"] for c in p["status"].get("containerStatuses", [])]
-            assert ready and all(ready), f"{p['metadata']['name']} isn't ready"
+            assert p["status"]["phase"] == "Succeeded" or ready and all(ready), f"{p['metadata']['name']} isn't ready"
+
+    def certificates(self):
+        """Each node's Hubble serves a certificate from a CA this cluster
+        made itself. Returns that CA."""
+        secret = self.cluster.get("/api/v1/namespaces/kube-system/secrets/cilium-ca")
+        ca = base64.b64decode(secret["data"]["ca.crt"]).decode()
+        tls = ssl.create_default_context(cadata=ca)
+        for name, address in NODES.items():
+            with socket.create_connection((address, 4244), timeout=15) as s:
+                # It also wants a client certificate, but its own comes first.
+                tls.wrap_socket(s, server_hostname=f"{name}.default.hubble-grpc.cilium.io").close()
+        return ca
 
     def iptables(self):
         """Cilium stays Ready when the kernel refuses its iptables rules, and
@@ -320,6 +333,8 @@ def main():
             step("the add-ons run and every node is Ready")
             eventually("Cilium's iptables rules apply", checks.iptables, nodes)
             step("the kernel takes Cilium's iptables rules")
+            ca = eventually("Hubble has its certificates", checks.certificates, nodes)
+            step("Hubble serves certificates this cluster made")
 
             storage = (Path(__file__).parent / "storage.yaml").read_text()
             eventually("apply storage.yaml", lambda: cluster.apply(storage), nodes)
@@ -344,6 +359,7 @@ def main():
                 n.vm.wait(r"crucible-agent: node is up", timeout=MINUTES)
                 assert "running kubeadm" not in n.vm.output(), f"{n.name} ran kubeadm again"
             eventually("pods reach each other again", checks.network, nodes)
+            assert eventually("Hubble returns", checks.certificates, nodes) == ca, "Cilium's CA was made anew"
             step("the cluster came back after every node rebooted at once, with both networks")
         except AssertionError as e:
             print(f"FAIL: {e}")
