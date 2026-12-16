@@ -32,3 +32,9 @@ cgroup:
 # This overrides what systemd sets, which isn't here.
 sysctlfix:
   enabled: false
+# A job in the cluster makes Cilium's CA and Hubble's certificates. Helm
+# would make them here, once for every cluster.
+hubble:
+  tls:
+    auto:
+      method: cronJob

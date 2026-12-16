@@ -39,6 +39,23 @@ case "$KUSTOMIZE" in /*) ;; *) KUSTOMIZE="$KUSTOMIZE" ;; esac
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
+# Releases publish what this writes, so a private key in it, such as one a
+# chart generates, would be public and the same in every cluster. Secrets hold
+# them in base64, which always starts the same for each kind of key.
+check_no_private_keys() {
+	local kind found=0 patterns=(-e 'PRIVATE KEY-----')
+	for kind in '' 'RSA ' 'EC ' 'ENCRYPTED ' 'OPENSSH '; do
+		# Base64 turns three bytes at a time into text, so a prefix whose length
+		# is a multiple of three encodes the same whatever follows it.
+		patterns+=(-e "$(printf -- '-----BEGIN %sPRIVATE' "$kind" | head -c 21 | base64)")
+	done
+	grep -rlF "${patterns[@]}" "$OUT" && found=1
+	if [ "$found" = 1 ]; then
+		echo "error: the files above contain a private key" >&2
+		return 1
+	fi
+}
+
 cilium() { # <values directory>
 	"$HELM" template cilium cilium --repo https://helm.cilium.io --version "$CILIUM_VERSION" \
 		--namespace kube-system -f "$1/cilium.values.yaml"
@@ -75,10 +92,10 @@ if [ -n "${BAREMETAL:-}" ]; then
 
 	echo "baremetal: CoreDNS chart $COREDNS_CHART_VERSION"
 	coredns "$values" >"$OUT/40-coredns.yaml"
+	check_no_private_keys
 	echo "wrote $OUT"
 	exit
 fi
-
 mkdir -p "$OUT/addons/aws"
 
 echo "install.yaml: crucible-operator ($IMG)"
@@ -137,4 +154,5 @@ echo "addons/aws: Karpenter $KARPENTER_VERSION"
 } >"$aws/40-karpenter.yaml"
 cp "$values/karpenter-nodes.yaml" "$aws/41-karpenter-nodes.yaml"
 
+check_no_private_keys
 echo "wrote $OUT"

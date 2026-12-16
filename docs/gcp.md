@@ -183,7 +183,7 @@ own the project:
 ```sh
 HUB=principal://iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/example-hub.svc.id.goog/subject/ns/crucible-system/sa/crucible-controller-manager
 crucible account init gcp --project example-prod --region us-central1 \
-  --image us-central1-docker.pkg.dev/example-prod/crucible/seed:v0.1.0 \
+  --image us-central1-docker.pkg.dev/example-prod/crucible/seed:v0.1.1 \
   --hub-principal "$HUB"
 ```
 

@@ -100,7 +100,7 @@ from there), then, with the workload account's credentials:
 
 ```sh
 crucible account init aws --region us-east-1 \
-  --image 222222222222.dkr.ecr.us-east-1.amazonaws.com/crucible-seed:v0.1.0 \
+  --image 222222222222.dkr.ecr.us-east-1.amazonaws.com/crucible-seed:v0.1.1 \
   --hub-role arn:aws:iam::111111111111:role/crucible-hub-id-crucible-operator
 ```
 
@@ -182,6 +182,8 @@ before crucible-operator, in this order:
    control plane's. cilium-operator allocates the network interfaces, with
    an Identity bound to `kube-system/cilium-operator` and the `CiliumENI`
    built-in policy (see the examples).
+   A job in the cluster makes Cilium's CA and Hubble's certificates the
+   first time, and a CronJob renews them, so no two clusters share a key.
 3. **CoreDNS**, as the Service `kube-system/kube-dns` at the tenth address of
    the cluster's Service range (`status.serviceCIDR`), where kubelet points
    pods.

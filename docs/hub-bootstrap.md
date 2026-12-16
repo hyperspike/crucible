@@ -89,7 +89,7 @@ hub's own Identity. Your credentials aren't needed after this.
 `crucible bootstrap` installs crucible-operator from `install.yaml` once.
 From then on it's delivered by Argo CD like any other component, from the
 Helm chart each release publishes to `oci://ghcr.io/hyperspike/charts/crucible`
-(chart version `0.1.0` is release `v0.1.0`). `pivot run --crucible`
+(chart version `0.1.1` is release `v0.1.1`). `pivot run --crucible`
 installs it from there.
 
 The chart is signed with the hyperspike chart key, the same key as
@@ -99,7 +99,7 @@ To check a chart yourself:
 
 ```sh
 gpg --dearmor <KEYS >crucible.gpg
-helm pull oci://ghcr.io/hyperspike/charts/crucible --version 0.1.0 --verify --keyring crucible.gpg
+helm pull oci://ghcr.io/hyperspike/charts/crucible --version 0.1.1 --verify --keyring crucible.gpg
 ```
 
 Keep the release name `crucible` and the namespace `crucible-system`: the
