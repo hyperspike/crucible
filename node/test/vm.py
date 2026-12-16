@@ -88,8 +88,13 @@ class VM:
         while time.monotonic() < deadline:
             # Once QEMU has exited, what it wrote last still has to be read.
             exited = self.process.poll() is not None
+            seen = self.output()
+            if not exited:
+                # Without a line that's still being printed: the caller looks
+                # for the rest of it next.
+                seen = seen[:seen.rfind("\n") + 1]
             for pattern in patterns:
-                if re.search(pattern, self.output()):
+                if re.search(pattern, seen):
                     return pattern
             if exited:
                 break
