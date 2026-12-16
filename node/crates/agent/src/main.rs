@@ -34,6 +34,13 @@ fn main() {
         Ok(id) => log(&format!("this is machine {id}")),
         Err(e) => log(&format!("can't tell which machine this is: {e}")),
     }
+    match config::adopt(Path::new(config::NEW), Path::new(config::PATH), |signed| {
+        crucible_trust::verify(signed, &mut Tpm::open()?).and_then(|json| Machine::parse(&json)).map(|_| ())
+    }) {
+        Ok(true) => log("took a newer machine config"),
+        Ok(false) => {}
+        Err(e) => log(&format!("refusing the newer machine config: {e}")),
+    }
     let machine = load();
     if !Path::new(host::CONFIGURED).exists() {
         retry("configure the network", || network::configure(&machine.network));

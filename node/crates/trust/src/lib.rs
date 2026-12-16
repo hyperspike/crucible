@@ -81,17 +81,30 @@ pub fn machine_id(tpm: &mut Tpm) -> Result<String> {
     Ok(Sha256::digest(tpm.endorsement_key()?).iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Checks a signed machine config and returns the config in it. The TPM
-/// remembers it, so from then on an older one is refused.
+/// Checks a signed machine config and returns the config in it, without
+/// remembering it. It's for a config that isn't in place yet: if the TPM knew
+/// of it and the power went, the node would refuse the one it still has.
+pub fn verify(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
+    Ok(check_with(envelope, tpm)?.0)
+}
+
+/// Checks the signed machine config this node runs with, and returns the
+/// config in it. The TPM remembers it, so from then on an older one is
+/// refused.
 pub fn accept(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
-    let machine = machine_id(tpm)?;
-    let known = tpm.load(SITE)?.map(|r| Record::decode(&r.0)).transpose()?;
-    let (config, record) = check(envelope, &machine, known.as_ref())?;
+    let (config, record, known) = check_with(envelope, tpm)?;
     // The TPM's memory wears out, so it's written only when it changes.
     if known.as_ref() != Some(&record) {
         tpm.store(SITE, &record.encode())?;
     }
     Ok(config)
+}
+
+fn check_with(envelope: &[u8], tpm: &mut Tpm) -> Result<(String, Record, Option<Record>)> {
+    let machine = machine_id(tpm)?;
+    let known = tpm.load(SITE)?.map(|r| Record::decode(&r.0)).transpose()?;
+    let (config, record) = check(envelope, &machine, known.as_ref())?;
+    Ok((config, record, known))
 }
 
 fn check(envelope: &[u8], machine: &str, known: Option<&Record>) -> Result<(String, Record)> {
