@@ -146,8 +146,9 @@ func runRecoveryTransfer(args []string) error {
 	}
 	fmt.Fprintf(os.Stderr, "Gives the disk of machine %s to machine %s. Save this as patch.json, then:\n"+
 		"  kubectl patch machine %s --type merge --patch-file patch.json\n"+
-		"Once the node has started, remove spec.varKey: with the machine in hand, it's enough to read the disk.\n",
-		record.Machine, *to, *to)
+		"Without a cluster, put varKey in %s.json in the boot server's --secrets directory instead.\n"+
+		"Once the node has started, remove varKey again: with the machine in hand, it's enough to read the disk.\n",
+		record.Machine, *to, *to, *to)
 	fmt.Println(string(patch))
 	return nil
 }
