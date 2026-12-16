@@ -33,6 +33,10 @@ kernel; after that a change to the Rust code only relinks it.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
+- `test/kexec.py`, `crates/kexec-test` — check that root can't kexec a kernel
+  that's unsigned, altered or signed by someone else, and that a signed one
+  ignores an initramfs handed over with it. The crate is PID 1 of a test
+  kernel, and never in the image.
 - `test/cluster.py` — checks that three VMs form a cluster, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
@@ -55,6 +59,20 @@ readable only by root.
 
 The root and hash partitions are found by their UUIDs, which are the two
 halves of the root hash, so the kernel names no disk and no slot.
+
+## Kexec and lockdown
+
+Secure Boot checks only the kernel the firmware starts. So that root can't
+replace it afterwards, the kernel starts others only through
+`kexec_file_load`, and only if they're signed with a key in the firmware's
+`db`. It's locked down in integrity mode, so it can't be patched while it
+runs, and it uses no initramfs but the one built into it.
+
+That last option isn't offered on x86, so the `Dockerfile` changes one line
+of the kernel's Kconfig. Without it, root could start our signed kernel with
+an `/init` of their own.
+
+Nothing on a node uses kexec yet.
 
 ## Signing
 

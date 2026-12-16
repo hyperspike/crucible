@@ -27,7 +27,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     if [ "$(uname -m)" != x86_64 ]; then export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld; fi; \
     cargo build --release --locked --target x86_64-unknown-linux-musl \
     && mkdir /out && cp target/x86_64-unknown-linux-musl/release/crucible-init \
-                       target/x86_64-unknown-linux-musl/release/crucible-agent /out/
+                       target/x86_64-unknown-linux-musl/release/crucible-agent /out/ \
+    && mkdir /test && cp target/x86_64-unknown-linux-musl/release/crucible-kexec-test /test/
 
 # udevd, from upstream systemd without the rest of it.
 FROM --platform=linux/amd64 ${ALPINE} AS udev
@@ -144,6 +145,10 @@ RUN apk add --no-cache bash bison clang gcc lld llvm flex make perl python3 musl
 WORKDIR /linux
 ADD https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${LINUX_VERSION}.tar.xz /tmp/linux.tar.xz
 RUN echo "${LINUX_SHA256}  /tmp/linux.tar.xz" | sha256sum -c - && tar xJf /tmp/linux.tar.xz --strip-components=1
+# INITRAMFS_FORCE is only offered where the architecture calls its built-in
+# command line CMDLINE_FORCE. On x86 that's CMDLINE_OVERRIDE. If this stops
+# matching, check-config.sh fails.
+RUN sed -i 's/depends on CMDLINE_EXTEND || CMDLINE_FORCE$/& || CMDLINE_OVERRIDE/' usr/Kconfig
 # LLVM cross-compiles with no separate toolchain.
 ENV ARCH=x86_64 LLVM=1 KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=crucible KBUILD_BUILD_HOST=crucible
 COPY image/kernel.config image/check-config.sh /config/
@@ -164,6 +169,21 @@ RUN set -eu; \
     make -s -j"$(nproc)" bzImage; \
     install -D arch/x86/boot/bzImage /out/kernel.efi; \
     cp .config /out/kernel.config
+
+# A node's kernel with another PID 1, for test/kexec.py. It isn't part of the
+# image.
+FROM kernel-objects AS kexec-test-kernel
+COPY --from=binaries /test/crucible-kexec-test /build/crucible-init
+COPY image/initramfs.list /build/
+RUN set -eu; \
+    scripts/config --set-str CMDLINE "console=ttyS0,115200 panic=10" \
+        --set-str INITRAMFS_SOURCE /build/initramfs.list --enable INITRAMFS_COMPRESSION_NONE; \
+    make -s olddefconfig; \
+    make -s -j"$(nproc)" bzImage; \
+    install -D arch/x86/boot/bzImage /out/kexec-test.efi
+
+FROM scratch AS kexec-test
+COPY --from=kexec-test-kernel /out/ /
 
 FROM scratch AS image
 COPY --from=root /out/ /
