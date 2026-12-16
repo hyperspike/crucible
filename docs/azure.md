@@ -217,7 +217,7 @@ subscription:
 HUB=$(az identity show -g crucible -n hub-crucible-operator --query principalId -o tsv)
 crucible account init azure --subscription <workload subscription> --region eastus2 \
   --cluster-group prod-eus2 \
-  --image example.azurecr.io/crucible/seed:v0.1.0 \
+  --image example.azurecr.io/crucible/seed:v0.1.1 \
   --registry "$(az acr show -n example --query id -o tsv)" \
   --hub-principal "$HUB"
 ```

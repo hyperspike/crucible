@@ -100,7 +100,7 @@ from there), then, with the workload account's credentials:
 
 ```sh
 crucible account init aws --region us-east-1 \
-  --image 222222222222.dkr.ecr.us-east-1.amazonaws.com/crucible-seed:v0.1.0 \
+  --image 222222222222.dkr.ecr.us-east-1.amazonaws.com/crucible-seed:v0.1.1 \
   --hub-role arn:aws:iam::111111111111:role/crucible-hub-id-crucible-operator
 ```
 
