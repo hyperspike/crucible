@@ -5,13 +5,15 @@
 //	crucible account init aws|gcp|azure [flags]
 //	crucible keygen --private-key-out seed.key
 //	crucible netboot --interface eth0 --images dist/node --machines machines/
+//	crucible recovery keygen --private-key-out recovery.key
 //
 // bootstrap is run once, from outside, to create a hub. seed is the
 // entrypoint of a seed instance or function, which a hub launches in a
 // workload account to create a workload cluster. account init installs
 // the seed function or job in a workload account, project or subscription; keygen makes a seed key for a
 // seed installed by hand. netboot installs bare-metal machines that boot from
-// the network.
+// the network. recovery makes the offline key that opens a node's /var when its
+// TPM is lost, and opens one with it.
 package main
 
 import (
@@ -57,6 +59,8 @@ Usage:
   crucible netboot --interface <name> [flags]                 install bare-metal machines that boot from the
                                                              network (experimental: machines aren't
                                                              authenticated yet)
+  crucible recovery keygen|open [flags]                       make the site's offline recovery key, or open the
+                                                             disk of a node whose TPM is lost
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -83,6 +87,8 @@ func main() {
 		err = runKeygen(os.Args[2:])
 	case "netboot":
 		err = runNetboot(ctx, os.Args[2:])
+	case "recovery":
+		err = runRecovery(os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	case "-h", "--help", "help":

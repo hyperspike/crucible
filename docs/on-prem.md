@@ -50,9 +50,10 @@ cluster side on Multus, the public side on Cilium.**
   address and a route to the pods' range.
 
 The public side is worth its shim when client traffic saturates the node
-network. It comes second (milestone 4), and isn't a different design. Ceph allows the networks to change on a running cluster, but each
-daemon moves only when it restarts, and old and new must reach each other
-meanwhile. So choose before installing where possible.
+network. It comes second (milestone 7), and isn't a different design. Ceph
+allows the networks to change on a running cluster, but each daemon moves
+only when it restarts, and old and new must reach each other meanwhile. So
+choose before installing where possible.
 
 Monitors, managers and RGW listen on the pod network in both cases: Rook
 documents that daemons behind a Service don't listen on the Multus network.
@@ -164,6 +165,17 @@ rbd-nbd, which crucible doesn't use.
 - Monitor data lives in `/var/lib/rook`, so wiping `/var` loses a monitor.
   Reinstall one node at a time, and never a majority.
 
+### The Rook add-on
+
+`config/addons/baremetal/rook/` holds the values for Rook's operator chart
+and ceph-csi's drivers chart, and a `CephCluster` with a block and a shared
+filesystem StorageClass. Two things in it aren't Rook's defaults:
+
+- **ceph-csi's keys are `aes`.** Ceph's newer key type needs Linux 7.0 on
+  the nodes, and theirs is older.
+- **Volume snapshots are off.** They need the snapshot controller and its
+  CRDs, which no add-on installs yet.
+
 ## API sketch
 
 The names aren't final.
@@ -248,25 +260,33 @@ need:
 | --- | --- |
 | 1. Boot | The kernel options above, which are easiest to add while the kernel config is being written |
 | 2. Kubernetes with Cilium and Multus | Interfaces named by role, the CNI directories, and `config/addons/baremetal/` with Cilium, Multus, Whereabouts and CoreDNS |
-| 3. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, and RBD and CephFS StorageClasses |
-| 4. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
-| 5. Real machines | `storageDisks` on the `Machine`, and the storage checks in the site survey |
-| 6. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
+| 4. Network install | `storageDisks` on the `Machine`, and the storage checks in the site survey |
+| 6. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, and RBD and CephFS StorageClasses |
+| 7. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
+| 8. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
 
-Until milestone 6 adds the API, the definitions and the `CephCluster` are
+Until milestone 8 adds the API, the definitions and the `CephCluster` are
 written by hand for the test VMs.
+
+### The test site
+
+The first site has four or five machines. Three run the control plane, and
+every machine runs workloads and OSDs, with three replicas and a machine as
+the failure domain. The fourth machine matters: with only three, Ceph can't
+restore the third copy until the lost machine is back. It also leaves room
+to reinstall one machine at a time without running short of replicas.
 
 ## Open questions
 
-- **Hardware.** How many nodes, which NICs, and whether storage gets its
-  own NIC or a VLAN on a shared bond. A shared bond works, but replication
+- **Storage NICs.** Whether the test machines have a NIC for storage or
+  share a bond with a storage VLAN. A shared bond works, but replication
   then competes with everything else for it.
 - **Small sites.** Three replicas need three nodes with disks. Whether
   crucible supports one- and two-node sites, and with what storage, is
   undecided.
 - **Where etcd sits.** Ceph recovery can starve etcd of disk I/O. etcd's
-  `/var` and the OSDs are on separate disks; whether small sites should
-  also keep OSDs off control-plane nodes needs measuring.
+  `/var` and the OSDs are on separate disks. The test site runs both on the
+  control-plane nodes, so it can measure whether that's enough.
 - **Object storage for etcd snapshots.** Snapshots kept only in the
   cluster's own Ceph are lost with it. An on-prem site needs a target
   outside the cluster.

@@ -6,6 +6,7 @@
 
 mod host;
 mod kubeadm;
+mod recovery;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -43,6 +44,12 @@ fn main() {
         Err(e) => log(&format!("refusing the newer machine config: {e}")),
     }
     let machine = load();
+    // /var is open either way, so a node without it still starts.
+    match recovery::keep(machine.recovery_key.as_deref()) {
+        Ok(Some(done)) => log(done),
+        Ok(None) => {}
+        Err(e) => log(&format!("the recovery key may not open /var, trying again at the next boot: {e}")),
+    }
     if !Path::new(host::CONFIGURED).exists() {
         retry("configure the network", || crucible_net::configure(&machine.network));
         retry("prepare the host", || host::prepare(&machine));

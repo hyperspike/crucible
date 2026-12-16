@@ -244,8 +244,8 @@ with, and can't be given an older kernel that was also signed.
 Step 2 and the attestation in step 3 aren't built yet, and the boot server
 still speaks plain HTTP; see [node/README.md](../node/README.md#installing).
 
-How the agent comes to trust the boot server's certificate is an
-[open question](#open-questions).
+The agent trusts the machine config's signature rather than the server it
+came from; see [Signed machine configs](node-trust.md#signed-machine-configs).
 
 ### Who serves the boot
 
@@ -617,14 +617,9 @@ operator must, or the cluster fails in a way nothing above prevents.
 - **Clock before TLS.** The agent syncs time before it fetches anything
   over TLS. A machine with a wrong hardware clock otherwise rejects every
   certificate, including the boot server's.
-- **Disk encryption.** `/var` is encrypted with LUKS, with the key sealed
-  to the TPM against the measured boot, so a disk taken out of the
-  building is unreadable. This matters most on-prem.
-  Sealing has to allow for updates. A new kernel changes PCR 4, and BIOS
-  and Secure Boot revocation list (dbx) updates change others, so a key
-  sealed to fixed values leaves `/var` locked after the reboot. The key is
-  sealed to a signed PCR policy, or resealed before each update, and a
-  recovery key is kept off the node. In-place upgrades depend on this.
+- **Disk encryption.** `/var` is encrypted with a key that only the node's
+  TPM has, so a disk taken out of the building is unreadable. See
+  [Trusting and repairing nodes](node-trust.md#encryption).
 - **Firmware updates** come after the milestones below. Until then the agent
   reports firmware versions on the Machine's status.
   - Redfish's `UpdateService` comes first, for BIOS and BMC.
@@ -807,7 +802,7 @@ What musl means for the tools on the root:
   set their own thread stacks.
 - **lvm2's memory locking.** lvm2 reserves and locks memory while a device
   is suspended. That code was written with glibc in mind; Alpine and Talos
-  run it on musl, and milestone 3 tests snapshots and resizes under memory
+  run it on musl, and milestone 6 tests snapshots and resizes under memory
   pressure, not just creation.
 - **DNS.** musl's resolver gained TCP fallback in 1.2.4, and treats search
   domains a little differently from glibc. The image pins musl 1.2.4 or
@@ -1007,12 +1002,6 @@ leaked token from reaching any other cluster.
   [Agent sandboxing](#agent-sandboxing).
 - **Load balancer for the API server.** A cloud load balancer where there is
   one; kube-vip or BGP on bare metal.
-- **Trusting the boot server.** The installer is the same signed image at
-  every site, so it can't carry a site's CA. TPM attestation proves the
-  machine to the server, not the reverse. A rogue boot server can't change
-  the root, which the verity hash pins, but it could hand out its own
-  machine config. Candidates are a site key enrolled in the firmware, or a
-  config signed by a key the machine learns when it's accepted.
 - **Machine acceptance.** What a site's acceptance policy can match on
   (serials, EKs, an allowlist from a purchase order), and what happens to
   machines whose TPM has no EK certificate.
@@ -1035,11 +1024,14 @@ leaked token from reaching any other cluster.
 
 ## Milestones
 
-Bare metal is built first. Milestones 1 to 4 need only VMs: QEMU with OVMF,
-and virtual disks and networks for Ceph. Milestone 5 starts in VMs too, with
-a software TPM (swtpm) and an emulated Redfish BMC, but `BootNext`, HTTP
-Boot and real BMCs need testing on hardware.
-What Rook and its storage network add to each milestone is in the
+Bare metal is built first, and trusted, self-repairing nodes for stateless
+workloads come before storage. Everything up to milestone 7 is tested in VMs:
+QEMU with OVMF, a software TPM (swtpm), an emulated Redfish BMC, and virtual
+disks and networks for Ceph. `BootNext`, HTTP Boot, TPMs and real BMCs also
+need testing on hardware, from milestone 3 on.
+The design of milestones 3 to 5 is in
+[Trusting and repairing nodes](node-trust.md). What Rook and its storage
+network add to each milestone is in the
 [on-prem plan](on-prem.md#what-this-adds-to-each-milestone).
 
 1. **Boot.** Build the image, `crucible-init` (both stages and the service
@@ -1050,26 +1042,35 @@ What Rook and its storage network add to each milestone is in the
    a cluster without kube-proxy, and pods on different nodes reach each
    other over a second, macvlan interface, which they still have after every
    node reboots at once.
-3. **Rook, with Ceph's replication on its own network.** Done when a volume
+3. **Trusted boot.** Disk encryption, TPM identity, signed machine configs,
+   signed kexec, and revocation. Done when a node opens `/var` unattended
+   after a reboot and a kexec, and refuses a swapped `/var`, another
+   machine's config, an unsigned kernel and a revoked one.
+4. **Network install.** The installer kernel, the boot server, attestation
+   and acceptance, the `Machine` kind, the site survey, and the agent's gRPC
+   API and machine CA. Done when blank machines become a cluster without
+   anyone logging in to one, a reinstall keeps `/var` and the storage disks,
+   and a fake boot server gets no secret and can't change an installed node.
+5. **Repair.** The watchdog, power control over Redfish with IPMI as the
+   fallback, and the operator's repair steps and limits. Done when nodes
+   recover by themselves after they're hung, corrupted or cut off in the
+   middle of an install, and a network partition wipes nothing. **On-prem
+   clusters for stateless workloads are complete here**, apart from the
+   day 2 work below.
+6. **Rook, with Ceph's replication on its own network.** Done when a volume
    survives losing any one node, replication traffic stays on the storage
    interface, and a rolling reboot under load loses no writes. An iSCSI CSI
    driver with multipath, and LVM thin volumes, are tested here too.
-4. **Rook, with Ceph's client traffic on that network as well.** Done when
+7. **Rook, with Ceph's client traffic on that network as well.** Done when
    CSI mounts use the storage interface and survive a monitor failover.
-5. **Real machines.** The installer kernel, the boot server, TPM
-   attestation, the `Machine` kind, the site survey, and power control over
-   Redfish, with IPMI as the fallback. Done when three blank servers become
-   a cluster without anyone logging in to one, and a reinstall leaves the
-   storage disks alone.
-6. **An on-prem hub, and day 2.** The bare metal provider and the
-   `selfManaged` API, the bootstrap token issuer, the agent's gRPC API and
-   machine CA, the seed running at the site, and pivot on top of Rook. Then
-   the `crucible node` CLI, disk encryption, etcd snapshots and a restore
-   drill, certificate renewal, and in-place upgrades that wait for Ceph.
-   Done when `crucible bootstrap` and then pivot produce a working hub, and
-   it upgrades itself one node at a time. **No production cluster before
-   this**: one that can't be restored, or that stops after a year, isn't
-   usable.
+8. **An on-prem hub, and day 2.** The bare metal provider and the
+   `selfManaged` API, the bootstrap token issuer, the seed running at the
+   site, and pivot on top of Rook. Then the `crucible node` CLI, etcd
+   snapshots and a restore drill, certificate renewal, and in-place upgrades
+   that wait for Ceph. Done when `crucible bootstrap` and then pivot produce
+   a working hub, and it upgrades itself one node at a time. **No production
+   cluster before this**: one that can't be restored, or that stops after a
+   year, isn't usable.
 
 After those, in no fixed order:
 
