@@ -87,16 +87,16 @@ func TestProxyDHCPLeavesOthersAlone(t *testing.T) {
 	}
 }
 
-func TestImages(t *testing.T) {
+func TestHandler(t *testing.T) {
 	g := NewWithT(t)
 	dir := t.TempDir()
-	_, err := Images(dir, slog.New(slog.DiscardHandler))
+	_, err := Handler(dir, dir, slog.New(slog.DiscardHandler))
 	g.Expect(err).To(MatchError(os.ErrNotExist), "a release with files missing")
 
 	for _, name := range append([]string{"db.key"}, imageFiles...) {
 		g.Expect(os.WriteFile(filepath.Join(dir, name), []byte("contents of "+name), 0o600)).To(Succeed())
 	}
-	h, err := Images(dir, slog.New(slog.DiscardHandler))
+	h, err := Handler(dir, dir, slog.New(slog.DiscardHandler))
 	g.Expect(err).NotTo(HaveOccurred())
 	do := func(method, path, byteRange string) (int, string, http.Header) {
 		r := httptest.NewRequest(method, path, nil)
@@ -112,17 +112,30 @@ func TestImages(t *testing.T) {
 
 	code, body, _ := do(http.MethodGet, InstallerPath, "")
 	g.Expect(code).To(Equal(http.StatusOK))
-	g.Expect(body).To(Equal("contents of installer.efi"))
+	g.Expect(body).To(Equal("contents of installer.signed.efi"))
 
 	code, _, header := do(http.MethodHead, InstallerPath, "")
 	g.Expect(code).To(Equal(http.StatusOK))
-	g.Expect(header.Get("Content-Length")).To(Equal("25"))
+	g.Expect(header.Get("Content-Length")).To(Equal("32"))
 
 	code, body, _ = do(http.MethodGet, "/images/root.erofs", "bytes=12-")
 	g.Expect(code).To(Equal(http.StatusPartialContent))
 	g.Expect(body).To(Equal("root.erofs"))
 
-	for _, path := range []string{"/images/db.key", "/images/", "/", "/images/%2e%2e/db.key"} {
+	mac := "52:54:00:09:00:01"
+	g.Expect(os.Mkdir(filepath.Join(dir, mac), 0o700)).To(Succeed())
+	for _, name := range []string{"disk.json", "notes"} {
+		g.Expect(os.WriteFile(filepath.Join(dir, mac, name), []byte("contents of "+name), 0o600)).To(Succeed())
+	}
+	code, body, _ = do(http.MethodGet, "/machines/52:54:00:09:00:01/disk.json", "")
+	g.Expect(code).To(Equal(http.StatusOK))
+	g.Expect(body).To(Equal("contents of disk.json"))
+
+	for _, path := range []string{
+		"/machines/" + mac + "/notes", "/machines/" + mac + "/machine.json", "/machines/52:54:00:09:00:02/disk.json",
+		"/machines/%2e%2e/disk.json", "/machines/" + mac + "/..%2f..%2fdb.key",
+		"/images/db.key", "/images/", "/", "/images/%2e%2e/db.key",
+	} {
 		code, body, _ = do(http.MethodGet, path, "")
 		g.Expect(code).NotTo(Equal(http.StatusOK), path)
 		g.Expect(body).NotTo(ContainSubstring("contents"), path)

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::Result;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 pub const PATH: &str = "/var/lib/crucible/machine.json";
 /// Where a reinstall that kept /var leaves a newer one. Nobody has checked it.

@@ -4,12 +4,14 @@
 //	crucible seed --payload payload.json
 //	crucible account init aws|gcp|azure [flags]
 //	crucible keygen --private-key-out seed.key
+//	crucible netboot --interface eth0 --images dist/node --machines machines/
 //
 // bootstrap is run once, from outside, to create a hub. seed is the
 // entrypoint of a seed instance or function, which a hub launches in a
 // workload account to create a workload cluster. account init installs
 // the seed function or job in a workload account, project or subscription; keygen makes a seed key for a
-// seed installed by hand.
+// seed installed by hand. netboot installs bare-metal machines that boot from
+// the network.
 package main
 
 import (
@@ -52,6 +54,9 @@ Usage:
   crucible account init <provider> [flags]                    install the seed in a workload account (aws, gcp, azure)
   crucible keygen [flags]                                     make a seed key: the private key for the seed,
                                                              the public key for its Seeds
+  crucible netboot --interface <name> [flags]                 install bare-metal machines that boot from the
+                                                             network (experimental: machines aren't
+                                                             authenticated yet)
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -76,6 +81,8 @@ func main() {
 		err = runAccount(ctx, os.Args[2:])
 	case "keygen":
 		err = runKeygen(os.Args[2:])
+	case "netboot":
+		err = runNetboot(ctx, os.Args[2:])
 	case "version":
 		fmt.Println(version)
 	case "-h", "--help", "help":

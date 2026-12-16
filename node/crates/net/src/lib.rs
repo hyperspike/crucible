@@ -7,8 +7,7 @@ use futures_util::TryStreamExt;
 use rtnetlink::packet_route::link::{LinkAttribute, LinkMessage};
 use rtnetlink::{Handle, LinkUnspec, RouteMessageBuilder};
 
-use crate::Result;
-use crate::config::{Interface, Network};
+use crucible_config::{Interface, Network, Result};
 
 /// How long a NIC may take to appear.
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -24,6 +23,37 @@ pub fn configure(network: &Network) -> Result<()> {
             configure_one(&handle, interface).await.map_err(|e| format!("{}: {e}", interface.name))?;
         }
         Ok(())
+    })
+}
+
+/// A network card.
+#[derive(Debug, Clone)]
+pub struct Nic {
+    pub name: String,
+    pub mac: [u8; 6],
+}
+
+/// Brings every network card up, so it can be asked what it's connected to,
+/// and returns them in the kernel's order.
+pub fn bring_up() -> Result<Vec<Nic>> {
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    runtime.block_on(async {
+        let (connection, handle, _) = rtnetlink::new_connection()?;
+        tokio::spawn(connection);
+        let mut links = handle.link().get().execute();
+        let mut nics = Vec::new();
+        while let Some(link) = links.try_next().await? {
+            let mac = link.attributes.iter().find_map(|a| match a {
+                LinkAttribute::PermAddress(m) => <[u8; 6]>::try_from(m.as_slice()).ok(),
+                _ => None,
+            });
+            if let (Some(name), Some(mac)) = (name(&link), mac) {
+                nics.push(Nic { name: name.into(), mac });
+                let up = LinkUnspec::new_with_index(link.header.index).up().build();
+                handle.link().set(up).execute().await?;
+            }
+        }
+        Ok(nics)
     })
 }
 

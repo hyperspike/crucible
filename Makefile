@@ -138,6 +138,11 @@ node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (u
 	$(CONTAINER_TOOL) buildx build --target kexec-test -o type=local,dest="$(NODE_IMAGE)" node
 	$(NODE_TOOLS) python3 /node/test/kexec.py /image /keys
 
+.PHONY: node-test-install
+node-test-install: node-image ## Install a blank VM over the network and boot it, then try to break that.
+	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
+	$(NODE_TOOLS) python3 /node/test/install.py /image /keys
+
 .PHONY: node-addons
 node-addons: kustomize ## Render Cilium, Multus, Whereabouts and CoreDNS for nodes into dist/node/addons (needs helm and network access).
 	BAREMETAL=1 OUT="$(NODE_IMAGE)/addons" KUSTOMIZE=$(KUSTOMIZE) ./hack/seed-manifests.sh

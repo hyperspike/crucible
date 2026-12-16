@@ -13,6 +13,8 @@ crucible-dm = { path = "crates/dm" }
 crucible-tpm = { path = "crates/tpm" }
 crucible-trust = { path = "crates/trust" }
 crucible-init-api = { path = "crates/init-api" }
+crucible-config = { path = "crates/config" }
+crucible-net = { path = "crates/net" }
 
 [workspace.lints.clippy]
 undocumented_unsafe_blocks = "warn"

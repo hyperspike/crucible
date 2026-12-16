@@ -29,6 +29,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     && mkdir /out && cp target/x86_64-unknown-linux-musl/release/crucible-init \
                        target/x86_64-unknown-linux-musl/release/crucible-agent \
                        target/x86_64-unknown-linux-musl/release/crucible-var /out/ \
+    && mkdir /installer && cp target/x86_64-unknown-linux-musl/release/crucible-installer /installer/ \
     && mkdir /test && cp target/x86_64-unknown-linux-musl/release/crucible-kexec-test /test/
 
 # udevd, from upstream systemd without the rest of it.
@@ -171,6 +172,20 @@ RUN set -eu; \
     install -D arch/x86/boot/bzImage /out/kernel.efi; \
     cp .config /out/kernel.config
 
+# The installer: the same kernel with another initramfs and command line. It
+# carries the hashes of this release's root and kernel, and installs no other.
+FROM kernel AS installer-kernel
+COPY --from=binaries /installer/crucible-installer /build/
+COPY image/installer.list image/kernel-digest.py /build/
+RUN set -eu; \
+    install="$(sed 's/.*crucible.verity=//' /build/cmdline):$(python3 /build/kernel-digest.py /out/kernel.efi)"; \
+    scripts/config --set-str INITRAMFS_SOURCE /build/installer.list \
+        --set-str CMDLINE "console=tty0 console=ttyS0,115200 panic=10 crucible.install=$install"; \
+    make -s olddefconfig; \
+    grep -qF "crucible.install=$install" .config; \
+    make -s -j"$(nproc)" bzImage; \
+    install -D arch/x86/boot/bzImage /installer/installer.efi
+
 # A node's kernel with another PID 1, for test/kexec.py. It isn't part of the
 # image.
 FROM kernel-objects AS kexec-test-kernel
@@ -189,6 +204,7 @@ COPY --from=kexec-test-kernel /out/ /
 FROM scratch AS image
 COPY --from=root /out/ /
 COPY --from=kernel /out/ /
+COPY --from=installer-kernel /installer/ /
 
 # What signs the kernel, makes a disk of the image and boots it in a VM.
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools

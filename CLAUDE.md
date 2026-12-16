@@ -57,14 +57,20 @@ another cluster's cloud resources.
 - `cmd/main.go` — crucible-operator. `cmd/crucible/` — the CLI: `bootstrap`
   (a hub, from outside) and `seed` (the entrypoint of a seed instance or
   function).
+- `internal/netboot/` — the boot server for bare metal (`crucible netboot`):
+  proxyDHCP, and the files the installer fetches. `InstallerPath` is part of
+  the protocol with `node/crates/installer`.
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them, `crates/var` what opens
   the encrypted `/var` with the TPM's key, `crates/trust` what checks a
-  signed machine config (`pkg/machineconfig` signs it). `Dockerfile` builds the
+  signed machine config (`pkg/machineconfig` signs it), `crates/installer` what
+  installs a blank machine. `Dockerfile` builds the
   kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM,
   `test/kexec.py` tries to kexec past Secure Boot (with `crates/kexec-test`),
-  `test/var.py` attacks `/var`, `test/config.py` machine configs, and `test/cluster.py` makes a cluster of three.
+  `test/var.py` attacks `/var`, `test/config.py` machine configs,
+  `test/install.py` installs over the network, and `test/cluster.py` makes a
+  cluster of three.
   Keep `crates/init` small, with only `libc` and `nix` as dependencies: if
   it exits, the kernel panics. Nothing in it may read from the network.
 - `test/integration/` — a hub and a workload API server (envtest): the
@@ -89,6 +95,7 @@ make test            # envtest + unit tests
 make lint            # golangci-lint
 make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
 make node-test       # build the node image and boot it in a VM (needs Docker)
+make node-test-install  # install a blank VM over the network (needs Docker)
 make node-addons     # dist/node/addons: the add-ons of self-managed nodes (needs helm, network)
 make node-test-cluster   # make a cluster of three node VMs and reboot it (slow without KVM)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
