@@ -76,10 +76,14 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
             let device = map(var, &key)?;
             log("opened /var with the TPM's key and a key server's");
             if copies.len() != 2 || copies.iter().any(|c| *c != config) {
-                // Before the installer's is removed.
-                with_mounted(esp, "vfat", MsFlags::empty(), |esp| {
+                // Before the installer's is removed, which stays if this fails.
+                let written = with_mounted(esp, "vfat", MsFlags::empty(), |esp| {
                     copy::write(esp, &config, |c| crucible_trust::verify(c, &mut tpm).is_ok())
-                })?;
+                });
+                if let Err(e) = written {
+                    log(&format!("couldn't copy the machine config, trying again at the next boot: {e}"));
+                    return Ok(device);
+                }
             }
             if let Err(e) = take_newer(&device, esp) {
                 log(&format!("couldn't take the machine config of a reinstall: {e}"));

@@ -44,7 +44,7 @@ fn main() {
     match config::adopt(Path::new(config::NEW), Path::new(config::PATH), |signed| {
         let mut tpm = Tpm::open()?;
         let json = crucible_trust::verify(signed, &mut tpm)?;
-        boot_key::can_take(&mut tpm, &Machine::parse(&json)?)
+        boot_key::can_take(&mut tpm, signed, &Machine::parse(&json)?)
     }) {
         Ok(true) => log("took a newer machine config"),
         Ok(false) => {}

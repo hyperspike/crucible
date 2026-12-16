@@ -10,6 +10,7 @@ keyserver` on the node's network.
 import base64
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -24,8 +25,20 @@ PLAIN, WRAPPED = "0x0180c7b1", "0x0180c7b3"
 ON = "crucible-agent: from now on it takes a key server to open /var"
 OPENED = r"crucible-var: opened /var with the TPM's key and a key server's"
 ALONE = r"crucible-var: opened /var with the TPM's key\s"
+OTHER = "10.9.0.77"
 WAITING = r"crucible-var: no key for /var yet"
 CONFIGURED = r"crucible-agent: worker1 is configured"
+
+
+def has_address(address):
+    """Whether the node answers on an address, if only to refuse."""
+    try:
+        socket.create_connection((address, 9), timeout=5).close()
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 class KeyServer:
@@ -93,11 +106,11 @@ def main():
         accept(machine.id)
         one, two = (KeyServer(crucible, work, clusters, port) for port in (8081, 8082))
 
-        def config(serial, **boot_key):
+        def config(serial, address=NODE, **boot_key):
             path = work / "config"
             path.write_text(site.sign(machine.id, serial, {
                 "hostname": "worker1", "recoveryKey": recovery,
-                "network": {"interfaces": [{"name": "node0", "mac": MAC, "addresses": [f"{NODE}/24"]}]},
+                "network": {"interfaces": [{"name": "node0", "mac": MAC, "addresses": [f"{address}/24"]}]},
                 "kubeadm": {"action": "Join", "config": ""}, **boot_key}))
             return path
 
@@ -127,6 +140,7 @@ def main():
             return [i for i in (PLAIN, WRAPPED) if i[2:].lstrip("0") in held]
 
         servers = [{"url": s.url, "key": s.public} for s in (one, two)]
+        stranger = {"url": f"http://{BOOT}:8083", "key": base64.b64encode(site.public).decode()}
         make_disk(image, "kernel.signed.efi", machine.disk, 512, config(1))
         machine.run("opens /var alone if it isn't set to", False, starts("crucible-var: made /var", never=[ON]))
         before = work / "before"
@@ -168,6 +182,21 @@ def main():
         machine.run("waits for a server when both are down, with one copy gone", False, waits)
         assert copies() == good, "it didn't repair the copy"
 
+        # Two configs, as if the power went between the copies. The first one's
+        # server is gone, and its address is someone else's by now.
+        other = work / "other"
+        other.write_bytes(config(3, address=OTHER, bootKey={"servers": [stranger]}).read_bytes())
+        on_esp("mcopy", "-o", other, "::/crucible/boot-1.json")
+        assert copies() == [other.read_bytes(), good[1]]
+
+        def one_address(vm):
+            assert vm.wait(CONFIGURED, PANIC) == CONFIGURED, "it panicked"
+            assert has_address(NODE), "it doesn't have its address"
+            assert not has_address(OTHER), "it kept the other config's address"
+            starts(OPENED)(vm)
+        machine.run("tries both copies, and keeps one's address", False, one_address)
+        assert copies() == good, "it kept the copy that didn't work"
+
         # The network and the servers are there, but the site withdrew it.
         accept("ab" * 32)
 
@@ -183,7 +212,6 @@ def main():
         machine.run("refuses a config that names no server", False,
                     starts(OPENED, "refusing the newer machine config: this node needs a key server"))
 
-        stranger = {"url": f"http://{BOOT}:8083", "key": base64.b64encode(site.public).decode()}
         for required in (True, False):
             put(config(4, bootKey={"servers": [stranger], "required": required}))
             machine.run(f"refuses one whose servers don't have its key (required: {required})", False,
@@ -196,7 +224,18 @@ def main():
         machine.run("gets its boot key back from a server if /var has lost it", False,
                     starts(OPENED, f"got this node's boot key back from {one.url}", never=[ON]))
 
-        put(config(6, bootKey={"servers": servers, "required": False}))
+        # A server that /var doesn't know of, and that only answers once.
+        three = KeyServer(crucible, work, clusters, 8084)
+        sh("cp", "-r", f"{one.keys}/.", three.keys)
+        put(config(6, bootKey={"servers": [{"url": three.url, "key": three.public}]}))
+
+        def answers_once(vm):
+            assert vm.wait(OPENED, PANIC) == OPENED, "it panicked"
+            three.stop()
+            starts(OPENED, "crucible-agent: took a newer machine config")(vm)
+        machine.run("takes the config that opened /var, though its server has gone", False, answers_once)
+
+        put(config(7, bootKey={"servers": servers, "required": False}))
         machine.run("stops needing one when the config says so", False,
                     starts(OPENED, "crucible-agent: the TPM alone opens /var again"))
         assert indexes() == [PLAIN]

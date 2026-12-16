@@ -104,7 +104,7 @@ impl State {
 }
 
 /// Refuses a config that would leave this node without a way to open /var.
-pub fn can_take(tpm: &mut Tpm, machine: &Machine) -> Result<()> {
+pub fn can_take(tpm: &mut Tpm, signed: &[u8], machine: &Machine) -> Result<()> {
     let Held::Wrapped(wrapped) = held(tpm)? else { return Ok(()) };
     let id = wrapped.boot_key_id();
     let Some(boot_key) = &machine.boot_key else {
@@ -112,9 +112,14 @@ pub fn can_take(tpm: &mut Tpm, machine: &Machine) -> Result<()> {
                     set bootKey.required to false first"
             .into());
     };
+    // crucible-var leaves the config that it opened /var with there. Its servers
+    // may not answer again, so don't ask them.
+    if on_esp(MsFlags::MS_RDONLY, |esp| copy::is_current(esp, signed))? {
+        return Ok(());
+    }
     let state = State::load(&crucible_trust::machine_id(tpm)?)?;
-    // One that /var doesn't know of may have just opened it, after a
-    // reinstall. This node is online already, or /var wouldn't be open.
+    // /var may not know of every server that has the key. This node is online
+    // already, or /var wouldn't be open.
     let has_it = |s: &Secrets| crucible_attest::fetch_boot_key(&s.url, &s.key, &id, SERVER, log).is_ok();
     if !state.is_some_and(|s| s.is_with(&boot_key.servers)) && !boot_key.servers.iter().any(has_it) {
         return Err("none of its key servers has this node's boot key; \
@@ -172,13 +177,7 @@ pub fn keep(machine: &Machine, recoverable: bool) -> Result<()> {
         }
     }
     if let Held::Plain(disk) = &held {
-        if !state.is_with(&wanted.servers) {
-            return Err("no server has the boot key, so /var still opens without one".into());
-        }
-        // It's the only way in if the servers are lost.
-        if !recoverable {
-            return Err("the recovery key can't open /var yet, so /var still opens without a server".into());
-        }
+        can_require(state.is_with(&wanted.servers), recoverable)?;
         // Read back from the disk, as the next boot will.
         let signed = fs::read(config::PATH)?;
         if !on_esp(MsFlags::MS_RDONLY, |esp| copy::is_current(esp, &signed))? {
@@ -186,6 +185,18 @@ pub fn keep(machine: &Machine, recoverable: bool) -> Result<()> {
         }
         require(&mut tpm, disk, &key)?;
         log("from now on it takes a key server to open /var");
+    }
+    Ok(())
+}
+
+/// Whether it's safe to need a server from now on.
+fn can_require(given: bool, recoverable: bool) -> Result<()> {
+    if !given {
+        return Err("no server has the boot key, so /var still opens without one".into());
+    }
+    // It's the only way in if the servers are lost.
+    if !recoverable {
+        return Err("the recovery key can't open /var yet, so /var still opens without a server".into());
     }
     Ok(())
 }
@@ -242,4 +253,16 @@ fn esp() -> Result<PathBuf> {
         }
     }
     Err("the disk has no EFI system partition".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_is_needed_only_if_there_are_two_ways_in() {
+        assert!(can_require(true, true).is_ok());
+        assert!(can_require(true, false).unwrap_err().to_string().contains("recovery key"));
+        assert!(can_require(false, true).is_err());
+    }
 }
