@@ -156,6 +156,17 @@ rbd-nbd, which crucible doesn't use.
 - Monitor data lives in `/var/lib/rook`, so wiping `/var` loses a monitor.
   Reinstall one node at a time, and never a majority.
 
+### The Rook add-on
+
+`config/addons/baremetal/rook/` holds the values for Rook's operator chart
+and ceph-csi's drivers chart, and a `CephCluster` with a block and a shared
+filesystem StorageClass. Two things in it aren't Rook's defaults:
+
+- **ceph-csi's keys are `aes`.** Ceph's newer key type needs Linux 7.0 on
+  the nodes, and theirs is older.
+- **Volume snapshots are off.** They need the snapshot controller and its
+  CRDs, which no add-on installs yet.
+
 ## API sketch
 
 The names aren't final.

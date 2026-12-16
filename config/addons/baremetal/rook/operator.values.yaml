@@ -1,0 +1,16 @@
+# The Rook operator and ceph-csi's, for a Cluster that asks for Rook
+# (docs/on-prem.md).
+#
+# On a small site every node is a control-plane node or nearly so, and
+# storage has to come up before most other things can.
+tolerations:
+  - key: node-role.kubernetes.io/control-plane
+    operator: Exists
+    effect: NoSchedule
+priorityClassName: system-cluster-critical
+ceph-csi-operator:
+  controllerManager:
+    tolerations:
+      - key: node-role.kubernetes.io/control-plane
+        operator: Exists
+        effect: NoSchedule
