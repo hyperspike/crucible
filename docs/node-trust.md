@@ -1,0 +1,230 @@
+# Trusting and repairing nodes (design)
+
+Status: proposal. Nothing here is built yet.
+
+How an on-prem node boots without being watched, proves what it is, and gets
+repaired without a person, and what stops an attacker from using any of
+that. It builds on [Self-managed clusters](self-managed.md).
+
+The rule: **`/var` is the only state a node has. Everything else comes from a
+signed image at every boot and can be thrown away.** Stateless workloads need
+only this much, so it comes before Rook.
+
+## What we defend against
+
+| Attacker | Must not be able to | Stopped by |
+| --- | --- | --- |
+| A fake boot server on the site's network | Change the OS, reconfigure an installed node, or collect secrets | Secure Boot, the verity hash, signed machine configs |
+| A fake machine asking to join | Get a token, a certificate or the CA | TPM attestation and acceptance |
+| Someone who takes a disk | Read anything on `/var` | Encryption with a key only that machine's TPM releases |
+| Someone who swaps or edits a disk | Run code on a node the cluster trusts | Verity for the root; the volume check for `/var` |
+| Someone with an old signed image | Bring back a hole that was fixed | Revocation |
+| Root on a running node | Start an unsigned kernel, or survive a reinstall | Signed kexec and lockdown; repair that discards state |
+
+Not covered: someone who takes a **whole running server**. It starts by
+itself, because it has to after a power cut, and its TPM opens its disk.
+They get no login, but they do have the machine. See
+[Open questions](#open-questions).
+
+## What's on /var
+
+`/var` persists through reboots, kexec, upgrades and, by default, reinstalls.
+Not everything on it is worth keeping:
+
+| On `/var` | Kept when the node is reset |
+| --- | --- |
+| The machine config, and the machine ID | Yes |
+| etcd, on control-plane nodes | Yes |
+| Local volumes, and `/var/lib/rook` | Yes |
+| Kubernetes certificates and kubeconfigs | On control-plane nodes; a worker joins again |
+| Static pod manifests | No: written again from the machine config |
+| Images, containers, kubelet's state, CNI plugins and state | No |
+
+A **reset** deletes everything that isn't on the keep list, rather than a
+list of things to delete, so something nobody thought of doesn't survive it.
+
+### Encryption
+
+`/var` is a LUKS2 volume made at install time. Its key is sealed to the TPM
+under **PCR 7**, the firmware's record of its Secure Boot settings and of the
+certificate that verified the kernel. The node opens it with no network and
+no person.
+
+PCR 7 rather than PCR 4, which records the exact kernel: PCR 4 changes with
+every release, and after a kexec it still describes the old one. The price is
+that any kernel signed with our key can open `/var`, so keeping bad releases
+from booting matters more (see [Revocation](#revocation)).
+
+- Updating the firmware's keys or revocation list changes PCR 7. The agent
+  adds a key slot for the new value before it makes such a change.
+- A **recovery key** is made at install, encrypted to a public key whose
+  private half the site keeps offline, and stored in the cluster.
+
+### The volume check
+
+Encryption alone doesn't stop a swap. Anyone can make a volume and seal its
+key to a TPM from outside, and `/var` holds static pod manifests, which run
+as root. So the installer records a fingerprint of the volume's key in the
+TPM. At every boot stage 2 refuses to use a `/var` that isn't encrypted or
+whose key doesn't match. This has to happen before anything on it is read.
+
+Encryption also doesn't detect edits: changed sectors decrypt to garbage
+rather than to an error. dm-integrity would catch them, at a cost in write
+speed that has to be measured first.
+
+## Signed machine configs
+
+A machine config is signed with the **site key**: the seed holds it first,
+then the cluster's operator. This settles "Trusting the boot server" in the
+self-managed design. A config:
+
+- names the one machine it's for, by the hash of its TPM's endorsement key;
+- has a number that only goes up, and the TPM keeps the highest one seen, so
+  an old config can't be replayed;
+- holds **no secrets**. The join token is sent separately, encrypted to the
+  machine's attested TPM key, and is valid once and briefly.
+
+The agent checks the signature at every boot, not only when it installs.
+
+**The first install** is the weak moment, because a blank machine doesn't
+know the site key yet:
+
+- **By default, the first key wins.** The installer stores the site key in
+  the TPM, and from then on takes configs signed with that key and no other.
+  A fake server could therefore capture a machine that's still blank. It gets
+  hardware, but no secrets, and the real cluster sees that the machine never
+  arrived.
+- **A strict site delivers the key first**, through the BMC or at the
+  console, and the installer refuses to run without it.
+
+A new site key has to be signed by the old one.
+
+## Kexec
+
+Kexec replaces the kernel in seconds, without the minutes a server spends in
+firmware. It also skips everything the firmware does: Secure Boot's check,
+the TPM's measurements, and the hardware reset. So it's supported, for
+upgrades, with these rules.
+
+**Only signed kernels.** The node's kernel gets:
+
+| Setting | Why |
+| --- | --- |
+| `KEXEC` off, `KEXEC_FILE` on | The older system call takes an unsigned kernel |
+| `KEXEC_SIG_FORCE`, `KEXEC_BZIMAGE_VERIFY_SIG` | The running kernel checks the next one's signature |
+| `INTEGRITY_PLATFORM_KEYRING`, `LOAD_UEFI_KEYS` | It checks against the keys the firmware trusts |
+| `SECURITY_LOCKDOWN_LSM`, forced to integrity mode | Root can't patch the running kernel instead. Confidentiality mode would break Cilium |
+| `INITRAMFS_FORCE` | `kexec_file_load` also takes an initramfs, which is never signed and would be unpacked over the built-in one. This ignores it. x86 doesn't offer the option, so the build changes one line of the kernel's Kconfig |
+
+#36 adds these settings. Until it merges, the kernel inherits `KEXEC=y` from
+the default configuration, and root on a node can start any kernel.
+
+**The TPM is told.** Before it jumps, `crucible-init` extends a PCR with the
+next kernel's hash. Attestation then shows the kernel the firmware started
+and each one after it. `/var` opens as usual, because PCR 7 hasn't changed.
+
+**A kexec doesn't prove a slot boots.** The firmware never started it, so the
+agent doesn't put it first in `BootOrder`. It sets `BootNext`, and the slot is
+committed the first time the node comes up healthy through the firmware. The
+old slot isn't overwritten before then.
+
+**A full reboot is required** for repairs, because bad hardware state can
+survive a kexec, for revocations, and for firmware updates. A pool can also
+set how long a node may go without one.
+
+## Revocation
+
+Any release we signed boots until it's revoked. When one has a hole worth
+the trouble:
+
+1. Every node moves to a newer release, in both slots.
+2. The agent adds the old kernel's hash to the firmware's revocation list
+   (dbx), in an update signed with the site's firmware key, and the firmware
+   refuses it from then on.
+3. The agent also refuses to kexec into a revoked release. The kernel's
+   check is of the signature, and shouldn't be relied on to consult the list
+   of hashes.
+
+Ordinary upgrades revoke nothing, because the old slot is the way back.
+
+## Repair
+
+### On the node
+
+- **`crucible-init` restarts** a service that exits, as it does today.
+- **The hardware watchdog** resets a node that hangs. `crucible-init` feeds
+  it only while it can run its own loop and the agent answers. It must
+  **not** depend on reaching the API server, or a control-plane outage would
+  reboot every node. It keeps running through a kexec, so a kernel that hangs
+  on the way up is reset into the slot that last worked.
+- **A node never reinstalls or wipes itself.** It can't tell its own fault
+  from the network's. Alone, it keeps its pods running and keeps trying.
+
+### By the cluster
+
+crucible-operator takes a broken node up this ladder, one rung at a time,
+and waits for it to become Ready after each:
+
+| Step | Does | Keeps |
+| --- | --- | --- |
+| 1. Reboot | A full reboot through the agent, or the BMC if it doesn't answer | All of `/var` |
+| 2. Reset | Deletes what isn't on the keep list, and joins again | The keep list |
+| 3. Reinstall | Writes the OS again from the network | The keep list |
+| 4. Replace | Wipes `/var` and starts over | Nothing |
+| 5. Set aside | Powers the machine off, marks it Failed and alerts | |
+
+- **Step 4 needs permission.** A pool says whether its nodes may be wiped
+  automatically (`wipeData: Never` by default). A purely stateless pool can
+  allow it. Control-plane nodes never can.
+- **Control-plane nodes** are repaired only while etcd has quorum without
+  them.
+
+### What keeps repair from doing harm
+
+- **A limit.** One node at a time by default. If more than a third of a
+  pool's nodes look broken at once, the operator does nothing but alert: the
+  cause is more likely the network than the nodes.
+- **A memory.** Attempts are counted on the `Machine`, so a flapping node
+  moves up the ladder and ends up set aside, not rebooted for ever.
+- **Fencing.** Pods with volumes move to another node only once the BMC
+  confirms the old one is off. Stateless pods don't wait for that.
+- **Two signals.** A node counts as broken when Kubernetes and the agent's
+  own API both say so, not on a late heartbeat alone.
+
+### After a power cut
+
+Every node starts with no network service to depend on: the firmware boots
+the disk, the TPM opens `/var`, and the machine config is already there.
+Control-plane nodes form quorum, and workers keep retrying until they do. The
+boot server runs in the cluster, so nothing about a normal boot may need it.
+
+## What changes in the milestones
+
+Trusted boot, network install and repair come before Rook (see
+[Milestones](self-managed.md#milestones)). All three run in VMs, with a
+software TPM, an emulated BMC and QEMU's watchdog, and each is tested by
+attacking it:
+
+- **Trusted boot:** refuses a swapped `/var`, an unencrypted one, a config
+  for another machine, an older config, an unsigned kexec and a revoked
+  kernel. `/var` opens unattended after a reboot, a kexec and an upgrade.
+- **Network install:** a fake boot server can't change an installed node or
+  collect a secret.
+- **Repair:** nodes recover after they're hung, corrupted and powered off in
+  the middle of an install, and a network partition wipes nothing.
+
+## Open questions
+
+- **Whole-server theft.** Workers could also need a key from the control
+  plane to open `/var`, so a stolen one stays shut. They then couldn't start
+  while the control plane is down, so it would be a choice per pool.
+- **Machines without a TPM.** The proposal is to refuse them. Accepting one
+  means trusting its network port.
+- **Who holds the keys.** The firmware keys sign revocations, and a leaked
+  site key can configure any node at the site. Whether the operator holds the
+  site key itself or asks an HSM or KMS to sign.
+- **Losing every control-plane node.** The CA key is on their `/var`. A
+  backup has to be encrypted to the site's offline recovery key, with the
+  etcd snapshots.
+- **Firmware that measures oddly.** PCR 7 has to be the same after every
+  boot. Only real hardware will show whether it is.
