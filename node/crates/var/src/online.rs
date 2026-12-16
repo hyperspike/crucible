@@ -46,38 +46,45 @@ pub fn take_over(tpm: &mut Tpm, config: Option<Secret>) -> Result<Secret> {
 }
 
 /// Opens the disk's key with a key server's. Returns the machine config that
-/// was used too, the first of these that the site signed for this node and
-/// that names a server.
+/// led to it too.
+///
+/// The TPM isn't told of that config here. One whose servers don't have the key
+/// would otherwise take the place of one whose servers do.
 pub fn unlock(tpm: &mut Tpm, configs: impl Iterator<Item = Vec<u8>>, wrapped: &Wrapped) -> Result<(Vec<u8>, Secret)> {
     let mut why = String::from("there's no machine config on the EFI system partition");
-    let mut usable = None;
+    let mut usable: Vec<(Vec<u8>, Machine, Vec<Secrets>)> = Vec::new();
     for config in configs {
+        if usable.iter().any(|(c, ..)| *c == config) {
+            continue;
+        }
         let checked = crucible_trust::verify(&config, tpm).and_then(|json| Machine::parse(&json));
-        match checked.and_then(|m| m.boot_key.ok_or_else(|| "it names no key server".into())) {
-            Ok(_) => {
-                usable = Some(config);
-                break;
-            }
+        match checked.and_then(|mut m| Ok((m.boot_key.take().ok_or("it names no key server")?.servers, m))) {
+            Ok((servers, machine)) => usable.push((config, machine, servers)),
             Err(e) => why = e.to_string(),
         }
     }
-    let config = usable.ok_or_else(|| format!("it needs a key server, and nothing says which: {why}"))?;
-    let machine = accept(tpm, &config)?;
-    let servers = machine.boot_key.as_ref().map(|b| b.servers.as_slice()).unwrap_or_default();
-    go_online(&machine)?;
+    if usable.is_empty() {
+        return Err(format!("it needs a key server, and nothing says which: {why}").into());
+    }
+    crucible_trust::measure_site(tpm)?;
     let id = wrapped.boot_key_id();
-    log(&format!("asking {} key server(s) for boot key {id}", servers.len()));
-    let key = keep_asking(|| {
+    log(&format!("/var needs boot key {id} from a key server"));
+    Ok(keep_asking(|| {
         let mut why = Vec::new();
-        for server in servers {
-            match ask(server, &id).and_then(|key| wrapped.open(&key)) {
-                Ok(key) => return Ok(key),
-                Err(e) => why.push(format!("{}: {e}", server.url)),
+        for (config, machine, servers) in &usable {
+            if let Err(e) = go_online(machine) {
+                why.push(e.to_string());
+                continue;
+            }
+            for server in servers {
+                match ask(server, &id).and_then(|key| wrapped.open(&key)) {
+                    Ok(key) => return Ok((config.clone(), key)),
+                    Err(e) => why.push(format!("{}: {e}", server.url)),
+                }
             }
         }
         Err(why.join("; ").into())
-    });
-    Ok((config, key))
+    }))
 }
 
 fn ask(server: &Secrets, id: &str) -> Result<BootKey> {
@@ -95,7 +102,7 @@ fn go_online(machine: &Machine) -> Result<()> {
 
 /// Asks until there's an answer, and logs why there's none whenever that
 /// changes. Giving up would only reboot the node into asking again.
-fn keep_asking(mut ask: impl FnMut() -> Result<Secret>) -> Secret {
+fn keep_asking<T>(mut ask: impl FnMut() -> Result<T>) -> T {
     let mut delay = Duration::from_secs(2);
     let mut last = String::new();
     loop {

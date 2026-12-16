@@ -55,16 +55,21 @@ fn main() {
     retry("copy the machine config to where it can be read before /var", boot_key::copy_config);
     let machine = load();
     // /var is open either way, so a node without it still starts.
-    match recovery::keep(machine.recovery_key.as_deref()) {
-        Ok(Some(done)) => log(done),
-        Ok(None) => {}
-        Err(e) => log(&format!("the recovery key may not open /var, trying again at the next boot: {e}")),
-    }
+    let recoverable = match recovery::keep(machine.recovery_key.as_deref()) {
+        Ok(done) => {
+            done.iter().for_each(|done| log(done));
+            machine.recovery_key.is_some()
+        }
+        Err(e) => {
+            log(&format!("the recovery key may not open /var, trying again at the next boot: {e}"));
+            false
+        }
+    };
     if !Path::new(host::CONFIGURED).exists() {
         retry("configure the network", || crucible_net::configure(&machine.network));
         retry("prepare the host", || host::prepare(&machine));
         // It attests, so it has to come before that's closed.
-        if let Err(e) = boot_key::keep(&machine) {
+        if let Err(e) = boot_key::keep(&machine, recoverable) {
             log(&format!("the boot key isn't what the machine config asks for, trying again at the next boot: {e}"));
         }
         // The rest of the node starts after this, pods included.

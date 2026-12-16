@@ -102,10 +102,20 @@ pub fn accept(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
     if known.as_ref() != Some(&record) {
         tpm.store(SITE, &record.encode())?;
     }
-    if tpm.site_pcr()? == [0; 32] {
-        tpm.extend_site_pcr(&record.site)?;
-    }
+    measure(tpm, &record.site)?;
     Ok(config)
+}
+
+/// Measures the site of a machine that has one, so that it can attest before
+/// it has settled on a machine config.
+pub fn measure_site(tpm: &mut Tpm) -> Result<()> {
+    let known = tpm.load(SITE)?.ok_or("this machine has no site")?;
+    let site = Record::decode(&known.0)?.site;
+    measure(tpm, &site)
+}
+
+fn measure(tpm: &mut Tpm, site: &[u8; 32]) -> Result<()> {
+    if tpm.site_pcr()? == [0; 32] { tpm.extend_site_pcr(site) } else { Ok(()) }
 }
 
 /// Whether a machine can attest, which takes a reset to change back.

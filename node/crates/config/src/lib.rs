@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Path;
 
 use serde::Deserialize;
@@ -147,6 +147,9 @@ impl Machine {
             if boot_key.servers.is_empty() {
                 return Err("bootKey needs a server".into());
             }
+            if let Some(server) = boot_key.servers.iter().find(|s| !has_ip_address(&s.url)) {
+                return Err(format!("bootKey: {:?} isn't http:// and an IP address", server.url).into());
+            }
             if m.recovery_key.is_none() {
                 return Err("bootKey needs a recoveryKey, or losing the servers would lose /var".into());
             }
@@ -166,6 +169,15 @@ pub struct BootKey {
     /// node has started with that once, as it needs them one last time.
     #[serde(default = "yes")]
     pub required: bool,
+}
+
+/// Whether a URL works without name servers. One that doesn't would be found
+/// out only once the node needs it to open /var.
+fn has_ip_address(url: &str) -> bool {
+    let host = url.strip_prefix("http://").and_then(|rest| rest.split('/').next()).unwrap_or_default();
+    host.parse::<SocketAddr>().is_ok()
+        || host.parse::<Ipv4Addr>().is_ok()
+        || host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).is_some_and(|h| h.parse::<Ipv6Addr>().is_ok())
 }
 
 fn yes() -> bool {
@@ -288,6 +300,19 @@ mod tests {
         let m = parse(&format!(r#"{recovery}, "bootKey": {{{servers}, "required": false}}"#)).unwrap();
         assert!(!m.boot_key.unwrap().required);
         assert!(parse(&format!(r#"{recovery}, "bootKey": {{"servers": []}}"#)).is_err());
+        for (url, good) in [
+            ("http://10.0.0.5", true),
+            ("http://10.0.0.5:8081/", true),
+            ("http://[fd00::5]:8081", true),
+            ("http://[fd00::5]", true),
+            ("http://keys.example:8081", false),
+            ("http://localhost", false),
+            ("10.0.0.5:8081", false),
+            ("http://", false),
+        ] {
+            let servers = format!(r#"{{"servers": [{{"url": "{url}", "key": "AAAA"}}]}}"#);
+            assert_eq!(parse(&format!(r#"{recovery}, "bootKey": {servers}"#)).is_ok(), good, "{url}");
+        }
         assert!(parse(&format!(r#", "bootKey": {{{servers}}}"#)).is_err(), "no recovery key");
     }
 

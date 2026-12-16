@@ -127,7 +127,7 @@ def running_tpm(state):
             done = subprocess.run([tool, "-T", "swtpm:host=127.0.0.1,port=2321", *arguments],
                                   capture_output=True, text=True)
             if done.returncode == 0:
-                return
+                return done.stdout
             time.sleep(0.1)
         raise AssertionError(done.stderr)
 

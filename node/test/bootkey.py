@@ -7,7 +7,9 @@ Runs in the tools container (`make node-test-install`), with two of `crucible
 keyserver` on the node's network.
 """
 
+import base64
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,8 +17,10 @@ import time
 from pathlib import Path
 
 from install import BOOT, MAC, NODE, Machine, network, sh
-from vm import PANIC, Site, make_disk
+from vm import PANIC, Site, make_disk, running_tpm
 
+# Where the TPM keeps the disk's key: as it is, and encrypted with the boot key.
+PLAIN, WRAPPED = "0x0180c7b1", "0x0180c7b3"
 ON = "crucible-agent: from now on it takes a key server to open /var"
 OPENED = r"crucible-var: opened /var with the TPM's key and a key server's"
 ALONE = r"crucible-var: opened /var with the TPM's key\s"
@@ -101,22 +105,58 @@ def main():
             """Leaves a config as a reinstall would."""
             sh("mcopy", "-o", "-i", f"{machine.disk}@@1M", path, "::/crucible/machine.json")
 
-        servers = [{"url": s.url, "key": s.public} for s in (one, two)]
-        make_disk(image, "kernel.signed.efi", machine.disk, 512, config(1, bootKey={"servers": servers}))
+        def on_esp(*command):
+            return subprocess.run([command[0], "-i", f"{machine.disk}@@1M", *command[1:]], capture_output=True)
 
+        def copies():
+            return [on_esp("mtype", f"::/crucible/boot-{n}.json").stdout for n in (1, 2)]
+
+        def second_index():
+            """Leaves the index for the encrypted key in the TPM, empty, as if
+            the power went between two steps of a switch."""
+            with running_tpm(work / "tpm") as run, tempfile.TemporaryDirectory() as tmp:
+                described = run("tpm2_nvreadpublic", PLAIN)
+                policy = re.search(r"authorization policy: ([0-9A-Fa-f]{64})", described)[1]
+                Path(f"{tmp}/policy").write_bytes(bytes.fromhex(policy))
+                run("tpm2_nvdefine", WRAPPED, "-C", "o", "-s", "100", "-L", f"{tmp}/policy",
+                    "-a", "policywrite|policyread|no_da")
+
+        def indexes():
+            with running_tpm(work / "tpm") as run:
+                held = run("tpm2_getcap", "handles-nv-index").lower()
+            return [i for i in (PLAIN, WRAPPED) if i[2:].lstrip("0") in held]
+
+        servers = [{"url": s.url, "key": s.public} for s in (one, two)]
+        make_disk(image, "kernel.signed.efi", machine.disk, 512, config(1))
+        machine.run("opens /var alone if it isn't set to", False, starts("crucible-var: made /var", never=[ON]))
+        before = work / "before"
+        sh("cp", "--sparse=always", machine.disk, before)
+
+        second_index()
         two.stop()
+        put(config(2, bootKey={"servers": servers}))
         machine.run("needs a key server once one has its key", False,
-                    starts(ON, f"{one.url} has this node's boot key", f"{two.url} doesn't have this node's boot key"))
+                    starts(ALONE, ON, f"{one.url} has this node's boot key",
+                           f"{two.url} doesn't have this node's boot key"))
         assert list(one.keys.rglob("*")) and not list(two.keys.rglob("*")), "the wrong server has the key"
+        assert indexes() == [WRAPPED], "the TPM still opens /var alone"
+        good = copies()
+        assert good[0] and good[0] == good[1], "the config isn't on the EFI system partition twice"
 
         two.start()
         machine.run("opens /var with it, and gives it to the other server", False,
                     starts(OPENED, f"{two.url} has this node's boot key", never=[ON]))
 
         one.stop()
-        machine.run("opens /var with the other server alone", False, starts(OPENED))
+        short = work / "short"
+        short.write_bytes(good[0][:100])
+        on_esp("mcopy", "-o", short, "::/crucible/boot-1.json")
+        assert copies() == [good[0][:100], good[1]]
+        machine.run("opens /var with the other server alone, and a copy cut short", False, starts(OPENED))
+        assert copies() == good, "it didn't repair the copy"
 
         two.stop()
+        on_esp("mdel", "::/crucible/boot-2.json")
 
         def waits(vm):
             assert vm.wait(WAITING, CONFIGURED, PANIC) == WAITING, "it didn't wait"
@@ -125,7 +165,8 @@ def main():
             assert not re.search(PANIC, vm.output()), "it panicked"
             one.start()
             starts(OPENED)(vm)
-        machine.run("waits for a server when both are down", False, waits)
+        machine.run("waits for a server when both are down, with one copy gone", False, waits)
+        assert copies() == good, "it didn't repair the copy"
 
         # The network and the servers are there, but the site withdrew it.
         accept("ab" * 32)
@@ -138,15 +179,32 @@ def main():
         machine.run("stays shut once it's withdrawn", False, refused)
         accept(machine.id)
 
-        put(config(2))
+        put(config(3))
         machine.run("refuses a config that names no server", False,
                     starts(OPENED, "refusing the newer machine config: this node needs a key server"))
 
-        put(config(3, bootKey={"servers": servers, "required": False}))
+        stranger = {"url": f"http://{BOOT}:8083", "key": base64.b64encode(site.public).decode()}
+        for required in (True, False):
+            put(config(4, bootKey={"servers": [stranger], "required": required}))
+            machine.run(f"refuses one whose servers don't have its key (required: {required})", False,
+                        starts(OPENED, "refusing the newer machine config: none of its key servers has"))
+            assert copies() == good, "it let go of the config that opens /var"
+
+        # The disk from before it had a boot key, with the TPM from after.
+        shutil.move(before, machine.disk)
+        put(config(5, bootKey={"servers": servers}))
+        machine.run("gets its boot key back from a server if /var has lost it", False,
+                    starts(OPENED, f"got this node's boot key back from {one.url}", never=[ON]))
+
+        put(config(6, bootKey={"servers": servers, "required": False}))
         machine.run("stops needing one when the config says so", False,
                     starts(OPENED, "crucible-agent: the TPM alone opens /var again"))
+        assert indexes() == [PLAIN]
+        second_index()
         one.stop()
         machine.run("and opens /var alone from then on", False, starts(ALONE, never=[WAITING, OPENED]))
+        assert indexes() == [PLAIN], "the TPM still has the encrypted key"
+        assert copies() == [b"", b""], "the config is still on the EFI system partition"
 
 
 if __name__ == "__main__":

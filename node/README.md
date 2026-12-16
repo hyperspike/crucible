@@ -203,8 +203,13 @@ that isn't one of those nodes. In the machine config:
 - **Turning it off.** Set `"required": false` and keep the servers. Once the
   node has started with that, `bootKey` can go. A node that still needs a
   server refuses a config that names none.
-- **Adding a server later** works the same way. **Replacing** one that lost
-  its keys needs a new server key, so that the nodes see it as new.
+- **Replacing a server.** Add the new one beside the old one, wait until every
+  node says that it `has this node's boot key`, then remove the old one. A node
+  refuses a config if none of its servers has the key. One that lost its keys
+  needs a new server key too, so that the nodes see it as new.
+- **A reinstall** has to name a server that has the node's key. The installer
+  can't check that. If it names none, the node waits; install it again with a
+  higher serial and a server that does.
 
 ### A new TPM for the same node
 

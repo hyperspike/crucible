@@ -100,7 +100,9 @@ pub fn write(path: &Path, contents: impl AsRef<[u8]>, mode: u32) -> Result<()> {
     file.write_all(contents.as_ref())?;
     file.set_permissions(Permissions::from_mode(mode))?;
     file.sync_all()?;
-    Ok(fs::rename(&temporary, path)?)
+    fs::rename(&temporary, path)?;
+    // So that it's still there after a power cut.
+    Ok(fs::File::open(path.parent().ok_or("no directory")?)?.sync_all()?)
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {

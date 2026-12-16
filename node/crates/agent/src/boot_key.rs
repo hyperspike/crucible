@@ -14,7 +14,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crucible_boot_key::{BootKey, Held, copy, held, release, require};
 use crucible_config::{self as config, Machine, Secrets};
-use crucible_tpm::{Secret, Tpm};
+use crucible_tpm::{Secret, Tpm, WRAPPED_VAR_KEY};
 use nix::mount::{MsFlags, mount, umount};
 use serde::{Deserialize, Serialize};
 
@@ -36,13 +36,58 @@ struct State {
 }
 
 impl State {
+    /// None if there's none for this machine, or none that can be read.
     fn load(machine: &str) -> Result<Option<Self>> {
-        let state: Self = match fs::read(STATE) {
-            Ok(json) => serde_json::from_slice(&json).map_err(|e| format!("{STATE}: {e}"))?,
+        let json = match fs::read(STATE) {
+            Ok(json) => json,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("{STATE}: {e}").into()),
         };
-        Ok(Some(state).filter(|s| s.machine == machine))
+        match serde_json::from_slice::<Self>(&json).map_err(Into::into).and_then(|s| s.key().map(|_| s)) {
+            Ok(state) => Ok(Some(state).filter(|s| s.machine == machine)),
+            Err(e) => {
+                log(&format!("{STATE} is damaged: {e}"));
+                Ok(None)
+            }
+        }
+    }
+
+    fn new(machine: String, key: &BootKey, given: Vec<String>) -> Self {
+        Self { machine, key: STANDARD.encode(&key.secret().0), given }
+    }
+
+    /// The state that goes with what the TPM holds.
+    fn load_or_restore(machine: String, held: &Held, servers: &[Secrets]) -> Result<Self> {
+        let state = Self::load(&machine)?;
+        let Held::Wrapped(wrapped) = held else {
+            if let Some(state) = state {
+                return Ok(state);
+            }
+            let state = Self::new(machine, &BootKey::generate()?, Vec::new());
+            // Before any server has it: a server keeps every key it's given,
+            // and only a few.
+            state.save()?;
+            return Ok(state);
+        };
+        let id = wrapped.boot_key_id();
+        if let Some(state) = state
+            && state.key()?.id() == id
+        {
+            return Ok(state);
+        }
+        // A new one would be no use: it isn't what the TPM's is wrapped with.
+        for server in servers {
+            match crucible_attest::fetch_boot_key(&server.url, &server.key, &id, SERVER, log) {
+                Ok(key) => {
+                    let state = Self::new(machine, &BootKey::new(key)?, vec![server.key.clone()]);
+                    state.save()?;
+                    log(&format!("got this node's boot key back from {}", server.url));
+                    return Ok(state);
+                }
+                Err(e) => log(&format!("{} didn't give back boot key {id}: {e}", server.url)),
+            }
+        }
+        Err(format!("boot key {id} isn't on /var, and no server gave it back").into())
     }
 
     fn save(&self) -> Result<()> {
@@ -52,71 +97,72 @@ impl State {
     fn key(&self) -> Result<BootKey> {
         BootKey::new(Secret(STANDARD.decode(&self.key)?))
     }
+
+    fn is_with(&self, servers: &[Secrets]) -> bool {
+        servers.iter().any(|s| self.given.contains(&s.key))
+    }
 }
 
 /// Refuses a config that would leave this node without a way to open /var.
 pub fn can_take(tpm: &mut Tpm, machine: &Machine) -> Result<()> {
-    if matches!(held(tpm)?, Held::Wrapped(_)) && machine.boot_key.is_none() {
+    let Held::Wrapped(wrapped) = held(tpm)? else { return Ok(()) };
+    let id = wrapped.boot_key_id();
+    let Some(boot_key) = &machine.boot_key else {
         return Err("this node needs a key server to open /var, and it names none; \
                     set bootKey.required to false first"
+            .into());
+    };
+    let state = State::load(&crucible_trust::machine_id(tpm)?)?;
+    // One that /var doesn't know of may have just opened it, after a
+    // reinstall. This node is online already, or /var wouldn't be open.
+    let has_it = |s: &Secrets| crucible_attest::fetch_boot_key(&s.url, &s.key, &id, SERVER, log).is_ok();
+    if !state.is_some_and(|s| s.is_with(&boot_key.servers)) && !boot_key.servers.iter().any(has_it) {
+        return Err("none of its key servers has this node's boot key; \
+                    keep one that has it until the new ones do"
             .into());
     }
     Ok(())
 }
 
-/// Puts the machine config on the EFI system partition too, if it names a key
-/// server.
+/// Puts the machine config on the EFI system partition too, if this node needs
+/// a key server or is going to.
 pub fn copy_config() -> Result<()> {
     let signed = match fs::read(config::PATH) {
         Ok(signed) => signed,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     };
-    let checked = crucible_trust::verify(&signed, &mut Tpm::open()?).and_then(|json| Machine::parse(&json));
+    let mut tpm = Tpm::open()?;
+    let checked = crucible_trust::verify(&signed, &mut tpm).and_then(|json| Machine::parse(&json));
     // One that isn't valid is reported when it's loaded.
-    if !checked.is_ok_and(|machine| machine.boot_key.is_some()) {
+    let Some(boot_key) = checked.ok().and_then(|machine| machine.boot_key) else { return Ok(()) };
+    if !boot_key.required && !matches!(held(&mut tpm)?, Held::Wrapped(_)) {
         return Ok(());
     }
-    if on_esp(MsFlags::MS_RDONLY, copy::read)?.first() != Some(&signed) {
-        on_esp(MsFlags::empty(), |esp| copy::write(esp, &signed))?;
+    if !on_esp(MsFlags::MS_RDONLY, |esp| copy::is_current(esp, &signed))? {
+        on_esp(MsFlags::empty(), |esp| copy::write(esp, &signed, |c| crucible_trust::verify(c, &mut tpm).is_ok()))?;
     }
     Ok(())
 }
 
-/// Makes the TPM and the servers what the config asks for.
-pub fn keep(machine: &Machine) -> Result<()> {
+/// Makes the TPM and the servers what the config asks for. `recoverable` says
+/// that the disk has the record for the site's recovery key.
+pub fn keep(machine: &Machine, recoverable: bool) -> Result<()> {
     let mut tpm = Tpm::open()?;
     let Some(wanted) = &machine.boot_key else { return Ok(()) };
+    let id = crucible_trust::machine_id(&mut tpm)?;
+    let held = held(&mut tpm)?;
     if !wanted.required {
-        if matches!(held(&mut tpm)?, Held::Wrapped(_)) {
-            let disk = disk_key(&mut tpm)?;
-            release(&mut tpm, &disk)?;
-            log("the TPM alone opens /var again");
-        }
-        return match fs::remove_file(STATE) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
-            _ => on_esp(MsFlags::empty(), copy::remove),
-        };
+        return turn_off(&mut tpm, id, &held, &wanted.servers);
     }
 
-    let id = crucible_trust::machine_id(&mut tpm)?;
-    let mut state = match State::load(&id)? {
-        Some(state) => state,
-        None => {
-            let state =
-                State { machine: id, key: STANDARD.encode(&BootKey::generate()?.secret().0), given: Vec::new() };
-            // Before any server has it: a server keeps every key it's given,
-            // and only a few.
-            state.save()?;
-            state
-        }
-    };
+    let mut state = State::load_or_restore(id, &held, &wanted.servers)?;
     let key = state.key()?;
     for server in &wanted.servers {
         if state.given.contains(&server.key) {
             continue;
         }
-        match give(server, &key) {
+        match crucible_attest::give_boot_key(&server.url, &server.key, key.secret(), SERVER, log) {
             Ok(()) => {
                 state.given.push(server.key.clone());
                 state.save()?;
@@ -125,19 +171,39 @@ pub fn keep(machine: &Machine) -> Result<()> {
             Err(e) => log(&format!("{} doesn't have this node's boot key: {e}", server.url)),
         }
     }
-    if let Held::Plain(disk) = held(&mut tpm)? {
-        if !wanted.servers.iter().any(|s| state.given.contains(&s.key)) {
+    if let Held::Plain(disk) = &held {
+        if !state.is_with(&wanted.servers) {
             return Err("no server has the boot key, so /var still opens without one".into());
+        }
+        // It's the only way in if the servers are lost.
+        if !recoverable {
+            return Err("the recovery key can't open /var yet, so /var still opens without a server".into());
         }
         // Read back from the disk, as the next boot will.
         let signed = fs::read(config::PATH)?;
-        if on_esp(MsFlags::MS_RDONLY, copy::read)?.first() != Some(&signed) {
-            return Err("the machine config's copy isn't on the EFI system partition".into());
+        if !on_esp(MsFlags::MS_RDONLY, |esp| copy::is_current(esp, &signed))? {
+            return Err("the machine config's copies aren't on the EFI system partition".into());
         }
-        require(&mut tpm, &disk, &key)?;
+        require(&mut tpm, disk, &key)?;
         log("from now on it takes a key server to open /var");
     }
     Ok(())
+}
+
+fn turn_off(tpm: &mut Tpm, machine: String, held: &Held, servers: &[Secrets]) -> Result<()> {
+    if let Held::Wrapped(wrapped) = held {
+        let disk = wrapped.open(&State::load_or_restore(machine, held, servers)?.key()?)?;
+        release(tpm, &disk)?;
+        log("the TPM alone opens /var again");
+    } else {
+        // The power may have gone before this was deleted.
+        tpm.delete(WRAPPED_VAR_KEY)?;
+    }
+    match fs::remove_file(STATE) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    if on_esp(MsFlags::MS_RDONLY, copy::read)?.is_empty() { Ok(()) } else { on_esp(MsFlags::empty(), copy::remove) }
 }
 
 /// The key of the /var that's open.
@@ -150,10 +216,6 @@ pub fn disk_key(tpm: &mut Tpm) -> Result<Secret> {
         }
         Held::Nothing => Err("the TPM has no key for /var".into()),
     }
-}
-
-fn give(server: &Secrets, key: &BootKey) -> Result<()> {
-    crucible_attest::give_boot_key(&server.url, &server.key, key.secret(), SERVER, log)
 }
 
 fn on_esp<T>(how: MsFlags, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {

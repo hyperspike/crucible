@@ -75,10 +75,11 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
             let (config, key) = online::unlock(&mut tpm, configs, &wrapped)?;
             let device = map(var, &key)?;
             log("opened /var with the TPM's key and a key server's");
-            if copies.first() != Some(&config) {
-                // Before the installer's is removed: from now on the TPM
-                // refuses the one that was here.
-                with_mounted(esp, "vfat", MsFlags::empty(), |esp| copy::write(esp, &config))?;
+            if copies.len() != 2 || copies.iter().any(|c| *c != config) {
+                // Before the installer's is removed.
+                with_mounted(esp, "vfat", MsFlags::empty(), |esp| {
+                    copy::write(esp, &config, |c| crucible_trust::verify(c, &mut tpm).is_ok())
+                })?;
             }
             if let Err(e) = take_newer(&device, esp) {
                 log(&format!("couldn't take the machine config of a reinstall: {e}"));
