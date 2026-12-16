@@ -48,7 +48,9 @@ pub struct Kubeadm {
     /// kubeadm's own configuration, passed to it as it is.
     pub config: String,
     /// The cluster's CA, for the node that runs `kubeadm init`. Without it
-    /// kubeadm makes one.
+    /// kubeadm makes one. A stopgap for test clusters: a real one's key must
+    /// not travel in its machine config (docs/self-managed.md, "Delivering
+    /// the PKI").
     pub ca: Option<Ca>,
 }
 
