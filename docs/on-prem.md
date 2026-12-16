@@ -248,17 +248,25 @@ need:
 Until milestone 6 adds the API, the definitions and the `CephCluster` are
 written by hand for the test VMs.
 
+### The test site
+
+The first site has four or five machines. Three run the control plane, and
+every machine runs workloads and OSDs, with three replicas and a machine as
+the failure domain. The fourth machine matters: with only three, Ceph can't
+restore the third copy until the lost machine is back. It also leaves room
+to reinstall one machine at a time without running short of replicas.
+
 ## Open questions
 
-- **Hardware.** How many nodes, which NICs, and whether storage gets its
-  own NIC or a VLAN on a shared bond. A shared bond works, but replication
+- **Storage NICs.** Whether the test machines have a NIC for storage or
+  share a bond with a storage VLAN. A shared bond works, but replication
   then competes with everything else for it.
 - **Small sites.** Three replicas need three nodes with disks. Whether
   crucible supports one- and two-node sites, and with what storage, is
   undecided.
 - **Where etcd sits.** Ceph recovery can starve etcd of disk I/O. etcd's
-  `/var` and the OSDs are on separate disks; whether small sites should
-  also keep OSDs off control-plane nodes needs measuring.
+  `/var` and the OSDs are on separate disks. The test site runs both on the
+  control-plane nodes, so it can measure whether that's enough.
 - **Object storage for etcd snapshots.** Snapshots kept only in the
   cluster's own Ceph are lost with it. An on-prem site needs a target
   outside the cluster.
