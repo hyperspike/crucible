@@ -16,7 +16,7 @@ reconciled by the cluster's own crucible-operator.
 | AWS, GCP, Azure, DigitalOcean | managed | done |
 | Linode | self-managed | once self-managed works; standard LKE can't join a VPC |
 | Scaleway, OVHcloud | managed | if users ask |
-| Bare metal, on-prem | self-managed | the first self-managed target |
+| Bare metal, on-prem | self-managed | the first self-managed target; see the [on-prem plan](on-prem.md) |
 | Hetzner | self-managed | if users ask |
 
 Not planned: Oracle Cloud (OKE). Not used as dependencies: Talos, k3s and
@@ -489,6 +489,9 @@ needs no iptables rules and no iptables binary.
   either.
 - **LoadBalancer Services** use Cilium's LB-IPAM, with BGP or L2
   announcements.
+- **Multus sits beside Cilium on-prem**, where Rook/Ceph gets a storage
+  network of its own. Cilium still provides every pod's main interface.
+  See the [on-prem plan](on-prem.md#making-cilium-and-multus-share-a-node).
 - **The kernel** is built with the eBPF features Cilium needs, and
   `crucible-init` mounts the BPF filesystem (`/sys/fs/bpf`) alongside the
   cgroup v2 hierarchy.
@@ -714,7 +717,7 @@ The image carries what these stacks need on the host:
 | Multipath | multipathd, its udev rules, `/etc/multipath.conf` |
 | iSCSI CSI drivers (Longhorn, democratic-csi, Trident and others) | iscsid and `iscsiadm`, and a per-node initiator name |
 | NVMe over Fabrics | nvme-cli and a per-node host NQN |
-| Rook/Ceph | the `rbd` and `ceph` kernel modules (`nbd` optional) |
+| Rook/Ceph | the `rbd` and `ceph` drivers, built into the kernel, and macvlan for its storage network (see the [on-prem plan](on-prem.md)) |
 
 **Optional services.** iscsid, multipathd and dmeventd are on
 `crucible-init`'s fixed list of services, but start only when the machine
@@ -1025,6 +1028,8 @@ Bare metal is built first. Milestones 1 to 4 need only VMs: QEMU with OVMF,
 and virtual disks and networks for Ceph. Milestone 5 starts in VMs too, with
 a software TPM (swtpm) and an emulated Redfish BMC, but `BootNext`, HTTP
 Boot and real BMCs need testing on hardware.
+What Rook and its storage network add to each milestone is in the
+[on-prem plan](on-prem.md#what-this-adds-to-each-milestone).
 
 1. **Boot.** Build the image, `crucible-init` (both stages and the service
    supervisor) and a stub agent. Done when a UEFI VM boots the signed
