@@ -1,6 +1,7 @@
 //! Makes the node part of a cluster, once.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -16,8 +17,18 @@ pub fn is_done() -> bool {
     Path::new(DONE).exists()
 }
 
-/// Runs `kubeadm init` or `kubeadm join`.
-pub fn bootstrap(kubeadm: &Kubeadm) -> Result<()> {
+/// Removes what makes crucible-init start kubelet. An attempt that didn't
+/// finish can leave it behind, and the pods kubelet then runs must not be there
+/// while the node can still attest.
+pub fn hold_kubelet() -> Result<()> {
+    match fs::remove_file("/var/lib/kubelet/config.yaml") {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
+    }
+}
+
+/// Runs `kubeadm init` or `kubeadm join`, with the configuration as given.
+pub fn bootstrap(kubeadm: &Kubeadm, config: &str) -> Result<()> {
     if fs::read_dir("/etc/kubernetes")?.next().is_some() {
         // What an attempt that didn't finish left behind. Nothing of value
         // can be in it: a node that ever joined has DONE.
@@ -30,7 +41,8 @@ pub fn bootstrap(kubeadm: &Kubeadm) -> Result<()> {
         host::write(&pki.join("ca.crt"), &ca.cert, 0o644)?;
         host::write(&pki.join("ca.key"), &ca.key, 0o600)?;
     }
-    host::write(Path::new(CONFIG), &kubeadm.config, 0o600)?;
+    // Only ever in memory, because it can hold a token: /run is a tmpfs.
+    host::write(Path::new(CONFIG), config, 0o600)?;
     let action = match kubeadm.action {
         Action::Init => "init",
         Action::Join => "join",

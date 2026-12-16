@@ -1,0 +1,182 @@
+//! The node's side of docs/node-attestation.md.
+
+use std::fs;
+use std::time::Duration;
+
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use crucible_tpm::{Attester, Result, Secret, Tpm};
+use hkdf::Hkdf;
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature, VerifyingKey};
+use p256::pkcs8::DecodePublicKey;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
+const QUOTE: &[u8] = b"crucible attest v1 quote\n";
+const ANSWER_KEY: &[u8] = b"crucible attest v1 answer";
+const ANSWER: &[u8] = b"crucible attest v1 answer\n";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Secrets {
+    pub join_token: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Begin {
+    endorsement_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    endorsement_certificate: Option<String>,
+    attestation_key: String,
+}
+
+#[derive(Deserialize)]
+struct Challenge {
+    session: String,
+    credential: String,
+    secret: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Finish {
+    session: String,
+    quote: String,
+    signature: String,
+    pcrs: Vec<String>,
+    event_log: String,
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    sealed: String,
+    signature: String,
+}
+
+/// Attests to a server, and returns the secrets it has for this machine. Only
+/// an answer signed with the server's key is believed, and only this
+/// machine's TPM can have decrypted it.
+pub fn fetch(url: &str, server: &str, log: impl Fn(&str)) -> Result<Secrets> {
+    let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
+        .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
+    let mut tpm = Tpm::open()?;
+    // Optional, and makers differ in how they store it. Whether to do without
+    // is up to the server.
+    let certificate = tpm.endorsement_certificate().unwrap_or_else(|e| {
+        log(&format!("attesting without the TPM maker's certificate: {e}"));
+        None
+    });
+    let mut attester = Attester::new(&mut tpm)?;
+
+    let begin = serde_json::to_vec(&Begin {
+        endorsement_key: STANDARD.encode(&attester.endorsement_key),
+        endorsement_certificate: certificate.map(|c| STANDARD.encode(c)),
+        attestation_key: STANDARD.encode(&attester.attestation_key),
+    })?;
+    let challenged = post(url, "begin", &begin)?;
+    let challenge: Challenge = serde_json::from_slice(&challenged)?;
+    let secret = attester.activate(&STANDARD.decode(&challenge.credential)?, &STANDARD.decode(&challenge.secret)?)?;
+
+    let extra = Sha256::new().chain_update(QUOTE).chain_update(&secret.0).finalize();
+    let quote = attester.quote(&extra.into())?;
+    let finish = serde_json::to_vec(&Finish {
+        session: challenge.session,
+        quote: STANDARD.encode(quote.attest),
+        signature: STANDARD.encode(quote.signature),
+        pcrs: quote.pcrs.iter().map(|p| STANDARD.encode(p)).collect(),
+        event_log: STANDARD.encode(fs::read(EVENT_LOG).map_err(|e| format!("the firmware's event log: {e}"))?),
+    })?;
+    let answer = post(url, "finish", &finish)?;
+    open(&answer, &server, &secret, &transcript([&begin, &challenged, &finish]))
+}
+
+fn post(url: &str, step: &str, body: &[u8]) -> Result<Vec<u8>> {
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(30)))
+        // It only ever talks to the server the site named.
+        .max_redirects(0)
+        .proxy(None)
+        .build()
+        .into();
+    let mut answer = agent
+        .post(format!("{}/v1/attest/{step}", url.trim_end_matches('/')))
+        .header("Content-Type", "application/json")
+        .send(body)
+        .map_err(|e| format!("attest, {step}: {e}"))?;
+    Ok(answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)
+}
+
+/// What both sides said, so that an answer fits no other exchange.
+fn transcript(bodies: [&[u8]; 3]) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for body in bodies {
+        hash.update((body.len() as u64).to_be_bytes());
+        hash.update(body);
+    }
+    hash.finalize().into()
+}
+
+fn open(answer: &[u8], server: &VerifyingKey, secret: &Secret, transcript: &[u8; 32]) -> Result<Secrets> {
+    let answer: Answer = serde_json::from_slice(answer)?;
+    let sealed = STANDARD.decode(answer.sealed)?;
+    let signature =
+        Signature::from_der(&STANDARD.decode(answer.signature)?).map_err(|_| "its signature is malformed")?;
+    server
+        .verify(&[ANSWER, transcript, &sealed].concat(), &signature)
+        .map_err(|_| "the answer isn't from the site's secrets server")?;
+
+    let mut key = Secret(vec![0; 32]);
+    Hkdf::<Sha256>::new(Some(transcript), &secret.0).expand(ANSWER_KEY, &mut key.0).map_err(|e| e.to_string())?;
+    let cipher = Aes256Gcm::new_from_slice(&key.0).map_err(|e| e.to_string())?;
+    // The key is used once, so the nonce can be fixed.
+    let opened = cipher.decrypt(&Nonce::from([0; 12]), sealed.as_slice()).map_err(|_| "the answer doesn't decrypt")?;
+    // Not serde's own message, which could quote a secret.
+    serde_json::from_slice(&Secret(opened).0).map_err(|_| "the answer isn't what a node expects".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use p256::ecdsa::SigningKey;
+    use p256::ecdsa::signature::Signer;
+
+    use super::*;
+
+    const T: [u8; 32] = [3; 32];
+
+    fn answer(server: &SigningKey, secret: &[u8], t: &[u8; 32], text: &str) -> Vec<u8> {
+        let mut key = [0; 32];
+        Hkdf::<Sha256>::new(Some(t), secret).expand(ANSWER_KEY, &mut key).unwrap();
+        let sealed = Aes256Gcm::new_from_slice(&key).unwrap().encrypt(&Nonce::from([0; 12]), text.as_bytes()).unwrap();
+        let signature: Signature = server.sign(&[ANSWER, t, &sealed].concat());
+        serde_json::json!({"sealed": STANDARD.encode(sealed), "signature": STANDARD.encode(signature.to_der())})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn only_the_servers_answer_to_this_exchange_is_believed() {
+        let (server, stranger) = (SigningKey::from_slice(&[1; 32]).unwrap(), SigningKey::from_slice(&[2; 32]).unwrap());
+        let secret = Secret(vec![7; 32]);
+        let text = r#"{"joinToken":"abcdef.0123456789abcdef"}"#;
+        let check = |answer: Vec<u8>| open(&answer, server.verifying_key(), &secret, &T).map_err(|e| e.to_string());
+        assert_eq!(check(answer(&server, &[7; 32], &T, text)).unwrap().join_token, "abcdef.0123456789abcdef");
+        for (bad, why) in [
+            (answer(&stranger, &[7; 32], &T, text), "isn't from"),
+            (answer(&server, &[7; 32], &[4; 32], text), "isn't from"),
+            (answer(&server, &[8; 32], &T, text), "doesn't decrypt"),
+            (answer(&server, &[7; 32], &T, r#"{"joinToken":"a","b":""}"#), "expects"),
+        ] {
+            assert!(check(bad).err().unwrap().contains(why), "{why}");
+        }
+    }
+
+    #[test]
+    fn a_transcript_keeps_the_bodies_apart() {
+        assert_ne!(transcript([b"ab", b"c", b""]), transcript([b"a", b"bc", b""]));
+    }
+}

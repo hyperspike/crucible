@@ -1,0 +1,293 @@
+// Package attest gives self-managed nodes their secrets, once a node's TPM has
+// proved which machine it is and what it booted. docs/node-attestation.md is
+// the protocol.
+package attest
+
+import (
+	"bytes"
+	"context"
+	"crypto"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"slices"
+	"sync"
+	"time"
+)
+
+const (
+	// BeginPath and FinishPath are the two requests of an exchange.
+	BeginPath  = "/v1/attest/begin"
+	FinishPath = "/v1/attest/finish"
+
+	quoteLabel  = "crucible attest v1 quote\n"
+	answerInfo  = "crucible attest v1 answer"
+	answerLabel = answerInfo + "\n"
+
+	sessionTime = 2 * time.Minute
+	// Of all machines together. Each takes a few hundred bytes.
+	maxSessions = 4096
+	maxBegin    = 16 << 10
+	// A server with many devices can have an event log of some 100 KiB.
+	maxFinish = 4 << 20
+)
+
+// Secrets is what a node is given.
+type Secrets struct {
+	JoinToken string `json:"joinToken"`
+}
+
+// ErrNotAccepted means a machine isn't one of the site's.
+var ErrNotAccepted = errors.New("the machine isn't accepted")
+
+// Machines knows which machines are the site's. A machine is named by the
+// SHA-256 of its TPM's endorsement key, in lower-case hex.
+//
+// Anyone can make a key in software and name a machine after it. So whoever
+// accepts a machine has to make sure that the key is in a TPM, by its maker's
+// certificate or by having seen the machine.
+type Machines interface {
+	// Secrets returns what an accepted machine may have, or ErrNotAccepted.
+	Secrets(ctx context.Context, machine string) (*Secrets, error)
+}
+
+// Server answers nodes that attest.
+type Server struct {
+	machines Machines
+	key      crypto.Signer
+	policy   Policy
+	log      *slog.Logger
+	now      func() time.Time
+
+	mu       sync.Mutex
+	sessions map[string]*session
+}
+
+type session struct {
+	machine string
+	ak      *ecdsa.PublicKey
+	secret  []byte
+	// The first request and its answer, as they were sent.
+	begin, answer []byte
+	expires       time.Time
+}
+
+// New makes a server that signs its answers with a P-256 key, whose public
+// half is in the machine configs.
+func New(machines Machines, key crypto.Signer, policy Policy, log *slog.Logger) (*Server, error) {
+	if public, ok := key.Public().(*ecdsa.PublicKey); !ok || public.Curve != elliptic.P256() {
+		return nil, errors.New("the server's key isn't an ECDSA P-256 key")
+	}
+	if err := policy.validate(); err != nil {
+		return nil, err
+	}
+	return &Server{
+		machines: machines, key: key, policy: policy, log: log, now: time.Now, sessions: map[string]*session{},
+	}, nil
+}
+
+// PublicKey is the server's key as a machine config has it.
+func (s *Server) PublicKey() (string, error) {
+	der, err := x509.MarshalPKIXPublicKey(s.key.Public())
+	return base64.StdEncoding.EncodeToString(der), err
+}
+
+// Register adds the server's two endpoints to a mux.
+func (s *Server) Register(mux *http.ServeMux) {
+	mux.HandleFunc("POST "+BeginPath, s.handle(maxBegin, s.begin))
+	mux.HandleFunc("POST "+FinishPath, s.handle(maxFinish, s.finish))
+}
+
+func (s *Server) handle(limit int64, do func(context.Context, []byte) (string, []byte, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+		if err != nil {
+			http.Error(w, "can't read the request", http.StatusBadRequest)
+			return
+		}
+		machine, answer, err := do(r.Context(), body)
+		log := s.log.With("path", r.URL.Path, "machine", machine, "from", r.RemoteAddr)
+		if err != nil {
+			// Which check failed would only help someone who's trying.
+			log.Warn("refused a node", "error", err)
+			http.Error(w, "refused", http.StatusForbidden)
+			return
+		}
+		log.Info("answered a node")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(answer)
+	}
+}
+
+type beginRequest struct {
+	EndorsementKey         []byte `json:"endorsementKey"`
+	EndorsementCertificate []byte `json:"endorsementCertificate,omitempty"`
+	AttestationKey         []byte `json:"attestationKey"`
+}
+
+type beginAnswer struct {
+	Session    string `json:"session"`
+	Credential []byte `json:"credential"`
+	Secret     []byte `json:"secret"`
+}
+
+func (s *Server) begin(ctx context.Context, body []byte) (string, []byte, error) {
+	var req beginRequest
+	if err := decode(body, &req); err != nil {
+		return "", nil, err
+	}
+	id := sha256.Sum256(req.EndorsementKey)
+	machine := hex.EncodeToString(id[:])
+	if _, err := s.machines.Secrets(ctx, machine); err != nil {
+		return machine, nil, err
+	}
+	ak, name, err := attestationKey(req.AttestationKey)
+	if err != nil {
+		return machine, nil, fmt.Errorf("attestation key: %w", err)
+	}
+	secret := make([]byte, 32)
+	_, _ = rand.Read(secret) // never fails
+	credential, encrypted, err := makeCredential(req.EndorsementKey, name, secret)
+	if err != nil {
+		return machine, nil, fmt.Errorf("endorsement key: %w", err)
+	}
+	session := &session{machine: machine, ak: ak, secret: secret, begin: body}
+	token := rand.Text()
+	session.answer, err = json.Marshal(beginAnswer{Session: token, Credential: credential, Secret: encrypted})
+	if err != nil {
+		return machine, nil, err
+	}
+	return machine, session.answer, s.open(token, session)
+}
+
+func (s *Server) open(token string, new *session) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	for t, old := range s.sessions {
+		if now.After(old.expires) {
+			delete(s.sessions, t)
+		}
+	}
+	if len(s.sessions) >= maxSessions {
+		return errors.New("too many nodes are attesting at once")
+	}
+	new.expires = now.Add(sessionTime)
+	s.sessions[token] = new
+	return nil
+}
+
+// take ends a session, so it's good for one attempt.
+func (s *Server) take(token string) (*session, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	session, ok := s.sessions[token]
+	delete(s.sessions, token)
+	if !ok || s.now().After(session.expires) {
+		return nil, errors.New("there's no such session, or it has ended")
+	}
+	return session, nil
+}
+
+type finishRequest struct {
+	Session   string   `json:"session"`
+	Quote     []byte   `json:"quote"`
+	Signature []byte   `json:"signature"`
+	PCRs      [][]byte `json:"pcrs"`
+	EventLog  []byte   `json:"eventLog"`
+}
+
+type finishAnswer struct {
+	Sealed    []byte `json:"sealed"`
+	Signature []byte `json:"signature"`
+}
+
+func (s *Server) finish(ctx context.Context, body []byte) (string, []byte, error) {
+	var req finishRequest
+	if err := decode(body, &req); err != nil {
+		return "", nil, err
+	}
+	session, err := s.take(req.Session)
+	if err != nil {
+		return "", nil, err
+	}
+	fresh := sha256.Sum256(append([]byte(quoteLabel), session.secret...))
+	if err := checkQuote(session.ak, req.Quote, req.Signature, fresh[:], req.PCRs); err != nil {
+		return session.machine, nil, fmt.Errorf("quote: %w", err)
+	}
+	if err := s.policy.check(req.PCRs, req.EventLog); err != nil {
+		return session.machine, nil, fmt.Errorf("what it booted: %w", err)
+	}
+	// Asked again, because it may have been dropped in the meantime.
+	secrets, err := s.machines.Secrets(ctx, session.machine)
+	if err != nil {
+		return session.machine, nil, err
+	}
+	plain, err := json.Marshal(secrets)
+	if err != nil {
+		return session.machine, nil, err
+	}
+	answer, err := s.seal(plain, session, body)
+	return session.machine, answer, err
+}
+
+// seal encrypts the secrets so that only the TPM that recovered the session's
+// secret can read them, and signs them so the node knows who they're from.
+func (s *Server) seal(plain []byte, session *session, finish []byte) ([]byte, error) {
+	transcript := transcript(session.begin, session.answer, finish)
+	key, err := hkdf.Key(sha256.New, session.secret, transcript, answerInfo, 32)
+	if err != nil {
+		return nil, err
+	}
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	// The key is new for every answer, so the nonce needn't be.
+	sealed := gcm.Seal(nil, make([]byte, gcm.NonceSize()), plain, nil)
+	digest := sha256.Sum256(slices.Concat([]byte(answerLabel), transcript, sealed))
+	signature, err := s.key.Sign(rand.Reader, digest[:], crypto.SHA256)
+	if err != nil {
+		return nil, fmt.Errorf("sign the answer: %w", err)
+	}
+	return json.Marshal(finishAnswer{Sealed: sealed, Signature: signature})
+}
+
+func transcript(messages ...[]byte) []byte {
+	h := sha256.New()
+	for _, m := range messages {
+		_ = binary.Write(h, binary.BigEndian, uint64(len(m)))
+		h.Write(m)
+	}
+	return h.Sum(nil)
+}
+
+func decode(body []byte, into any) error {
+	d := json.NewDecoder(bytes.NewReader(body))
+	d.DisallowUnknownFields()
+	if err := d.Decode(into); err != nil {
+		return fmt.Errorf("read the request: %w", err)
+	}
+	if _, err := d.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("read the request: there's more after it")
+	}
+	return nil
+}

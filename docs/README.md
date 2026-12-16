@@ -23,6 +23,8 @@
 - [Self-managed clusters](self-managed.md) (design): the provider roadmap,
   and the kubeadm-based distribution crucible will run where no cloud runs
   the control plane.
+- [Attesting a node](node-attestation.md): how a node proves which machine it
+  is and what it booted, and gets its join token.
 - [On-prem plan](on-prem.md) (design): running Rook/Ceph on bare metal,
   with Multus beside Cilium.
 

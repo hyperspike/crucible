@@ -23,6 +23,9 @@ pub struct Machine {
     pub hostname: String,
     pub network: Network,
     pub kubeadm: Kubeadm,
+    /// Where the node gets what mustn't be in this document, which anyone
+    /// near the boot server can read.
+    pub secrets: Option<Secrets>,
     /// Which disk to install on. Only the installer reads it.
     #[serde(default)]
     pub install_disk: InstallDisk,
@@ -134,8 +137,26 @@ impl Machine {
                 }
             }
         }
+        if m.secrets.is_some() != m.kubeadm.config.contains(JOIN_TOKEN) {
+            return Err(
+                format!("kubeadm's config needs {JOIN_TOKEN} if there's a secrets server, and only then").into()
+            );
+        }
         Ok(m)
     }
+}
+
+/// Stands for the join token in kubeadm's configuration.
+pub const JOIN_TOKEN: &str = "${CRUCIBLE_JOIN_TOKEN}";
+
+/// A server that gives an attested node its secrets
+/// (docs/node-attestation.md).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Secrets {
+    pub url: String,
+    /// Its P-256 public key, in base64.
+    pub key: String,
 }
 
 fn is_dns_name(s: &str) -> bool {
@@ -204,6 +225,18 @@ mod tests {
         let m = Machine::parse(&json("cp1", NODE0)).unwrap();
         assert_eq!(m.network.interfaces[0].addresses[0], Cidr { address: "10.0.0.11".parse().unwrap(), prefix: 24 });
         assert_eq!(m.kubeadm.action, Action::Join);
+    }
+
+    #[test]
+    fn a_token_is_fetched_only_if_it_has_a_place() {
+        let with = |secrets: &str, config: &str| {
+            let kubeadm = format!(r#""config": "{config}"}}{secrets}"#);
+            Machine::parse(&json("cp1", NODE0).replace(r#""config": ""}"#, &kubeadm))
+        };
+        let secrets = r#", "secrets": {"url": "http://10.0.0.5", "key": ""}"#;
+        assert!(with(secrets, JOIN_TOKEN).is_ok());
+        assert!(with(secrets, "abcdef.0123456789abcdef").is_err());
+        assert!(with("", JOIN_TOKEN).is_err());
     }
 
     #[test]

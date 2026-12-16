@@ -9,6 +9,7 @@ publish = false
 
 [workspace.dependencies]
 libc = "0.2"
+crucible-attest = { path = "crates/attest" }
 crucible-dm = { path = "crates/dm" }
 crucible-tpm = { path = "crates/tpm" }
 crucible-trust = { path = "crates/trust" }

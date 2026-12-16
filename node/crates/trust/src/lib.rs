@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 pub use crucible_tpm::Result;
 
+const CLOSED: &[u8] = b"crucible attest closed\n";
 pub const PAYLOAD_TYPE: &str = "application/vnd.crucible.machine-config.v1+json";
 
 #[derive(Deserialize)]
@@ -91,13 +92,73 @@ pub fn verify(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
 /// Checks the signed machine config this node runs with, and returns the
 /// config in it. The TPM remembers it, so from then on an older one is
 /// refused.
+///
+/// It also measures the site into a PCR, before anything from the config is
+/// used. A machine someone took over with a config of their own can then not
+/// pass for one of ours (docs/node-attestation.md).
 pub fn accept(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
     let (config, record, known) = check_with(envelope, tpm)?;
     // The TPM's memory wears out, so it's written only when it changes.
     if known.as_ref() != Some(&record) {
         tpm.store(SITE, &record.encode())?;
     }
+    if tpm.site_pcr()? == [0; 32] {
+        tpm.extend_site_pcr(&record.site)?;
+    }
     Ok(config)
+}
+
+/// Whether a machine can attest, which takes a reset to change back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attesting {
+    /// It has measured its site, and nothing after it.
+    Open,
+    Closed,
+    /// Something else has measured into the PCR kept for the site, so no
+    /// server would believe this machine.
+    Foreign,
+}
+
+impl Attesting {
+    fn of(pcr: &[u8; 32], site: &[u8; 32]) -> Self {
+        let open = extended(&[0; 32], site);
+        if *pcr == open {
+            Self::Open
+        } else if *pcr == extended(&open, &Sha256::digest(CLOSED).into()) {
+            Self::Closed
+        } else {
+            Self::Foreign
+        }
+    }
+}
+
+pub fn attesting(tpm: &mut Tpm) -> Result<Attesting> {
+    let known = tpm.load(SITE)?.ok_or("this machine has no site")?;
+    Ok(Attesting::of(&tpm.site_pcr()?, &Record::decode(&known.0)?.site))
+}
+
+/// Makes the machine unable to attest until it's reset, so that nothing that
+/// gets root on it later can ask for secrets in its name. Unless this
+/// succeeds, the machine may still be able to.
+pub fn close(tpm: &mut Tpm) -> Result<()> {
+    close_with(tpm, attesting, |tpm| tpm.extend_site_pcr(&Sha256::digest(CLOSED).into()))
+}
+
+fn close_with<T>(
+    tpm: &mut T,
+    state: impl Fn(&mut T) -> Result<Attesting>,
+    extend: impl Fn(&mut T) -> Result<()>,
+) -> Result<()> {
+    if state(tpm)? != Attesting::Open {
+        return Ok(());
+    }
+    extend(tpm)?;
+    if state(tpm)? == Attesting::Open { Err("the TPM didn't measure that the node is closed".into()) } else { Ok(()) }
+}
+
+/// What extending a PCR makes of it.
+fn extended(pcr: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    Sha256::new().chain_update(pcr).chain_update(digest).finalize().into()
 }
 
 fn check_with(envelope: &[u8], tpm: &mut Tpm) -> Result<(String, Record, Option<Record>)> {
@@ -196,6 +257,33 @@ mod tests {
         assert!(again(1, 4, "a").unwrap_err().contains("has had 5"));
         assert!(again(1, 5, "b").unwrap_err().contains("differs"));
         assert!(again(2, 6, "b").unwrap_err().contains("another site"));
+    }
+
+    #[test]
+    fn a_machine_is_closed_only_once_the_tpm_says_so() {
+        let site = [9; 32];
+        let open = extended(&[0; 32], &site);
+        let closed = extended(&open, &Sha256::digest(CLOSED).into());
+        assert_eq!(Attesting::of(&open, &site), Attesting::Open);
+        assert_eq!(Attesting::of(&closed, &site), Attesting::Closed);
+        assert_eq!(Attesting::of(&[0; 32], &site), Attesting::Foreign);
+        assert_eq!(Attesting::of(&open, &[8; 32]), Attesting::Foreign);
+
+        let works = |pcr: &mut [u8; 32]| Ok(Attesting::of(pcr, &site));
+        let extend = |pcr: &mut [u8; 32]| {
+            *pcr = extended(pcr, &Sha256::digest(CLOSED).into());
+            Ok(())
+        };
+        let mut pcr = open;
+        close_with(&mut pcr, works, extend).unwrap();
+        assert_eq!(pcr, closed);
+        close_with(&mut pcr, works, extend).unwrap();
+        assert_eq!(pcr, closed, "closing twice changes nothing");
+
+        let mut pcr = open;
+        assert!(close_with(&mut pcr, |_| Err("busy".into()), extend).is_err(), "a TPM that can't be read");
+        assert!(close_with(&mut pcr, works, |_| Err("busy".into())).is_err(), "one that can't be written");
+        assert!(close_with(&mut pcr, works, |_| Ok(())).is_err(), "one that ignored it");
     }
 
     #[test]
