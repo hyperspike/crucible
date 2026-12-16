@@ -47,6 +47,7 @@ const (
 	answerInfo  = "crucible attest v1 answer"
 	answerLabel = answerInfo + "\n"
 	beginLabel  = "crucible attest v1 begin\n"
+	vouchLabel  = "crucible attest v1 vouch\n"
 
 	sessionTime = 2 * time.Minute
 	// Of all machines together. Each takes a few hundred bytes.
@@ -67,6 +68,9 @@ const (
 	// WantBootKey is a key that the node gave this server before, and can't
 	// open its /var without.
 	WantBootKey Secret = "bootKey"
+	// WantVouch is this server's signature that the node attested, for a
+	// control-plane node that the cluster's keys are asked of. It's no secret.
+	WantVouch Secret = "vouch"
 )
 
 // Secrets is what a node is given: what it asked for, and nothing else.
@@ -76,6 +80,8 @@ type Secrets struct {
 	VarKey []byte `json:"varKey,omitempty"`
 	// BootKey is in no --secrets file: only BootKeys has them.
 	BootKey []byte `json:"bootKey,omitempty"`
+	// Vouch comes from the Server itself too.
+	Vouch []byte `json:"vouch,omitempty"`
 }
 
 // ErrNotAccepted means a machine isn't one of the site's.
@@ -312,6 +318,8 @@ type finishRequest struct {
 	BootKeyID string `json:"bootKeyID,omitempty"`
 	// GiveBootKey is a new boot key, encrypted with the session's secret.
 	GiveBootKey []byte `json:"giveBootKey,omitempty"`
+	// VouchNonce is from whoever wants to know that the node attests now.
+	VouchNonce []byte `json:"vouchNonce,omitempty"`
 	// Cluster is a NewCluster as JSON, as the bytes that the quote covers.
 	Cluster []byte `json:"cluster,omitempty"`
 }
@@ -374,8 +382,14 @@ func (s *Server) secrets(ctx context.Context, session *session, req *finishReque
 		return nil, err
 	}
 	out := &Secrets{}
-	others := slices.DeleteFunc(slices.Clone(req.Want), func(w Secret) bool { return w == WantBootKey })
-	if len(others) < len(req.Want) || len(req.GiveBootKey) > 0 {
+	if slices.Contains(req.Want, WantVouch) {
+		var err error
+		if out.Vouch, err = s.sign([]byte(vouchLabel), []byte(session.machine.ID), req.VouchNonce); err != nil {
+			return nil, err
+		}
+	}
+	others := slices.DeleteFunc(slices.Clone(req.Want), func(w Secret) bool { return w == WantBootKey || w == WantVouch })
+	if slices.Contains(req.Want, WantBootKey) || len(req.GiveBootKey) > 0 {
 		keys, ok := s.machines.(BootKeys)
 		if !ok {
 			return nil, errors.New("this server keeps no boot keys")
@@ -400,8 +414,12 @@ func (r *finishRequest) checkWant() error {
 	if slices.Contains(want, WantBootKey) != bootKeyID.MatchString(r.BootKeyID) {
 		return errors.New("a boot key and the ID of one go together")
 	}
+	if slices.Contains(want, WantVouch) != (len(r.VouchNonce) > 0) || len(r.VouchNonce) > 0 && len(r.VouchNonce) != 32 {
+		return errors.New("to be vouched for takes a nonce of 32 bytes")
+	}
+	known := []Secret{WantJoinToken, WantVarKey, WantBootKey, WantVouch}
 	for i, w := range want {
-		if w != WantJoinToken && w != WantVarKey && w != WantBootKey || slices.Contains(want[:i], w) {
+		if !slices.Contains(known, w) || slices.Contains(want[:i], w) {
 			return fmt.Errorf("it wants %q, which isn't a secret, or asks for it twice", w)
 		}
 	}

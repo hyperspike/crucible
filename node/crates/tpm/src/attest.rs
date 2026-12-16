@@ -4,6 +4,8 @@ use super::*;
 
 const ACTIVATE_CREDENTIAL: u32 = 0x147;
 const POLICY_SECRET: u32 = 0x151;
+const LOAD_EXTERNAL: u32 = 0x167;
+const MAKE_CREDENTIAL: u32 = 0x168;
 const QUOTE: u32 = 0x158;
 const PCR_READ: u32 = 0x17e;
 const PCR_EXTEND: u32 = 0x182;
@@ -56,6 +58,14 @@ pub struct Attester<'a> {
     /// TPMT_PUBLICs.
     pub endorsement_key: Vec<u8>,
     pub attestation_key: Vec<u8>,
+}
+
+/// A secret that only one TPM can recover, as `Attester::activate` takes it.
+pub struct Encrypted {
+    /// A TPM2B_ID_OBJECT.
+    pub credential: Vec<u8>,
+    /// A TPM2B_ENCRYPTED_SECRET.
+    pub secret: Vec<u8>,
 }
 
 impl<'a> Attester<'a> {
@@ -120,6 +130,46 @@ impl Tpm {
         (0..count).map(|_| reply.sized().map(<[u8]>::to_vec)).collect()
     }
 
+    /// Encrypts a secret of up to 32 bytes to another machine's TPM. The keys
+    /// are its endorsement key and the attestation key it makes, both
+    /// TPMT_PUBLICs. That TPM decrypts it whatever its machine booted, so it
+    /// goes only to one that has attested.
+    pub fn encrypt_to(&mut self, endorsement_key: &[u8], attestation_key: &[u8], secret: &Secret) -> Result<Encrypted> {
+        // All but the point itself, which is the last 2 * 34 bytes.
+        let template = EK_TEMPLATE.len() - 68;
+        if endorsement_key.len() != EK_TEMPLATE.len() || endorsement_key[..template] != EK_TEMPLATE[..template] {
+            // In any other key the TPM might recover it for the wrong caller.
+            return Err("that isn't a standard P-256 endorsement key".into());
+        }
+        // Only its name is needed, and the TPM works that out.
+        let (handle, name) = self.load_public(attestation_key)?;
+        self.run(FLUSH_CONTEXT, &[handle], &[], &[])?;
+        let (key, _) = self.load_public(endorsement_key)?;
+        // Big enough from the start: growing would leave a copy behind.
+        let mut args = Secret(Vec::with_capacity(4 + secret.0.len() + name.len()));
+        for part in [&secret.0, &name] {
+            args.0.extend(u16::try_from(part.len())?.to_be_bytes());
+            args.0.extend(part);
+        }
+        let made = self.run(MAKE_CREDENTIAL, &[key], &[], &args.0);
+        self.run(FLUSH_CONTEXT, &[key], &[], &[])?;
+        let made = made?;
+        let mut reply = Reply(&made.0);
+        let mut next = || reply.sized().map(|b| [&(b.len() as u16).to_be_bytes(), b].concat());
+        Ok(Encrypted { credential: next()?, secret: next()? })
+    }
+
+    /// Loads another TPM's public key. Returns its handle and its name.
+    fn load_public(&mut self, public: &[u8]) -> Result<(u32, Vec<u8>)> {
+        let mut args = vec![0, 0]; // there's no private half
+        args.extend(u16::try_from(public.len())?.to_be_bytes());
+        args.extend(public);
+        args.extend(RH_NULL.to_be_bytes());
+        let reply = self.run(LOAD_EXTERNAL, &[], &[], &args)?;
+        let mut reply = Reply(&reply.0);
+        Ok((reply.u32()?, reply.sized()?.to_vec()))
+    }
+
     /// The PCR the node measures its site into. It's zero until then.
     pub fn site_pcr(&mut self) -> Result<[u8; 32]> {
         Ok(self.read_pcrs(&PCR_14, 1)?[0].as_slice().try_into()?)
@@ -152,5 +202,76 @@ impl Tpm {
             out.extend(data);
         }
         Ok(Some(out))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::process::{Child, Command};
+    use std::time::Duration;
+
+    use super::*;
+
+    /// A software TPM, as another machine's. Nothing manages its few slots for
+    /// keys, as the kernel does on a node.
+    struct Swtpm(Child, std::path::PathBuf);
+
+    impl Swtpm {
+        /// None without swtpm. `make node-lint` has it.
+        fn start(name: &str) -> Option<(Self, Tpm)> {
+            let dir = std::env::temp_dir().join(format!("crucible-tpm-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let socket = dir.join("socket");
+            let child = Command::new("swtpm")
+                .args(["socket", "--tpm2", "--flags", "not-need-init,startup-clear"])
+                .arg("--tpmstate")
+                .arg(format!("dir={}", dir.display()))
+                .arg("--server")
+                .arg(format!("type=unixio,path={}", socket.display()))
+                .spawn();
+            let swtpm = match child {
+                Ok(child) => Self(child, dir),
+                Err(e) if std::env::var_os("CRUCIBLE_NEED_SWTPM").is_none() => {
+                    eprintln!("not tested: swtpm: {e}");
+                    return None;
+                }
+                Err(e) => panic!("swtpm: {e}"),
+            };
+            for _ in 0..100 {
+                if let Ok(stream) = UnixStream::connect(&socket) {
+                    return Some((swtpm, Tpm { device: File::from(OwnedFd::from(stream)) }));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("swtpm didn't start");
+        }
+    }
+
+    impl Drop for Swtpm {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+
+    #[test]
+    fn only_the_tpm_it_is_for_recovers_a_secret() {
+        let Some((_a, mut from)) = Swtpm::start("from") else { return };
+        let (_b, mut to) = Swtpm::start("to").unwrap();
+        let (_c, mut other) = Swtpm::start("other").unwrap();
+        let secret = Secret((0..32).collect());
+
+        let mut to = Attester::new(&mut to).unwrap();
+        let made = from.encrypt_to(&to.endorsement_key, &to.attestation_key, &secret).unwrap();
+        assert_eq!(to.activate(&made.credential, &made.secret).unwrap().0, secret.0);
+
+        let mut other = Attester::new(&mut other).unwrap();
+        assert!(other.activate(&made.credential, &made.secret).is_err(), "another TPM");
+        let made = from.encrypt_to(&to.endorsement_key, &other.attestation_key, &secret).unwrap();
+        assert!(to.activate(&made.credential, &made.secret).is_err(), "another attestation key");
+        assert!(from.encrypt_to(&to.attestation_key, &to.attestation_key, &secret).is_err(), "not an endorsement key");
     }
 }

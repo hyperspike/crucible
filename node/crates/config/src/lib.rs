@@ -31,6 +31,10 @@ pub struct Machine {
     pub recovery_key: Option<String>,
     /// Servers that the node needs to open /var.
     pub boot_key: Option<BootKey>,
+    /// The API servers of the cluster's control-plane nodes. The agent passes
+    /// connections to 127.0.0.1:7443 on to one that answers.
+    #[serde(default)]
+    pub api_servers: Vec<SocketAddr>,
     /// Which disk to install on. Only the installer reads it.
     #[serde(default)]
     pub install_disk: InstallDisk,
@@ -81,6 +85,10 @@ pub struct Kubeadm {
     /// cluster's CA, and sends back a certificate for this key
     /// (docs/self-managed.md, "The cluster's CA").
     pub admin: Option<String>,
+    /// For a node that joins: whether it's to be a control-plane node. Those
+    /// that are there give it the cluster's keys only if this says so.
+    #[serde(default)]
+    pub control_plane: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -140,6 +148,16 @@ impl Machine {
         if m.kubeadm.admin.is_some() && m.secrets.is_none() {
             return Err("a node that makes a cluster needs a secrets server, to send the admin's certificate to".into());
         }
+        if m.kubeadm.control_plane {
+            if m.kubeadm.action != Action::Join || m.secrets.is_none() || m.api_servers.is_empty() {
+                return Err(
+                    "kubeadm.controlPlane is for a node that joins, with a secrets server and apiServers".into()
+                );
+            }
+            if !m.kubeadm.config.contains("sha256:") {
+                return Err("a control-plane node's kubeadm config needs caCertHashes".into());
+            }
+        }
         if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
             return Err("recoveryKey isn't what `crucible recovery keygen` prints".into());
         }
@@ -153,6 +171,9 @@ impl Machine {
             if m.recovery_key.is_none() {
                 return Err("bootKey needs a recoveryKey, or losing the servers would lose /var".into());
             }
+        }
+        if m.api_servers.iter().any(|s| s.ip().is_loopback() || s.ip().is_unspecified() || s.port() == 0) {
+            return Err("apiServers are the control-plane nodes' own addresses and ports".into());
         }
         Ok(m)
     }
@@ -314,6 +335,18 @@ mod tests {
             assert_eq!(parse(&format!(r#"{recovery}, "bootKey": {servers}"#)).is_ok(), good, "{url}");
         }
         assert!(parse(&format!(r#", "bootKey": {{{servers}}}"#)).is_err(), "no recovery key");
+    }
+
+    #[test]
+    fn api_servers_are_other_machines_addresses() {
+        let parse = |servers: &str| {
+            let fields = format!(r#""apiServers": [{servers}], "hostname""#);
+            Machine::parse(&json("n1", NODE0).replacen(r#""hostname""#, &fields, 1))
+        };
+        assert_eq!(parse(r#""10.0.0.11:6443", "[fd00::11]:6443""#).unwrap().api_servers.len(), 2);
+        for bad in ["10.0.0.11", "cp1:6443", "127.0.0.1:7443", "0.0.0.0:6443", "10.0.0.11:0"] {
+            assert!(parse(&format!("{bad:?}")).is_err(), "{bad}");
+        }
     }
 
     #[test]

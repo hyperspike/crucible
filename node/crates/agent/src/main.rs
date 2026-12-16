@@ -4,8 +4,10 @@
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
 //! The gRPC API comes later; see docs/self-managed.md.
 
+mod api_proxy;
 mod boot_key;
 mod ca;
+mod handover;
 mod host;
 mod kubeadm;
 mod recovery;
@@ -24,6 +26,7 @@ use crucible_config::{self as config, JOIN_TOKEN, Machine, Secrets};
 use crucible_init_api::{Request, SOCKET, ServiceStatus, call, status};
 use crucible_tpm::Tpm;
 use crucible_trust::Attesting;
+use handover::Keys;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -81,15 +84,28 @@ fn main() {
         retry("say the node is configured", || host::write(Path::new(host::CONFIGURED), "", 0o644));
         log(&format!("{} is configured", machine.hostname));
     }
+    // kubelet and kubeadm may need it, and it ends with the agent.
+    retry("listen for the API server's clients", || api_proxy::start(&machine));
     // Its socket outlives a CRI-O that crashed, so only a connection counts.
     wait("CRI-O", || UnixStream::connect(CRIO).is_ok());
     if !kubeadm::is_done() {
         match &machine.secrets {
             Some(from) => join_with_secrets(&machine, from),
-            None => retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm, &machine.kubeadm.config, None)),
+            None => retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm, &machine.kubeadm.config, &Keys::new())),
         }
     }
+    retry("listen for new control-plane nodes", handover::start);
     watch();
+}
+
+/// Reboots the node if it has attested already, as it could never again.
+fn can_attest() -> Result<()> {
+    match crucible_trust::attesting(&mut Tpm::open()?)? {
+        Attesting::Open => Ok(()),
+        Attesting::Closed => reboot("the node can't attest again until it's reset"),
+        // A reset wouldn't change that.
+        Attesting::Foreign => Err("something else has measured into the PCR kept for the site".into()),
+    }
 }
 
 /// Gets the node's secrets, and bootstraps it with them. The node can attest
@@ -99,6 +115,7 @@ fn main() {
 fn join_with_secrets(machine: &Machine, from: &Secrets) {
     let mut config = String::new();
     let mut ca = None;
+    let mut keys = Keys::new();
     if machine.kubeadm.admin.is_some() {
         retry("make the cluster's CA", || {
             ca = Some(ca::load_or_make()?);
@@ -108,13 +125,16 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
             log("there's no recoveryKey: if this machine's TPM is lost, so is its copy of the cluster's CA key");
         }
     }
+    if machine.kubeadm.control_plane {
+        // Before the token, which is good for an hour only.
+        retry("get the cluster's keys from a control-plane node", || {
+            can_attest()?;
+            keys = handover::fetch(machine)?;
+            Ok(())
+        });
+    }
     retry("get the join token", || {
-        match crucible_trust::attesting(&mut Tpm::open()?)? {
-            Attesting::Open => {}
-            Attesting::Closed => reboot("the node can't attest again until it's reset"),
-            // A reset wouldn't change that.
-            Attesting::Foreign => return Err("something else has measured into the PCR kept for the site".into()),
-        }
+        can_attest()?;
         let cluster = match (&ca, &machine.kubeadm.admin) {
             (Some(ca), Some(admin)) => Some(NewCluster {
                 ca: ca.certificate.clone(),
@@ -129,9 +149,13 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
     });
     retry("give up attesting", || crucible_trust::close(&mut Tpm::open()?));
     log("attested, and got the join token");
+    if let Some(ca) = &ca {
+        keys.insert("ca.crt".into(), ca.certificate.clone());
+        keys.insert("ca.key".into(), ca.key.to_string());
+    }
     let deadline = Instant::now() + TOKEN_LIFE;
     retry("bootstrap", || {
-        let result = kubeadm::bootstrap(&machine.kubeadm, &config, ca.as_ref());
+        let result = kubeadm::bootstrap(&machine.kubeadm, &config, &keys);
         if let Err(e) = &result
             && Instant::now() > deadline
         {

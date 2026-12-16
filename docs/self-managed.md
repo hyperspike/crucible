@@ -415,10 +415,103 @@ the site's offline `recoveryKey`, because that opens `/var`. Without a
 `recoveryKey` there's another risk: if the node's TPM is lost, so is the CA's
 key. The node logs a warning then.
 
-**Not built yet: more than one control-plane node.** The others need the same
-CA. They'll get it from the first, encrypted to each one's attested TPM key,
-rather than from kubeadm's `--upload-certs`. Until then the only copy of the key
-is on the first node.
+With one control-plane node, that's the only copy of the key. The next section is
+how there are more.
+
+### More control-plane nodes
+
+Tracked in [#53](https://github.com/hyperspike/crucible/issues/53). Built,
+except where it says otherwise.
+
+Three control-plane nodes keep a cluster working when one of them is lost. Two
+are no better than one, because etcd needs a majority. The second and third
+need two things that the first one has.
+
+**The cluster's keys.** A control-plane node needs the keys of the cluster's
+CA, of etcd's CA and of the front proxy's, and the key that signs service
+account tokens. Whoever has them owns the cluster, so they aren't given to
+whatever the API server says is a control-plane node:
+
+1. The site says which machine is one, in its signed machine config:
+   `"action": "Join"` with `"controlPlane": true`.
+2. The new machine connects to a control-plane node in `apiServers`, on port
+   7444, and sends its signed config and its TPM's public keys.
+3. The agent there checks the config's signature against the site key that its
+   own TPM remembers, that the config says `controlPlane`, and that it's for
+   the machine whose ID is the hash of that endorsement key. It answers with a
+   random number.
+4. The machine attests to the server its config names, which
+   [signs that number](node-attestation.md#being-vouched-for) along with the
+   machine's ID. So the server says that the machine runs the site's OS now.
+5. The agent checks that signature, encrypts the keys to the machine's TPM and
+   sends them.
+6. The machine checks that the CA is the one in its kubeadm config's
+   `caCertHashes` and that it got that CA's key. Then it gets its token, gives
+   up attesting, and joins.
+
+So two parties have to agree: the site, which signed the config, and its
+server, which saw the machine attest. Neither the server alone nor someone who
+can write any object in the cluster can get the keys sent elsewhere. Nothing is
+stored on the way. What remains:
+
+- A config that was once signed for a control-plane machine stays valid proof.
+  Until withdrawing a machine is built, that means a machine taken out of the
+  control plane can ask for the keys again, if the server still accepts it.
+- Whoever has the server's key and a machine that the site chose can vouch for
+  that machine whatever it runs.
+
+kubeadm's `--upload-certs` isn't used. It stores the same keys under a symmetric
+key that would have to reach the node some other way.
+
+**An address for the API server that outlives any one node.**
+
+- **Nodes use a proxy of their own.** The agent listens on `127.0.0.1:7443` and
+  passes connections on to a control-plane node that answers, its own first.
+  The addresses are `apiServers` in the machine config. kubeadm's
+  `controlPlaneEndpoint` and Cilium's `k8sServiceHost` are this address, so a
+  node needs nothing from the network but one API server, and nothing has to
+  move when a control-plane node is lost.
+- **People and programs outside use one address that Cilium announces over
+  BGP:** a `LoadBalancer` Service in front of the API servers. Nodes can't use
+  it, because Cilium needs the API server before it can announce anything. It's
+  also gone when Cilium is down, so whoever repairs the cluster uses a
+  control-plane node's address.
+
+The API server's certificate has to have that address, and a DNS name for it,
+in `certSANs` from the start. `controlPlaneEndpoint` can't easily be changed
+later, because every kubeconfig has it.
+
+The proxy only checks that a server accepts connections, not that it works.
+
+**Learning of new ones.** `apiServers` is only where a node starts. Once it has
+reached one, the agent reads the cluster's own list, the endpoints of the
+`kubernetes` Service, and keeps it on `/var` for the next boot. So adding a
+control-plane node doesn't mean signing a new config for every other node. The
+list needs no protection: a wrong address can't pass for the API server,
+because whoever connects checks its certificate. The configured ones stay in
+use beside it. Not built yet.
+
+**Why not gossip.** Nodes could tell each other which control-plane nodes there
+are. They'd still need some addresses to start from, and it adds a port, a
+shared key and a second opinion of who's in the cluster. It would help only if
+every address a node knows were replaced while it was off. It may be worth it
+for [repair](node-trust.md#repair): nodes that can see each other while the API
+server can't see one of them could tell a dead node from a cut cable.
+
+There's no kube-vip. It would be one more image that holds the cluster's
+credentials.
+
+**Order.** The first node runs `kubeadm init`. The others run `kubeadm join`,
+which adds each one to etcd as a learner before it counts for the majority.
+etcd takes one new member at a time, so a node that's refused tries again.
+
+**Losing one for good.** Its etcd member and its `Node` have to be removed before
+a replacement joins. That's part of repair, the second item of #53.
+
+**Done when** the VM test makes a cluster of three control-plane nodes, powers off
+each in turn, the first included, and the API server still takes writes; and
+when a machine whose config doesn't say `controlPlane` can't get the keys,
+even with a `Machine` that claims it.
 
 ### Site survey
 
@@ -432,7 +525,7 @@ collects facts about its network in install mode and records them on the
 | NICs, link speed, the LACP partner | Bond setup, and whether the switch side matches |
 | LLDP neighbours: the switch and port each NIC is plugged into | Bond and VLAN checks, and configuring switch ports at all (see [Network devices](#network-devices)) |
 | Path MTU, and whether jumbo frames get through | Cilium's MTU, and whether a tunnel fits |
-| Whether nodes share a layer-2 network or are routed | L2 announcements and kube-vip's ARP mode, or BGP |
+| Whether nodes share a layer-2 network or are routed | L2 announcements and whether BGP is needed |
 | BGP routers and their ASN | Cilium's BGP peering, and whether native routing is possible |
 | DHCP servers seen, and whether boot requests cross subnets | proxyDHCP works only within one layer-2 network; across subnets the router needs a DHCP relay |
 | Free addresses for the API VIP and the LoadBalancer pool | An ARP sweep, so crucible never takes an address in use |
@@ -454,9 +547,8 @@ questions the install depends on.
 
 - **Interfaces:** bonds, VLANs, LACP and static addresses in the machine
   config, configured by the agent.
-- **The API server:** a VIP with kube-vip, as a static pod on the
-  control-plane nodes, in ARP mode on a shared layer-2 network or BGP
-  where the site routes.
+- **The API server:** a proxy on every node, and an address over BGP for
+  everyone else. See [More control-plane nodes](#more-control-plane-nodes).
 - **`LoadBalancer` Services:** Cilium's LB-IPAM assigns their addresses,
   and its BGP control plane or L2 announcements advertise them, so there's
   no MetalLB.
@@ -581,8 +673,8 @@ needs no iptables rules and no iptables binary.
 - **kubeadm skips kube-proxy**, and the seed installs Cilium before
   anything else that needs pod networking.
 - **Cilium is given the API server's real address**
-  (`k8sServiceHost` and `k8sServicePort`): the cloud load balancer, or the
-  kube-vip address on bare metal. Without kube-proxy, nothing routes the
+  (`k8sServiceHost` and `k8sServicePort`): the cloud load balancer, or on
+  bare metal the [proxy on the node](#more-control-plane-nodes). Without kube-proxy, nothing routes the
   `kubernetes` Service's ClusterIP until Cilium itself runs.
 - **Routing mode follows the site:** native routing, with BGP, where the
   site survey finds a BGP router, and tunnelling (VXLAN or Geneve)
@@ -1077,8 +1169,8 @@ leaked token from reaching any other cluster.
 - **krun for agent sandboxes.** Whether it holds up on Kubernetes, which
   pools offer it, and whether Kata or gVisor is needed alongside it. See
   [Agent sandboxing](#agent-sandboxing).
-- **Load balancer for the API server.** A cloud load balancer where there is
-  one; kube-vip or BGP on bare metal.
+- **Load balancer for the API server in clouds.** The cloud's own, or the
+  same proxy as on [bare metal](#more-control-plane-nodes).
 - **Machine acceptance.** What a site's acceptance policy can match on
   (serials, EKs, an allowlist from a purchase order), and what happens to
   machines whose TPM has no EK certificate.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Makes a cluster of three blank VMs, and checks that it survives a reboot.
+"""Makes a cluster of four blank VMs, and checks that it survives a reboot and
+the loss of any one of its three control-plane nodes.
 
     cluster.py <image dir> <key dir>
 
@@ -36,14 +37,18 @@ KUBERNETES = "v1.37.4"
 RUNTIME = "cri-o://1.37.5"
 NETWORK = "10.10.0"
 MINUTES = 60 * (10 if KVM else 40)
-NODES = {"cp1": f"{NETWORK}.11", "worker1": f"{NETWORK}.21", "worker2": f"{NETWORK}.22"}
+NODES = {"cp1": f"{NETWORK}.11", "cp2": f"{NETWORK}.12", "cp3": f"{NETWORK}.13", "worker1": f"{NETWORK}.21"}
+CONTROL_PLANES = [name for name in NODES if name.startswith("cp")]
+# The proxy in each node's agent.
+API = "127.0.0.1:7443"
 MAC = {name: f"52:54:00:10:10:{i:02x}" for i, name in enumerate(NODES, 1)}
 BOOT = f"{NETWORK}.2"  # crucible netboot's address
 MACHINES = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/machines"
 POD_SUBNET = "10.244.0.0/16"
 STORAGE = "192.168.200."  # the range in storage.yaml
-ADDONS = {"CRUCIBLE_API_HOST": NODES["cp1"], "CRUCIBLE_API_PORT": "6443", "CRUCIBLE_DNS_SERVICE_IP": "10.96.0.10"}
-CONTROL_PLANE = ["etcd-cp1", "kube-apiserver-cp1", "kube-controller-manager-cp1", "kube-scheduler-cp1"]
+ADDONS = {"CRUCIBLE_API_HOST": "127.0.0.1", "CRUCIBLE_API_PORT": "7443", "CRUCIBLE_DNS_SERVICE_IP": "10.96.0.10"}
+CONTROL_PLANE = [f"{pod}-{name}" for name in CONTROL_PLANES
+                 for pod in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")]
 
 
 def run(*args, **kwargs):
@@ -70,7 +75,7 @@ def tap(bridge, index):
 
 class Cluster:
     """The cluster, and the key of its admin. Its CA is made by the first node,
-    and never leaves it."""
+    and only the other control-plane nodes get it."""
 
     def __init__(self, work):
         self.work = work
@@ -87,11 +92,17 @@ class Cluster:
         self.ca_hash = "sha256:" + hashlib.sha256(base64.b64decode("".join(der.splitlines()[1:-1]))).hexdigest()
         self.tls = ssl.create_default_context(cafile=str(ca))
         self.tls.load_cert_chain(admin, self.key)
+        self.ca, self.certificate = ca, admin
+        self.ask("cp1")
+
+    def ask(self, name):
+        """Uses one control-plane node's API server from here on."""
+        self.server_of = NODES[name]
         self.kubeconfig.write_text(json.dumps({
             "apiVersion": "v1", "kind": "Config", "current-context": "test",
-            "clusters": [{"name": "test", "cluster": {"server": f"https://{NODES['cp1']}:6443",
-                                                      "certificate-authority": str(ca)}}],
-            "users": [{"name": "test", "user": {"client-certificate": str(admin), "client-key": str(self.key)}}],
+            "clusters": [{"name": "test", "cluster": {"server": f"https://{self.server_of}:6443",
+                                                      "certificate-authority": str(self.ca)}}],
+            "users": [{"name": "test", "user": {"client-certificate": str(self.certificate), "client-key": str(self.key)}}],
             "contexts": [{"name": "test", "context": {"cluster": "test", "user": "test"}}],
         }))
 
@@ -105,7 +116,7 @@ class Cluster:
         self.kubectl("apply", "--server-side", "-f", "-", input=manifest)
 
     def get(self, path):
-        with urllib.request.urlopen(f"https://{NODES['cp1']}:6443{path}", context=self.tls, timeout=15) as r:
+        with urllib.request.urlopen(f"https://{self.server_of}:6443{path}", context=self.tls, timeout=15) as r:
             return json.load(r)
 
     def kubeadm(self, name):
@@ -123,15 +134,17 @@ class Cluster:
                 # CoreDNS is an add-on the seed installs, and Cilium
                 # replaces kube-proxy.
                 {"apiVersion": api, "kind": "ClusterConfiguration", "kubernetesVersion": KUBERNETES,
-                 "controlPlaneEndpoint": f"{NODES[name]}:6443", "networking": {"podSubnet": POD_SUBNET},
+                 "controlPlaneEndpoint": API, "networking": {"podSubnet": POD_SUBNET},
                  "proxy": {"disabled": True}, "dns": {"disabled": True}},
                 kubelet,
             ]
         else:
             documents = [
                 {"apiVersion": api, "kind": "JoinConfiguration", "nodeRegistration": registration, "timeouts": timeouts,
-                 "discovery": {"bootstrapToken": {"apiServerEndpoint": f"{NODES['cp1']}:6443", "token": "${CRUCIBLE_JOIN_TOKEN}",
-                                                  "caCertHashes": [self.ca_hash]}}},
+                 "discovery": {"bootstrapToken": {"apiServerEndpoint": API, "token": "${CRUCIBLE_JOIN_TOKEN}",
+                                                  "caCertHashes": [self.ca_hash]}}}
+                | ({"controlPlane": {"localAPIEndpoint": {"advertiseAddress": NODES[name]}}}
+                   if name in CONTROL_PLANES else {}),
             ]
         return "\n---\n".join(json.dumps(d) for d in documents)  # JSON is YAML
 
@@ -170,7 +183,9 @@ class Node:
                 "nameservers": nameservers,
             },
             "kubeadm": {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
-                        "admin": self.cluster.admin if self.name == "cp1" else None},
+                        "admin": self.cluster.admin if self.name == "cp1" else None,
+                        "controlPlane": self.name in CONTROL_PLANES[1:]},
+            "apiServers": [f"{NODES[name]}:6443" for name in CONTROL_PLANES],
             "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
         }
 
@@ -182,7 +197,7 @@ class Node:
             nic += ["-netdev", f"tap,id={bridge},ifname={name},script=no,downscript=no",
                     "-device", f"virtio-net-pci,netdev={bridge},mac={self.mac[bridge]}{first}"]
         # The installer keeps a whole release in memory.
-        memory = 2304 if self.name == "cp1" else 2048 if network else 1536
+        memory = 2304 if self.name in CONTROL_PLANES else 2048 if network else 1536
         self.vm = VM(self.work, self.disk, self.variables, cpus=4 if self.name == "cp1" else 2, memory=memory, nic=nic)
 
     def announce(self):
@@ -266,10 +281,29 @@ class Checks:
         found = [n["metadata"]["name"] for n in self.cluster.get("/api/v1/nodes")["items"]]
         assert set(found) == NODES.keys(), f"nodes are {found}"
 
-    def renewed(self, since):
+    def members(self):
+        """etcd has every control-plane node for a member, and each one's is
+        healthy. That's what it takes to lose one."""
+        for name in CONTROL_PLANES:
+            shown = self.cluster.kubectl(
+                "exec", "-n", "kube-system", f"etcd-{name}", "--", "etcdctl", "--cacert=/etc/kubernetes/pki/etcd/ca.crt",
+                "--cert=/etc/kubernetes/pki/etcd/peer.crt", "--key=/etc/kubernetes/pki/etcd/peer.key",
+                "endpoint", "health", "--cluster", "-w", "json")
+            healthy = [e["endpoint"] for e in json.loads(shown) if e["health"]]
+            assert len(healthy) == len(CONTROL_PLANES), f"{name} sees only {healthy}"
+
+    def write(self, value):
+        self.cluster.apply(json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "data": {"lost": value},
+                                       "metadata": {"name": "written", "namespace": "default"}}))
+
+    def written(self, value):
+        data = self.cluster.get("/api/v1/namespaces/default/configmaps/written")["data"]
+        assert data["lost"] == value, data
+
+    def renewed(self, since, names=tuple(NODES)):
         """Every node's kubelet has reported since then, so what the API
         server says about its pods isn't from before."""
-        for name in NODES:
+        for name in names:
             lease = self.cluster.get(f"/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/{name}")
             assert lease["spec"]["renewTime"] > since, f"{name}'s lease is from {lease['spec']['renewTime']}"
 
@@ -361,9 +395,9 @@ def main():
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
         make_networks()
-        cp1, *workers = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
+        cp1, *others = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
         makers = Path(tmp) / "makers"
-        certify_tpm(workers[0].work / "tpm", makers)  # the other has no certificate
+        certify_tpm(others[0].work / "tpm", makers)  # the rest have no certificate
         # A site's first machine has no cluster to be recorded in.
         cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", BOOT, 80)
         start = time.monotonic()
@@ -394,7 +428,7 @@ def main():
             cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", BOOT, 80, makers,
                                             cluster.kubeconfig)
             machines = {}
-            for n, certificate in zip(workers, ("Verified", "Missing")):
+            for n, certificate in zip(others, ("Verified", "Missing", "Missing")):
                 n.announce()
                 machine = checks.machine(n.name)
                 machines[n.name] = machine["metadata"]["name"]
@@ -405,10 +439,16 @@ def main():
                 cluster.kubectl("patch", "machines.crucible.hyperspike.io", machines[n.name], "--type=merge",
                                 "-p", json.dumps({"spec": spec}))
             step("the others announced themselves to it, and were accepted")
-            for n in workers:
+            # One at a time, as etcd takes one new member at a time.
+            for n in others:
                 n.install(machines[n.name])
+                running = nodes[:nodes.index(n) + 1]
+                eventually(f"{n.name} joins", lambda n=n: n.vm.wait(r"crucible-agent: kubeadm join is done", timeout=1),
+                           running)
             eventually("nodes join", checks.joined, nodes)
-            for n in workers:
+            assert len(re.findall("gave the cluster's keys to", "".join(n.vm.output() for n in nodes))) >= 2
+            assert "the cluster's keys" not in others[-1].vm.output(), "the worker asked for the cluster's keys"
+            for n in others:
                 assert "crucible-agent: attested" in n.vm.output(), f"{n.name} joined without attesting"
             checks.attested(machines)
             step("they were installed, attested and joined, each with its own token")
@@ -449,6 +489,24 @@ def main():
             eventually("pods reach each other again", checks.network, nodes)
             assert eventually("Hubble returns", checks.certificates, nodes) == ca, "Cilium's CA was made anew"
             step("the cluster came back after every node rebooted at once, with both networks")
+
+            for lost in nodes[:len(CONTROL_PLANES)]:
+                eventually("etcd is healthy everywhere", checks.members, nodes)
+                rest = [n for n in nodes if n is not lost]
+                cluster.ask(rest[0].name)
+                lost.vm.stop()  # as a power cut would
+                off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+                eventually("the API server takes writes", lambda n=lost: checks.write(n.name), rest)
+                # Each kubelet only knows its own node's proxy.
+                eventually("the other nodes still report",
+                           lambda since=off, up=[n.name for n in rest]: checks.renewed(since, up), rest)
+                step(f"the API server and the other nodes work without {lost.name}")
+                back = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+                lost.start()
+                eventually(f"{lost.name} returns", lambda since=back: checks.renewed(since), nodes)
+                cluster.ask(lost.name)
+                eventually(f"{lost.name} has what it missed", lambda n=lost: checks.written(n.name), nodes)
+            step("each came back with what was written meanwhile")
         except AssertionError as e:
             print(f"FAIL: {e}")
             describe(cluster)

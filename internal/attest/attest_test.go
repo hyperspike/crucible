@@ -362,6 +362,30 @@ func TestANodeGetsItsSecrets(t *testing.T) {
 	g.Expect(w.attest(g, nil)).NotTo(BeNil())
 }
 
+func TestAServerVouchesForANodeThatAttested(t *testing.T) {
+	g := NewWithT(t)
+	w := newWorld(t, g)
+	nonce := bytes.Repeat([]byte{7}, 32)
+	vouch := func(req *finishRequest) { req.Want, req.VouchNonce = []Secret{WantVouch}, nonce }
+	got := w.attest(g, vouch)
+	g.Expect(got).NotTo(BeNil())
+	public, ok := w.server.key.Public().(*ecdsa.PublicKey)
+	g.Expect(ok).To(BeTrue())
+	// node/crates/attest pins the same message.
+	said := sha256.Sum256(slices.Concat([]byte("crucible attest v1 vouch\n"), []byte(w.id()), nonce))
+	g.Expect(ecdsa.VerifyASN1(public, said[:], got.Vouch)).To(BeTrue())
+
+	for _, bad := range []func(*finishRequest){
+		func(req *finishRequest) { req.Want = []Secret{WantVouch} },
+		func(req *finishRequest) { req.VouchNonce = nonce },
+		func(req *finishRequest) { req.Want, req.VouchNonce = []Secret{WantVouch}, nonce[:31] },
+	} {
+		g.Expect(w.attest(g, bad)).To(BeNil())
+	}
+	w.boot([]byte("another site"), w.good())
+	g.Expect(w.attest(g, vouch)).To(BeNil(), "it booted something else")
+}
+
 func TestWhatANodeBootedIsChecked(t *testing.T) {
 	g := NewWithT(t)
 	w := newWorld(t, g)
