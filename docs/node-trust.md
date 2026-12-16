@@ -1,6 +1,6 @@
 # Trusting and repairing nodes (design)
 
-Status: proposal. Nothing here is built yet.
+Status: partly built. [`node/README.md`](../node/README.md) describes what is.
 
 How an on-prem node boots without being watched, proves what it is, and gets
 repaired without a person, and what stops an attacker from using any of
@@ -23,8 +23,8 @@ only this much, so it comes before Rook.
 
 Not covered: someone who takes a **whole running server**. It starts by
 itself, because it has to after a power cut, and its TPM opens its disk.
-They get no login, but they do have the machine. See
-[Open questions](#open-questions).
+They get no login, but they do have the machine. [A key from the
+network](#a-key-from-the-network) is for sites that need more.
 
 ## What's on /var
 
@@ -63,8 +63,82 @@ from booting matters more (see [Revocation](#revocation)).
 - A **recovery key** opens `/var` when the TPM is lost. Each node seals its
   disk's key to a public key whose private half the site keeps offline, and
   keeps the result at the start of the partition, so the disk and the offline
-  key are enough. Giving that `/var` to a machine with a new TPM isn't built
-  yet.
+  key are enough.
+
+### A key from the network
+
+Not built. Optional, and off by default. A node that needs a key from the
+site's network to open `/var` stays shut when it's stolen, and still restarts
+without a person.
+
+**Two halves.** The TPM keeps the disk's key encrypted with a **boot key**
+that only the key server has. Neither is any use alone: the server never sees
+the disk's key. Because only that wrapping changes, a node can start or stop
+needing the server without encrypting `/var` again. Which of the two applies
+is recorded in the TPM with the key, so nobody can turn it off by editing the
+disk.
+
+**At boot,** before `/var` is opened:
+
+1. The node reads its signed machine config from the EFI system partition,
+   because `/var` is still shut, and checks it against the site its TPM
+   remembers. A config holds no secrets, so it can be there in the clear. It
+   says how to configure the network and where the key server is.
+2. The node [attests](node-attestation.md), as it does for a join token, and
+   the answer has its boot key.
+3. The TPM gives out the encrypted half, and the node opens `/var`.
+
+This runs in a program that `crucible-init` starts, as `crucible-var` is now.
+PID 1 still reads nothing from the network.
+
+**A server that only checks who's on the network isn't enough** (that's how
+Clevis and Tang work): a thief who can reach it from outside gets the key too.
+Here the server knows each machine, so a stolen one is refused as soon as
+someone withdraws its `Machine`'s acceptance.
+
+**When the server can't be reached** the node waits and goes on asking. It
+doesn't panic, reboot in a loop or fall back to opening without it. The
+recovery key still opens the disk, because what it seals is the disk's whole
+key.
+
+**The server can't run on the nodes that need it.** After a power cut
+everything would wait for everything else. It needs its own machine, or
+better two, that start without it. It doesn't protect against someone who
+takes that machine as well, so it belongs in another room, or at least
+another rack. A boot key alone opens nothing.
+
+### A new TPM for an old /var
+
+Not built. After a mainboard is replaced, the disk is fine but belongs to a
+machine that's gone, because a machine's ID comes from its TPM. The new one
+has to be accepted like any other, and needs the disk's key:
+
+1. The installer on the new machine finds a finished `/var` that its TPM has
+   no key for. It changes nothing, and announces the machine together with the
+   disk's recovery record, which is no secret.
+2. A person accepts the new `Machine` and signs a config for it.
+3. They take the record to where the recovery key is kept. `crucible recovery
+   transfer` opens it and encrypts the disk's key to the new machine's TPM
+   (`TPM2_MakeCredential`), and only that comes back. The disk's key is never
+   on a networked machine, and the recovery key never leaves.
+4. The server gives the result to the new machine once it has attested. The
+   TPM decrypts it, the node checks that it opens `/var`, and the TPM keeps it
+   under PCR 7 as if the node had made it.
+5. The node writes a new recovery record in place of the old one. A person
+   deletes the old `Machine`, so it can't attest if it's ever repaired.
+
+Both locks in steps 3 and 4 are needed. Without the TPM's, the server could
+read every disk it transfers. Without the server's, a thief with the machine
+could start an OS of their own on it and ask the TPM to decrypt the key, which
+`TPM2_ActivateCredential` does whatever was booted.
+
+The person has to compare the new machine's ID with what its console says,
+because the TPM they encrypt to is the one that can read the disk. The
+command checks the TPM maker's certificate too, if there is one.
+
+A control-plane node keeps its name and its etcd data this way. If the rest of
+the control plane is healthy, it's simpler to remove the member and install
+the machine from blank.
 
 ### The volume check
 
@@ -222,9 +296,9 @@ attacking it:
 
 ## Open questions
 
-- **Whole-server theft.** Workers could also need a key from the control
-  plane to open `/var`, so a stolen one stays shut. They then couldn't start
-  while the control plane is down, so it would be a choice per pool.
+- **Where the key server runs** (see [A key from the
+  network](#a-key-from-the-network)), and whether control-plane nodes should
+  need it too.
 - **Machines without a TPM.** The proposal is to refuse them. Accepting one
   means trusting its network port.
 - **Who holds the keys.** The firmware keys sign revocations, and a leaked
