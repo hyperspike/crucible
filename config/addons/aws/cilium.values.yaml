@@ -21,3 +21,10 @@ operator:
 serviceAccounts:
   operator:
     name: cilium-operator
+# A job in the cluster makes Cilium's CA and Hubble's certificates. Helm
+# would make them here, once for every cluster, and the release would publish
+# their private keys.
+hubble:
+  tls:
+    auto:
+      method: cronJob
