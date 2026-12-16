@@ -20,9 +20,11 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 
 FROM rust AS binaries
 # rust-lld and the target's own CRT objects link a static musl binary with
-# no C cross toolchain.
-ENV CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld
+# no C cross toolchain. An x86_64 machine has a native one, and there the
+# setting would also cover proc macros, which are shared libraries: rust-lld
+# alone doesn't find the C library they link.
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
+    if [ "$(uname -m)" != x86_64 ]; then export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld; fi; \
     cargo build --release --locked --target x86_64-unknown-linux-musl \
     && mkdir /out && cp target/x86_64-unknown-linux-musl/release/crucible-init \
                        target/x86_64-unknown-linux-musl/release/crucible-agent /out/
