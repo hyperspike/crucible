@@ -65,7 +65,8 @@ kernel; after that a change to the Rust code only relinks it.
   a blank machine becomes a node over the network, that a reinstall keeps
   `/var` and takes a newer config, and that an altered root, another site's
   config or a planted one changes nothing.
-- `test/cluster.py` — checks that three VMs form a cluster, that pods on
+- `test/cluster.py` — checks that three blank VMs become a cluster, the last two
+  through its own `Machine`s, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
   it comes back after every node reboots at once.

@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Makes a cluster of three VMs, and checks that it survives a reboot.
+"""Makes a cluster of three blank VMs, and checks that it survives a reboot.
 
     cluster.py <image dir> <key dir>
 
 Runs in the tools container (`make node-test-cluster`). Each VM has a NIC on
 the node network, 10.10.0.0/24, which reaches the internet through the
 container's NAT to pull images, and one on a storage network that goes
-nowhere else. Cilium, Multus, Whereabouts and CoreDNS are applied from
+nowhere else. The first is installed as a seed host would do it. The cluster
+then takes in the others itself: they announce themselves, and the test only
+accepts them and signs their configs. Cilium, Multus, Whereabouts and CoreDNS are applied from
 <image dir>/addons, as the seed would.
 """
 
@@ -20,19 +22,24 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
 from attest import TOKEN, CrucibleServer
-from vm import KVM, PANIC, VM, Site, firmware_variables, machine_id, make_disk
+from install import INSTALLED, NO_PXE, REFUSED, site_dhcp
+from vm import KVM, PANIC, VM, Site, certify_tpm, firmware_variables
 
 KUBERNETES = "v1.37.4"
 RUNTIME = "cri-o://1.37.5"
 NETWORK = "10.10.0"
 MINUTES = 60 * (10 if KVM else 40)
 NODES = {"cp1": f"{NETWORK}.11", "worker1": f"{NETWORK}.21", "worker2": f"{NETWORK}.22"}
+MAC = {name: f"52:54:00:10:10:{i:02x}" for i, name in enumerate(NODES, 1)}
+BOOT = f"{NETWORK}.2"  # crucible netboot's address
+MACHINES = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/machines"
 POD_SUBNET = "10.244.0.0/16"
 STORAGE = "192.168.200."  # the range in storage.yaml
 ADDONS = {"CRUCIBLE_API_HOST": NODES["cp1"], "CRUCIBLE_API_PORT": "6443", "CRUCIBLE_DNS_SERVICE_IP": "10.96.0.10"}
@@ -48,6 +55,9 @@ def make_networks():
         run("ip", "link", "add", bridge, "type", "bridge")
         run("ip", "link", "set", bridge, "up")
     run("ip", "addr", "add", f"{NETWORK}.1/24", "dev", "node")
+    run("ip", "addr", "add", f"{BOOT}/24", "dev", "node")
+    leases = {MAC[name]: address for name, address in NODES.items()}
+    threading.Thread(target=site_dhcp, args=("node", f"{NETWORK}.1", leases), daemon=True).start()
     run("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NETWORK}.0/24", "!", "-o", "node", "-j", "MASQUERADE")
 
 
@@ -132,47 +142,72 @@ class Cluster:
 
 
 class Node:
-    def __init__(self, cluster, image, keys, index, name):
-        self.name, self.address = name, NODES[name]
+    """A machine with an empty disk, a new TPM, and its name for a serial
+    number."""
+
+    def __init__(self, cluster, keys, index, name):
+        self.cluster, self.name, self.address = cluster, name, NODES[name]
         self.work = cluster.work / name
         self.work.mkdir()
-        config = self.work / "machine.json"
-        mac = {"node": f"52:54:00:10:10:{index:02x}", "storage": f"52:54:00:10:20:{index:02x}"}
+        (self.work / "tpm").mkdir()
+        self.mac = {"node": MAC[name], "storage": f"52:54:00:10:20:{index:02x}"}
+        self.disk, self.variables = self.work / "disk", self.work / "vars"
+        with open(self.disk, "wb") as f:
+            f.truncate(8 << 30)
+        firmware_variables(keys, self.variables)
+        # The storage NIC comes first, so a node that went by the kernel's
+        # order would get them the wrong way round.
+        self.taps = {bridge: tap(bridge, index) for bridge in ("storage", "node")}
+        self.vm = None
+
+    def config(self):
         nameservers = re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
-        config.touch(0o600)
-        machine = machine_id(self.work / "tpm")
-        cluster.server.accept(machine)
-        config.write_text(cluster.site.sign(machine, 1, {
-            "hostname": name,
+        server = self.cluster.server
+        return {
+            "hostname": self.name,
             "network": {
                 "interfaces": [
-                    {"name": "node0", "mac": mac["node"], "addresses": [f"{self.address}/24"],
+                    {"name": "node0", "mac": self.mac["node"], "addresses": [f"{self.address}/24"],
                      "gateway": f"{NETWORK}.1"},
                     # Only pods have addresses here.
-                    {"name": "storage0", "mac": mac["storage"], "addresses": []},
+                    {"name": "storage0", "mac": self.mac["storage"], "addresses": []},
                 ],
                 "nameservers": nameservers,
             },
-            "kubeadm": {"action": "Init" if name == "cp1" else "Join", "config": cluster.kubeadm(name),
-                        "ca": cluster.ca if name == "cp1" else None},
-            "secrets": {"url": f"http://{NETWORK}.1:{cluster.server.port}", "key": cluster.server.public()},
-        }))
-        self.disk, self.variables = self.work / "disk", self.work / "vars"
-        make_disk(image, "kernel.signed.efi", self.disk, 8192, config)
-        firmware_variables(keys, self.variables)
-        self.nic = []
-        # The storage NIC comes first, so a node that went by the kernel's
-        # order would get them the wrong way round.
-        for bridge in ("storage", "node"):
-            self.nic += ["-netdev", f"tap,id={bridge},ifname={tap(bridge, index)},script=no,downscript=no",
-                         "-device", f"virtio-net-pci,netdev={bridge},mac={mac[bridge]}"]
-        self.vm = None
+            "kubeadm": {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
+                        "ca": self.cluster.ca if self.name == "cp1" else None},
+            "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
+        }
 
-    def start(self):
+    def start(self, network=False):
         (self.work / "qmp").unlink(missing_ok=True)
-        memory = 2304 if self.name == "cp1" else 1536
-        self.vm = VM(self.work, self.disk, self.variables, cpus=4 if self.name == "cp1" else 2, memory=memory,
-                     nic=self.nic)
+        nic = ["-smbios", f"type=1,serial={self.name}", *NO_PXE]
+        for bridge, name in self.taps.items():
+            first = ",bootindex=1" if network and bridge == "node" else ""
+            nic += ["-netdev", f"tap,id={bridge},ifname={name},script=no,downscript=no",
+                    "-device", f"virtio-net-pci,netdev={bridge},mac={self.mac[bridge]}{first}"]
+        # The installer keeps a whole release in memory.
+        memory = 2304 if self.name == "cp1" else 2048 if network else 1536
+        self.vm = VM(self.work, self.disk, self.variables, cpus=4 if self.name == "cp1" else 2, memory=memory, nic=nic)
+
+    def announce(self):
+        """Boots the installer, which has no config yet."""
+        self.start(network=True)
+        saw = self.vm.wait(REFUSED, INSTALLED, PANIC, timeout=MINUTES)
+        output = self.vm.output()
+        self.vm.stop()
+        assert saw == REFUSED and "announced this machine to the site" in output, f"{self.name} didn't announce itself"
+
+    def install(self, machine):
+        self.cluster.server.serve(machine, self.cluster.site.sign(machine, 1, self.config()))
+        self.start(network=True)
+        saw = self.vm.wait(INSTALLED, REFUSED, PANIC, timeout=MINUTES)
+        assert saw == INSTALLED, f"{self.name}: {re.findall(REFUSED, self.vm.output())}"
+        # QEMU exits instead of rebooting.
+        self.vm.wait(r"crucible-init: rebooting into the node")
+        self.vm.process.wait(60)
+        self.vm.stop()
+        self.start()
 
     def check(self):
         output = self.vm.output()
@@ -216,6 +251,21 @@ class Checks:
             ready = next(c for c in node["status"]["conditions"] if c["type"] == "Ready")
             assert ready["status"] == "True", f"{name}: {ready['message']}"
         return {name: node["metadata"]["uid"] for name, node in found.items()}
+
+    def machine(self, serial):
+        """The Machine with a serial number."""
+        found = [m for m in self.cluster.get(MACHINES)["items"] if m.get("status", {}).get("serial") == serial]
+        assert len(found) == 1, f"{len(found)} machines have the serial number {serial}"
+        return found[0]
+
+    def attested(self, machines):
+        """Each machine got a token of its own."""
+        made = [base64.b64decode(s["data"].get("description", "")).decode()
+                for s in self.cluster.get("/api/v1/namespaces/kube-system/secrets")["items"]
+                if s["type"] == "bootstrap.kubernetes.io/token"]
+        for name, machine in machines.items():
+            assert sum(machine in d for d in made) == 1, f"the tokens are for {made}"
+            assert self.machine(name)["status"].get("lastAttested"), f"{name} isn't recorded as attested"
 
     def joined(self):
         found = [n["metadata"]["name"] for n in self.cluster.get("/api/v1/nodes")["items"]]
@@ -316,22 +366,53 @@ def main():
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
         make_networks()
-        # It gives each node its join token once it has attested.
-        cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", f"{NETWORK}.1")
-        nodes = [Node(cluster, image, keys, i, name) for i, name in enumerate(NODES, 1)]
+        cp1, *workers = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
+        makers = Path(tmp) / "makers"
+        certify_tpm(workers[0].work / "tpm", makers)  # the other has no certificate
+        # A site's first machine has no cluster to be recorded in.
+        cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", BOOT, 80)
         start = time.monotonic()
 
         def step(message):
             print(f"PASS {message} ({time.monotonic() - start:.0f}s)", flush=True)
 
         try:
-            for n in nodes:
-                n.start()
+            cp1.announce()
+            machine = re.search(r"a machine announced itself.* machine=(\w+) .*serial=cp1 ",
+                                cluster.server.log.read_text())
+            assert machine, "the boot server never heard of cp1"
+            cluster.server.accept(machine[1])
+            cp1.install(machine[1])
+            step("the first machine was installed")
+            eventually("the API server runs", lambda: cluster.apply((image / "machines.yaml").read_text()), [cp1])
+            eventually("the API server has Machines", lambda: cluster.get(MACHINES), [cp1])
+            assert "crucible-agent: attested" in cp1.vm.output(), "cp1 made a cluster without attesting"
+            assert TOKEN not in cp1.vm.output(), "the token is in cp1's log"
+            step("it attested, and made a cluster")
+
+            # From here on the cluster takes its machines in.
+            cluster.server.stop()
+            cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", BOOT, 80, makers,
+                                            cluster.kubeconfig)
+            machines = {}
+            for n, certificate in zip(workers, ("Verified", "Missing")):
+                n.announce()
+                machine = checks.machine(n.name)
+                machines[n.name] = machine["metadata"]["name"]
+                assert machine["status"]["certificate"] == certificate, machine["status"]
+                assert MAC[n.name] in machine["status"]["macs"], machine["status"]
+                assert not machine.get("spec", {}).get("accepted"), f"nobody accepted {n.name}"
+                spec = {"accepted": True} | ({"acceptWithoutCertificate": True} if certificate == "Missing" else {})
+                cluster.kubectl("patch", "machines.crucible.hyperspike.io", machines[n.name], "--type=merge",
+                                "-p", json.dumps({"spec": spec}))
+            step("the others announced themselves to it, and were accepted")
+            for n in workers:
+                n.install(machines[n.name])
             eventually("nodes join", checks.joined, nodes)
-            for n in nodes:
+            for n in workers:
                 assert "crucible-agent: attested" in n.vm.output(), f"{n.name} joined without attesting"
-                assert TOKEN not in n.vm.output(), f"the token is in {n.name}'s log"
-            step("every node attested and joined")
+            checks.attested(machines)
+            step("they were installed, attested and joined, each with its own token")
 
             for addon in sorted((image / "addons").glob("*.yaml")):
                 manifest = re.sub(r"\$\{(CRUCIBLE_\w+)\}", lambda m: ADDONS[m[1]], addon.read_text())
