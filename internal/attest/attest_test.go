@@ -287,7 +287,7 @@ func must(g Gomega, v any) []byte {
 func (w *world) beginBody(g Gomega) []byte {
 	return must(g, beginRequest{
 		EndorsementKey: tpm2.Marshal(w.ekPublic), EndorsementCertificate: w.certificate,
-		AttestationKey: tpm2.Marshal(w.akPublic),
+		AttestationKey: tpm2.Marshal(w.akPublic), Nonce: bytes.Repeat([]byte{7}, 32),
 	})
 }
 
@@ -304,7 +304,16 @@ func (w *world) attest(g Gomega, change func(*finishRequest)) *Secrets {
 
 	extra := sha256.Sum256(append([]byte("crucible attest v1 quote\n"), secret...))
 	quote, signature := w.quote(g, extra[:])
-	req := finishRequest{Session: first.Session, Want: []Secret{WantJoinToken}, Quote: quote, Signature: signature, PCRs: w.pcrs, EventLog: w.log}
+	public, ok := w.server.key.Public().(*ecdsa.PublicKey)
+	g.Expect(ok).To(BeTrue())
+	said := sha256.Sum256(slices.Concat([]byte("crucible attest v1 begin\n"),
+		transcript(begin, []byte(first.Session), first.Credential, first.Secret)))
+	g.Expect(ecdsa.VerifyASN1(public, said[:], first.Signature)).To(BeTrue())
+
+	req := finishRequest{
+		Session: first.Session, Want: []Secret{WantJoinToken}, Quote: quote, Signature: signature,
+		PCRs: w.pcrs, EventLog: w.log,
+	}
 	if change != nil {
 		change(&req)
 	}
@@ -325,8 +334,6 @@ func (w *world) attest(g Gomega, change func(*finishRequest)) *Secrets {
 	}
 	all := h.Sum(nil)
 	digest := sha256.Sum256(slices.Concat([]byte("crucible attest v1 answer\n"), all, last.Sealed))
-	public, ok := w.server.key.Public().(*ecdsa.PublicKey)
-	g.Expect(ok).To(BeTrue())
 	g.Expect(ecdsa.VerifyASN1(public, digest[:], last.Signature)).To(BeTrue())
 	key, err := hkdf.Key(sha256.New, secret, all, "crucible attest v1 answer", 32)
 	g.Expect(err).NotTo(HaveOccurred())

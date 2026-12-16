@@ -59,6 +59,7 @@ structures are as the TPM marshals them.
 | `endorsementKey` | `TPMT_PUBLIC` of the endorsement key (EK), P-256, template L-2 |
 | `endorsementCertificate` | Its maker's certificate in DER, if the TPM has one |
 | `attestationKey` | `TPMT_PUBLIC` of an attestation key (AK) |
+| `nonce` | 32 random bytes |
 
 The server:
 
@@ -78,21 +79,31 @@ The server:
 | `session` | An opaque name for this exchange, valid once and for two minutes |
 | `credential` | `TPM2B_ID_OBJECT` |
 | `secret` | `TPM2B_ENCRYPTED_SECRET` |
+| `signature` | The server's ECDSA P-256 signature in ASN.1, with SHA-256 |
 
 Only a TPM that holds both keys can recover the session secret
 (`TPM2_ActivateCredential`). That's what proves the machine's identity.
+
+It says nothing about the server: anyone can encrypt a session secret to a
+machine's public keys. So `signature` is over `"crucible attest v1 begin\n" ||
+T1`, and the node checks it before it goes on. `T1` is the SHA-256 of the
+request's body, `session`, `credential` and `secret` (the last two decoded),
+each preceded by its length as a big-endian 64-bit number. The nonce makes each
+request different, so an answer from an earlier boot can't be replayed to make
+the node use that session's keys again.
 
 ### 2. `POST /v1/attest/finish`
 
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
-| `want` | What it asks for, a list: `joinToken`, `varKey` |
+| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`. It's empty only with `giveBootKey` |
 | `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
 | `eventLog` | The firmware's event log (`binary_bios_measurements`) |
 | `cluster` | Only from a node that makes a cluster, see [below](#a-new-cluster) |
+| `bootKeyID`, `giveBootKey` | Only to a [key server](#boot-keys) |
 
 The quote's `extraData` is
 `SHA-256("crucible attest v1 quote\n" || session secret)`, so it's fresh and
@@ -140,9 +151,53 @@ Inside is JSON with what the node asked for, and nothing else:
 | --- | --- |
 | `joinToken` | A token to join the cluster with, such as `abcdef.0123456789abcdef`. A server in a cluster makes it only when it's asked for |
 | `varKey` | The key of a `/var` that another machine made, encrypted to this machine's TPM by `crucible recovery transfer`, in base64 |
+| `bootKey` | The [boot key](#boot-keys) with the ID in `bootKeyID`, 32 bytes in base64 |
 
 If one of them isn't there the server refuses the request. The node refuses
 fields it doesn't know, and an answer without what it asked for.
+
+## Boot keys
+
+A node can need a key from the network to open its `/var`, see [A key from the
+network](node-trust.md#a-key-from-the-network). It makes that **boot key**
+itself, and gives it to every key server it has, so the servers never have to
+agree on one or talk to each other.
+
+- **Giving one.** `giveBootKey` is the key in AES-256-GCM, with a nonce of 12
+  zero bytes and no additional data. The encryption key is `HKDF-SHA256(secret =
+  session secret, salt = T2, info = "crucible attest v1 boot key")`, where `T2`
+  is made like `T` from the first request's body and its answer's. When the
+  server answers, the key is on its disk. Giving one it already has is fine.
+- **Asking for one.** `want` has `bootKey`, and `bootKeyID` says which: the
+  first 16 hex digits of `SHA-256("crucible boot key id\n" || key)`.
+
+A server keeps up to four for a machine and never replaces or deletes one, so a
+power cut while a node changes its key can't lose the one its disk still needs.
+
+`crucible keyserver` is that server. It has no other secrets to give, and takes
+no announcements. Run it as a user of its own, on a machine apart from the
+nodes:
+
+```sh
+openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server.key
+mkdir -p clusters && mkdir -m 700 keys
+crucible keyserver cluster-file --site-key site.pub --kernel-certificate db.crt \
+  --kernel kernel.signed.efi --machine <machine ID> > clusters/prod.json
+crucible keyserver --address 10.0.0.6:8081 --key server.key \
+  --clusters clusters --keys keys
+```
+
+- **`clusters/`** has a file for each cluster: its site key, its kernels'
+  certificate and digests, and the machines it accepted. A change counts at
+  once. Add a release's kernel before the first node restarts with it, and
+  leave the old one there until the last has. A machine in two files gets
+  nothing. Whoever can write here decides who gets keys. Nothing updates these
+  files from the cluster yet.
+- **`keys/`** has the boot keys, unencrypted, so encrypt that machine's own
+  disk. Back it up: if every server has lost a machine's key, only the site's
+  recovery key opens its `/var`.
+- To withdraw a machine, take it out of its cluster's file. It gets no key the
+  next time it boots; until then it keeps running.
 
 ## A new cluster
 
