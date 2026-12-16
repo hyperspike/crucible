@@ -87,6 +87,7 @@ Only a TPM that holds both keys can recover the session secret
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
+| `want` | What it asks for, a list: `joinToken`, `varKey` |
 | `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
@@ -133,8 +134,15 @@ second request's body, byte for byte as sent:
 - `signature` is over `"crucible attest v1 answer\n" || T || sealed`. The node
   checks it before it decrypts.
 
-Inside is JSON: `{"joinToken": "abcdef.0123456789abcdef"}`. The node refuses
-fields it doesn't know.
+Inside is JSON with what the node asked for, and nothing else:
+
+| Field | What it is |
+| --- | --- |
+| `joinToken` | A token to join the cluster with, such as `abcdef.0123456789abcdef`. A server in a cluster makes it only when it's asked for |
+| `varKey` | The key of a `/var` that another machine made, encrypted to this machine's TPM by `crucible recovery transfer`, in base64 |
+
+If one of them isn't there the server refuses the request. The node refuses
+fields it doesn't know, and an answer without what it asked for.
 
 ## A new cluster
 
@@ -166,7 +174,7 @@ installer announces it, so that someone can accept it:
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer. It's no good for `/v1/attest/finish` |
-| `facts` | JSON, in base64: `manufacturer`, `model`, `serial` and `macs` |
+| `facts` | JSON, in base64: `manufacturer`, `model`, `serial`, `macs`, and the `recoveryRecord` of a `/var` on the disk, 4096 bytes in base64 |
 | `proof` | HMAC-SHA256, with the session secret as key, over `"crucible machine v1 announce\n" \|\| T` |
 
 `T` is as above, over the first request's body, its answer's body, and the

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,10 +47,7 @@ func (c Cluster) Announce(ctx context.Context, id Identity, facts Facts) error {
 		return err
 	}
 	before := m.DeepCopy()
-	now := metav1.Now()
-	m.Status.Certificate, m.Status.CertificateIssuer = id.Certificate, id.Issuer
-	m.Status.Manufacturer, m.Status.Model, m.Status.Serial = facts.Manufacturer, facts.Model, facts.Serial
-	m.Status.MACs, m.Status.LastAnnounced = facts.MACs, &now
+	m.Status = facts.status(id, m.Status)
 	return c.Client.Status().Patch(ctx, m, client.MergeFrom(before))
 }
 
@@ -96,37 +94,56 @@ func (c Cluster) accepted(ctx context.Context, id Identity) (*v1alpha1.Machine, 
 }
 
 // Secrets implements Machines.
-func (c Cluster) Secrets(ctx context.Context, id Identity) (*Secrets, error) {
+func (c Cluster) Secrets(ctx context.Context, id Identity, want []Secret) (*Secrets, error) {
 	m, err := c.accepted(ctx, id)
 	if err != nil {
 		return nil, err
 	}
-	now := time.Now()
-	tokenID, secret := random(6), random(16)
-	token := &corev1.Secret{
-		Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + tokenID,
-		Type: corev1.SecretTypeBootstrapToken,
-		StringData: map[string]string{
-			"description":                    "crucible made this for machine " + id.ID,
-			"token-id":                       tokenID,
-			"token-secret":                   secret,
-			"expiration":                     now.Add(tokenLife).UTC().Format(time.RFC3339),
-			"usage-bootstrap-authentication": "true",
-			// The node checks the cluster's CA with it.
-			"usage-bootstrap-signing": "true",
-			"auth-extra-groups":       "system:bootstrappers:kubeadm:default-node-token",
-		},
+	out := &Secrets{}
+	if slices.Contains(want, WantVarKey) {
+		if len(m.Spec.VarKey) == 0 {
+			return nil, errors.New("it wants the key of another machine's /var, and the Machine has no varKey")
+		}
+		out.VarKey = m.Spec.VarKey
 	}
-	if err := c.Client.Create(ctx, token); err != nil {
-		return nil, fmt.Errorf("make a join token: %w", err)
+	now := time.Now()
+	var token *corev1.Secret
+	// Only if it's wanted: each one is good for a new node.
+	if slices.Contains(want, WantJoinToken) {
+		token = bootstrapToken(id.ID, now)
+		if err := c.Client.Create(ctx, token); err != nil {
+			return nil, fmt.Errorf("make a join token: %w", err)
+		}
+		out.JoinToken = string(token.Data["token-id"]) + "." + string(token.Data["token-secret"])
 	}
 	before := m.DeepCopy()
 	m.Status.LastAttested = &metav1.Time{Time: now}
 	m.Status.Certificate, m.Status.CertificateIssuer = id.Certificate, id.Issuer
 	if err := c.Client.Status().Patch(ctx, m, client.MergeFrom(before)); err != nil {
-		return nil, errors.Join(err, c.Client.Delete(ctx, token))
+		if token != nil {
+			err = errors.Join(err, c.Client.Delete(ctx, token))
+		}
+		return nil, err
 	}
-	return &Secrets{JoinToken: tokenID + "." + secret}, nil
+	return out, nil
+}
+
+func bootstrapToken(machine string, now time.Time) *corev1.Secret {
+	id := random(6)
+	return &corev1.Secret{
+		Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + id,
+		Type: corev1.SecretTypeBootstrapToken,
+		Data: map[string][]byte{
+			"description":                    []byte("crucible made this for machine " + machine),
+			"token-id":                       []byte(id),
+			"token-secret":                   []byte(random(16)),
+			"expiration":                     []byte(now.Add(tokenLife).UTC().Format(time.RFC3339)),
+			"usage-bootstrap-authentication": []byte("true"),
+			// The node checks the cluster's CA with it.
+			"usage-bootstrap-signing": []byte("true"),
+			"auth-extra-groups":       []byte("system:bootstrappers:kubeadm:default-node-token"),
+		},
+	}
 }
 
 // Made implements Machines. The cluster with the Machines is there already.

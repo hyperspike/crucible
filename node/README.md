@@ -202,7 +202,7 @@ flags:
 | --- | --- |
 | `--secrets-key`, `--site-key`, `--kernel-certificate` | What the server signs with, and what it expects of a node |
 | `--namespace` | The namespace of the cluster's [`Machine`s](../docs/resources.md#machine). The machine appears there, and once you accept it, it gets a join token |
-| `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. The server logs the ones that announce themselves |
+| `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. One that announces itself is logged, and written to `<machine ID>.announced.json` |
 | `--tpm-makers` | The TPM makers' certificates, to tell a TPM from a program that pretends to be one |
 
 The installer fetches the root and the kernel into memory, and checks both

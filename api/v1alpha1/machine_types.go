@@ -34,6 +34,15 @@ type MachineSpec struct {
 	// you got from the machine itself.
 	// +optional
 	AcceptWithoutCertificate bool `json:"acceptWithoutCertificate,omitempty"`
+
+	// varKey gives the machine the key of a /var that another machine made,
+	// for a disk that outlived its machine's TPM. `crucible recovery transfer`
+	// makes it. It's encrypted to this machine's TPM, which decrypts it
+	// whatever OS is running. So remove it once the node has started: until
+	// then, whoever can read it and has the machine can get the disk's key.
+	// +kubebuilder:validation:MaxLength=5464
+	// +optional
+	VarKey []byte `json:"varKey,omitempty"`
 }
 
 // MachineStatus is what the machine said of itself. Only what's in certificate
@@ -65,11 +74,32 @@ type MachineStatus struct {
 	// +optional
 	MACs []string `json:"macs,omitempty"`
 
+	// endorsementKey is the TPM's endorsement key, a TPMT_PUBLIC. The
+	// machine's name is its SHA-256.
+	// +optional
+	EndorsementKey []byte `json:"endorsementKey,omitempty"`
+
+	// endorsementCertificate is the TPM maker's certificate for that key, in
+	// DER, if the TPM has one.
+	// +optional
+	EndorsementCertificate []byte `json:"endorsementCertificate,omitempty"`
+
+	// attestationKey is the key the TPM attests with, a TPMT_PUBLIC.
+	// +optional
+	AttestationKey []byte `json:"attestationKey,omitempty"`
+
+	// recoveryRecord is what the site's recovery key needs to open the /var on
+	// the machine's disk. It's no secret. If the disk came from another
+	// machine, `crucible recovery transfer` makes varKey from it.
+	// +optional
+	RecoveryRecord []byte `json:"recoveryRecord,omitempty"`
+
 	// lastAnnounced is when the machine last booted the installer.
 	// +optional
 	LastAnnounced *metav1.Time `json:"lastAnnounced,omitempty"`
 
-	// lastAttested is when the machine last got a token to join with.
+	// lastAttested is when the machine last attested and got what it asked
+	// for, such as a token to join with.
 	// +optional
 	LastAttested *metav1.Time `json:"lastAttested,omitempty"`
 }
