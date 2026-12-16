@@ -24,6 +24,8 @@ require (
 	github.com/aws/smithy-go v1.30.1
 	github.com/digitalocean/godo v1.256.0
 	github.com/go-logr/logr v1.4.4
+	github.com/google/go-attestation v0.6.4
+	github.com/google/go-tpm v0.9.8
 	github.com/insomniacslk/dhcp v0.0.0-20261014062924-c6bb46ad3f3a
 	github.com/onsi/ginkgo/v2 v2.27.4
 	github.com/onsi/gomega v1.39.0

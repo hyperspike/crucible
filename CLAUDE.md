@@ -60,6 +60,8 @@ another cluster's cloud resources.
 - `internal/netboot/` — the boot server for bare metal (`crucible netboot`):
   proxyDHCP, and the files the installer fetches. `InstallerPath` is part of
   the protocol with `node/crates/installer`.
+- `internal/attest/` — gives nodes their join token once their TPM has proved
+  what they booted; `docs/node-attestation.md` is the protocol.
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them, `crates/var` what opens

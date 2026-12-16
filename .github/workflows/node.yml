@@ -2,9 +2,9 @@ name: Node image
 
 on:
   push:
-    paths: [node/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
   pull_request:
-    paths: [node/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
 
 permissions: {}
 
