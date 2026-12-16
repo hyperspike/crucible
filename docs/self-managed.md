@@ -171,8 +171,15 @@ user-data. The machine config holds:
 - the datastore endpoint;
 - labels and taints.
 
-The first control-plane node runs `kubeadm init`, without kube-proxy
-(`--skip-phases=addon/kube-proxy`; see [Networking](#networking)). The
+The agent reads it from `/var/lib/crucible/machine.json`. So far it holds
+the hostname, interfaces (found by MAC address, with static addresses), name
+servers and kubeadm's configuration. Test clusters also pass the cluster's CA
+in it, which real ones must not (see [Open questions](#open-questions)).
+DHCP, bonds and VLANs aren't implemented yet.
+
+The first control-plane node runs `kubeadm init`, without kube-proxy or
+CoreDNS (`proxy.disabled` and `dns.disabled` in `ClusterConfiguration`; see
+[Networking](#networking)): CoreDNS is one of the seed's add-ons. The
 others, and workers, run `kubeadm join` with a bootstrap token and the CA
 hash. Bootstrap tokens
 expire. After the handoff, the cluster's operator issues fresh ones for each
@@ -487,8 +494,11 @@ needs no iptables rules and no iptables binary.
   cgroup v2 hierarchy.
 - **CNI binaries need an executable, writable place.** Cilium's DaemonSet
   copies its CNI plugin to the host, which a read-only root doesn't allow.
-  CRI-O's CNI plugin directory is a directory on `/var`, exempt from the
-  `noexec` mount like the runtime's snapshot directory.
+  CRI-O's CNI plugin directory is `/var/lib/cni/bin`, exempt from the
+  `noexec` mount on `/var`. So is `/var/lib/kubelet`, where volumes are
+  mounted. The agent copies the image's own CNI plugins there.
+- **Host ports** are Cilium's too. CRI-O's own support for them is off,
+  because it needs iptables or nft on the host.
 
 Cilium is a graduated CNCF project. Isovalent, which leads it, is now part
 of Cisco, so it carries the same kind of single-vendor risk recorded for
@@ -635,6 +645,7 @@ Without systemd:
 - Device events go to systemd-udevd, run on its own (see
   [Devices and storage](#devices-and-storage)).
 - Networking and time sync are the agent's, not networkd's or timesyncd's.
+  Time sync isn't implemented yet, so a node relies on its hardware clock.
 
 ## The node agent
 
@@ -730,18 +741,26 @@ shared libc rather than glibc. crucible's own binaries are still static:
 | Binary | Language | Linking |
 | --- | --- | --- |
 | `crucible-init`, `crucible-agent` | Rust | Static, built for `*-unknown-linux-musl` |
-| kubelet, kubeadm, CNI plugins | Go | Static: upstream builds with `CGO_ENABLED=0` |
-| CRI-O | Go | Static release bundles (to confirm for the pinned version) |
+| kubeadm | Go | Static: upstream's release |
+| kubelet | Go | Upstream's release, which is dynamic, against glibc |
+| CRI-O, crun, conmon-rs, pinns, CNI plugins | Go, C, Rust | Static: CRI-O's release bundle |
 | lvm2 | C | Static, as Talos builds it |
-| udevd, multipath-tools, open-iscsi, crun | C | Dynamic, against musl |
+| udevd, multipath-tools, open-iscsi | C | Dynamic, against musl |
+
+kubelet is the exception. Building it statically ourselves would work, but
+nodes would then run a kubelet upstream never tested. The root instead
+carries the four glibc files it loads (the loader, libc, libpthread and
+libresolv), in directories musl doesn't search. The image build fails if any
+program's loader or libraries are missing.
 
 kexec and dm-verity need no binary: `crucible-init` calls
 `kexec_file_load`, and the kernel sets up the verity root from
 `dm-mod.create=`. kubeadm's preflight checks look for host tools such as
 `nsenter`, `ip`, `iptables`, `ethtool` and `socat`. Most of those checks
 are warnings. Cilium runs entirely in containers and replaces kube-proxy,
-so the host needs no iptables. The list should be pinned for each
-Kubernetes version.
+so the host needs no iptables. kubeadm also refuses a kernel without the
+options it lists, read from `/proc/config.gz`. Both lists should be checked
+for each Kubernetes version.
 
 What musl means for the tools on the root:
 
@@ -763,15 +782,17 @@ What musl means for the tools on the root:
   pressure, not just creation.
 - **DNS.** musl's resolver gained TCP fallback in 1.2.4, and treats search
   domains a little differently from glibc. The image pins musl 1.2.4 or
-  later. The Go binaries use Go's own resolver.
+  later. The static Go binaries use Go's own resolver.
 - **GPUs.** NVIDIA's userspace libraries and container toolkit are built
   only for glibc. GPU pools would carry a glibc runtime for them alone, kept
   apart from the rest of the root, much as Talos ships glibc as a separate
-  extension for NVIDIA. This is the one place an image variant comes back.
+  extension for NVIDIA. The files kubelet needs aren't enough for them. This
+  is the one place an image variant comes back.
 - **Binaries drivers copy onto the host.** A few CSI drivers and storage
   agents copy their own glibc binaries to the host and run them there.
-  Those won't run on a musl root, and `/var` is mounted `noexec` except
-  for the runtime's snapshot directory, which blocks them anyway. Drivers
+  Those won't run on a root with so little of glibc, and `/var` is mounted
+  `noexec` except for kubelet's and the CNI plugins' directories, which
+  blocks most of them anyway. Drivers
   that run the host's own tools through `nsenter`, as most iSCSI drivers do
   with `iscsiadm`, work.
 
@@ -789,7 +810,7 @@ matures.
   Kubernetes minor.
 - crun is its default runtime, and krun is a first-class runtime handler.
 - It checks image signatures at pull time natively (`policy.json` and
-  sigstore).
+  sigstore). The image's policy accepts any image for now.
 - It does lazy pulling through containers/storage: `zstd:chunked` partial
   pulls, and eStargz through an additional layer store.
 - It supports NRI.
@@ -924,12 +945,25 @@ leaked token from reaching any other cluster.
 
 ## Open questions
 
-- **Delivering the PKI.** The first control-plane node needs the cluster
-  CA's private key. Putting it in user-data exposes it to the instance
-  metadata service. Where the cloud has a secret store the node can read
-  with its own identity, use that. Otherwise the CA could be generated on
-  the first node and copied to the others over kubeadm's
-  `--upload-certs`, which is time-limited.
+- **Delivering the PKI.** How the cluster gets its CA, and the seed its
+  admin credentials, without a private key travelling in a machine config or
+  user-data. Undecided. The test clusters put the CA's key in the first
+  node's machine config; that is a stopgap for tests, not the design. The
+  leading option is that no private key is ever delivered:
+  - The first control-plane node makes the CA itself, and its key stays on
+    the encrypted `/var`.
+  - The machine config holds only a public key, the seed's. The seed sends
+    the first node's agent a certificate request signed with that key, and
+    gets back a short-lived admin certificate and the CA's hash.
+  - The node signs that answer with a key its TPM attested, so the seed
+    knows which machine made the CA.
+  - The seed puts the hash in the other nodes' join configuration. Further
+    control-plane nodes get the CA over the agents' API, encrypted to each
+    one's attested TPM key, rather than from kubeadm's `--upload-certs`.
+
+  Still to settle: clouds whose VMs have no TPM, backing up the CA in case
+  every control-plane node is lost, and whether a site can keep the key in
+  its own HSM or KMS instead.
 - **Secure Boot keys.** Whether nodes trust crucible's own keys, enrolled
   in the firmware (possible on bare metal, and on clouds that allow custom
   UEFI keys), or a Microsoft-signed shim, which brings shim's review

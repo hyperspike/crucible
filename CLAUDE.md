@@ -60,7 +60,8 @@ another cluster's cloud resources.
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them. `Dockerfile` builds the
-  kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM.
+  kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM and
+  `test/cluster.py` makes a cluster of two.
   Keep `crates/init` small, with only `libc` and `nix` as dependencies: if
   it exits, the kernel panics. Nothing in it may read from the network.
 - `test/integration/` — a hub and a workload API server (envtest): the
@@ -85,6 +86,7 @@ make test            # envtest + unit tests
 make lint            # golangci-lint
 make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
 make node-test       # build the node image and boot it in a VM (needs Docker)
+make node-test-cluster   # make a cluster of two node VMs and reboot it (slow without KVM)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```

@@ -2,16 +2,18 @@
 
 What a self-managed crucible node runs, bare metal first. The design and its
 milestones are in [docs/self-managed.md](../docs/self-managed.md). This is
-milestone 1: it boots and supervises services, and doesn't run Kubernetes
-yet.
+part of milestone 2: nodes form a Kubernetes cluster, but there's no CNI yet,
+so they aren't Ready and only run pods on the host's network.
 
 ```sh
 make node-lint    # rustfmt, clippy, unit tests
 make node-image   # dist/node: the signed kernel, root and hash tree
 make node-test    # boot them in a UEFI VM with Secure Boot on
+make node-test-cluster  # make a cluster of two VMs, and reboot it
 ```
 
-All three need only Docker. Without `/dev/kvm` the VM is emulated, which is
+They need only Docker, and the cluster test the internet, for Kubernetes'
+images. Without `/dev/kvm` the VM is emulated, which is
 slow but works, on an Apple Silicon Mac too. The first build compiles a
 kernel; after that a change to the Rust code only relinks it.
 
@@ -20,13 +22,25 @@ kernel; after that a change to the Rust code only relinks it.
 - `crates/init` — `crucible-init`, PID 1. Stage 1 runs from the initramfs
   and switches into the dm-verity root. Stage 2 mounts what a node needs and
   supervises the services in `service.rs`.
-- `crates/agent` — `crucible-agent`, a stub that reports when the node is up.
+- `crates/agent` — `crucible-agent`. It reads the machine config, configures
+  the network, builds `/etc`, runs kubeadm once, and reports when the node is
+  up.
 - `crates/init-api` — the protocol of the socket between them.
 - `image/` — the kernel config, the files on the root, and the scripts that
   sign a kernel and lay out a disk.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
+- `test/cluster.py` — checks that two VMs form a cluster, that nothing but
+  the missing CNI keeps the nodes from being Ready, and that the same cluster
+  comes back after both reboot.
+
+## The machine config
+
+The agent waits for `/var/lib/crucible/machine.json`, which the installer
+will write; `crates/agent/src/config.rs` describes it. `test/cluster.py`
+makes one for each role. It holds a private key and a token, so it's
+readable only by root.
 
 ## The image
 

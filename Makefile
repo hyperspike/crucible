@@ -113,6 +113,7 @@ NODE_IMAGE ?= dist/node
 # made there if there's none.
 NODE_KEYS ?= dist/node-keys
 NODE_TOOLS = $(CONTAINER_TOOL) run --rm $(if $(wildcard /dev/kvm),--device /dev/kvm) \
+	--cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 -e PYTHONDONTWRITEBYTECODE=1 \
 	-v "$(CURDIR)/node":/node:ro -v "$(abspath $(NODE_IMAGE))":/image -v "$(abspath $(NODE_KEYS))":/keys crucible-node-tools
 
 .PHONY: node-lint
@@ -132,6 +133,10 @@ node-image: node-tools ## Build the node's signed kernel, root and hash tree int
 .PHONY: node-test
 node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (uses KVM if it's there).
 	$(NODE_TOOLS) python3 /node/test/boot.py /image /keys
+
+.PHONY: node-test-cluster
+node-test-cluster: node-image ## Make a Kubernetes cluster of two node VMs (slow without KVM; needs the internet).
+	$(NODE_TOOLS) python3 /node/test/cluster.py /image /keys
 
 ##@ Build
 

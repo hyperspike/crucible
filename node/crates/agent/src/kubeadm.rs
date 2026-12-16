@@ -1,0 +1,62 @@
+//! Makes the node part of a cluster, once.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use crate::config::{Action, Kubeadm};
+use crate::{Result, host};
+
+/// Written once kubeadm has succeeded. Until then a failed or interrupted
+/// attempt is undone and made again.
+const DONE: &str = "/var/lib/crucible/bootstrapped";
+const CONFIG: &str = "/run/crucible/kubeadm.yaml";
+
+pub fn is_done() -> bool {
+    Path::new(DONE).exists()
+}
+
+/// Runs `kubeadm init` or `kubeadm join`.
+pub fn bootstrap(kubeadm: &Kubeadm) -> Result<()> {
+    if fs::read_dir("/etc/kubernetes")?.next().is_some() {
+        // What an attempt that didn't finish left behind. Nothing of value
+        // can be in it: a node that ever joined has DONE.
+        crate::log("undoing an unfinished kubeadm run");
+        run(&["reset", "--force", "--cri-socket=unix:///run/crio/crio.sock"])?;
+    }
+    if let Some(ca) = &kubeadm.ca {
+        let pki = Path::new("/etc/kubernetes/pki");
+        fs::create_dir_all(pki)?;
+        host::write(&pki.join("ca.crt"), &ca.cert, 0o644)?;
+        host::write(&pki.join("ca.key"), &ca.key, 0o600)?;
+    }
+    host::write(Path::new(CONFIG), &kubeadm.config, 0o600)?;
+    let action = match kubeadm.action {
+        Action::Init => "init",
+        Action::Join => "join",
+    };
+    crate::log(&format!("running kubeadm {action}"));
+    // kubeadm's output carries the join command, and with it a token, when
+    // it isn't told to leave it out.
+    let hide: &[&str] = if kubeadm.action == Action::Init { &["--skip-token-print"] } else { &[] };
+    run(&[&[action, "--config", CONFIG], hide].concat())?;
+    fs::remove_file(CONFIG)?;
+    host::write(Path::new(DONE), "", 0o644)?;
+    crate::log(&format!("kubeadm {action} is done"));
+    Ok(())
+}
+
+/// Runs kubeadm with its output in the agent's own, which crucible-init
+/// keeps, and its last lines in the error.
+fn run(args: &[&str]) -> Result<()> {
+    let output = Command::new("/usr/bin/kubeadm").args(args).stdin(Stdio::null()).output()?;
+    let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
+    print!("{text}");
+    if output.status.success() {
+        return Ok(());
+    }
+    // Its preflight checks list every kernel option that's fine as well.
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains("enabled\x1b[0m")).collect();
+    let tail = lines[lines.len().saturating_sub(12)..].join("\n");
+    Err(format!("kubeadm {} ended with {}:\n{tail}", args[0], output.status).into())
+}
