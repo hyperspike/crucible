@@ -10,24 +10,11 @@
 #   docker build -f Dockerfile.seed --build-context manifests=<dir> .
 #
 # where <dir> is what hack/seed-manifests.sh writes: install.yaml,
-# agent-autonomous.yaml, agent-managed.yaml and addons/. `make seed-image`
-# does both.
-ARG BASE_IMAGE=golang:1.27
-FROM ${BASE_IMAGE} AS builder
-ARG TARGETOS
-ARG TARGETARCH
-ARG VERSION=dev
-
-WORKDIR /workspace
-COPY go.mod go.mod
-COPY go.sum go.sum
-RUN go mod download
-COPY . .
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} \
-    go build -ldflags "-X main.version=${VERSION}" -o crucible ./cmd/crucible
-
+# agent-autonomous.yaml, agent-managed.yaml and addons/. The CLI is compiled
+# outside the container, into bin/<os>-<arch>/. `make seed-image` does it all.
 FROM gcr.io/distroless/static:nonroot
-COPY --from=builder /workspace/crucible /crucible
+ARG TARGETOS TARGETARCH
+COPY bin/${TARGETOS}-${TARGETARCH}/crucible /crucible
 COPY --from=manifests . /etc/crucible/
 USER 65532:65532
 

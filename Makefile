@@ -1,5 +1,6 @@
 # Image URL to use all building/pushing image targets
 IMG ?= controller:latest
+comma := ,
 # YEAR defines the year value used for substituting the YEAR placeholder in the boilerplate header.
 YEAR ?= $(shell date +%Y)
 
@@ -70,6 +71,8 @@ test: manifests generate fmt vet setup-envtest ## Run tests.
 # CertManager is installed by default; skip with:
 # - CERT_MANAGER_INSTALL_SKIP=true
 KIND_CLUSTER ?= crucible-test-e2e
+# The one that kind v0.33.0 uses, from Google's mirror of Docker Hub.
+KIND_IMAGE ?= mirror.gcr.io/kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5
 
 .PHONY: setup-test-e2e
 setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
@@ -82,7 +85,7 @@ setup-test-e2e: ## Set up a Kind cluster for e2e tests if it does not exist
 			echo "Kind cluster '$(KIND_CLUSTER)' already exists. Skipping creation." ;; \
 		*) \
 			echo "Creating Kind cluster '$(KIND_CLUSTER)'..."; \
-			$(KIND) create cluster --name $(KIND_CLUSTER) ;; \
+			$(KIND) create cluster --name $(KIND_CLUSTER) --image $(KIND_IMAGE) ;; \
 	esac
 
 .PHONY: test-e2e
@@ -116,18 +119,30 @@ NODE_TOOLS = $(CONTAINER_TOOL) run --rm $(if $(wildcard /dev/kvm),--device /dev/
 	--cap-add NET_ADMIN --device /dev/net/tun --sysctl net.ipv4.ip_forward=1 -e PYTHONDONTWRITEBYTECODE=1 \
 	-v "$(CURDIR)/node":/node:ro -v "$(abspath $(NODE_IMAGE))":/image -v "$(abspath $(NODE_KEYS))":/keys crucible-node-tools
 
+# A directory with the layers that rarely change, the kernel's above all. CI
+# keeps it between runs; locally Docker has its own cache.
+NODE_CACHE ?=
+NODE_BUILD = $(CONTAINER_TOOL) buildx build $(if $(NODE_CACHE),--builder crucible-builder \
+	$(if $(wildcard $(NODE_CACHE)/index.json),--cache-from type=local$(comma)src=$(NODE_CACHE)))
+
+.PHONY: node-cache
+node-cache: buildx-builder ## Build the layers that rarely change into NODE_CACHE.
+	$(NODE_BUILD) --target slow --output type=cacheonly \
+		--cache-to type=local,dest="$(NODE_CACHE).new",mode=max,compression=zstd node
+	rm -rf "$(NODE_CACHE)" && mv "$(NODE_CACHE).new" "$(NODE_CACHE)"
+
 .PHONY: node-lint
-node-lint: ## Check the formatting of the node's Rust code, lint it and run its unit tests.
-	$(CONTAINER_TOOL) buildx build --target check node
+node-lint: $(if $(NODE_CACHE),buildx-builder) ## Check the formatting of the node's Rust code, lint it and run its unit tests.
+	$(NODE_BUILD) --target check node
 
 .PHONY: node-tools
-node-tools:
-	$(CONTAINER_TOOL) buildx build --target tools -t crucible-node-tools --load node
+node-tools: $(if $(NODE_CACHE),buildx-builder)
+	$(NODE_BUILD) --target tools -t crucible-node-tools --load node
 
 .PHONY: node-image
 node-image: node-tools ## Build the node's signed kernel, root and hash tree into dist/node.
 	mkdir -p "$(NODE_IMAGE)" "$(NODE_KEYS)"
-	$(CONTAINER_TOOL) buildx build --target image -o type=local,dest="$(NODE_IMAGE)" node
+	$(NODE_BUILD) --target image -o type=local,dest="$(NODE_IMAGE)" node
 	$(NODE_TOOLS) sh /node/image/sign.sh /image /keys
 
 .PHONY: node-test
@@ -137,7 +152,7 @@ node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (u
 	$(NODE_TOOLS) python3 /node/test/var.py /image /keys /image/crucible
 	$(NODE_TOOLS) python3 /node/test/config.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/attest.py /image /keys
-	$(CONTAINER_TOOL) buildx build --target kexec-test -o type=local,dest="$(NODE_IMAGE)" node
+	$(NODE_BUILD) --target kexec-test -o type=local,dest="$(NODE_IMAGE)" node
 	$(NODE_TOOLS) python3 /node/test/kexec.py /image /keys
 
 .PHONY: node-test-install
@@ -175,14 +190,26 @@ docs-diagrams: ## Regenerate docs/img/*.drawio and their PNGs (needs the draw.io
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run ./cmd/main.go
 
-# If you wish to build the manager image targeting other platforms you can use the --platform flag.
-# (i.e. docker build --platform linux/arm64). However, you must enable docker buildKit for it.
-# More info: https://docs.docker.com/develop/develop-images/build_enhancements/
-# Override BASE_IMAGE to build from another registry, e.g.
-# make docker-build IMG=<img> BASE_IMAGE=docker.io/library/golang:1.26
+# Where images are built for: as many as there are for the ones that get
+# pushed, and this machine's architecture for the others.
+PLATFORMS ?= linux/amd64,linux/arm64
+docker-build seed-image: PLATFORMS = linux/$(shell go env GOARCH)
+
+# Compiled out here and not in the Dockerfiles, so Go's caches are used, and no
+# Go image is needed.
+.PHONY: image-binaries
+image-binaries: ## Compile what the images carry into bin/<os>-<arch>, for PLATFORMS.
+	@set -e; version="$(or $(VERSION),$(shell git describe --tags --always --dirty 2>/dev/null || echo dev))"; \
+	for platform in $(subst $(comma), ,$(PLATFORMS)); do \
+		export CGO_ENABLED=0 GOOS="$${platform%/*}" GOARCH="$${platform#*/}"; \
+		echo "compiling for $$platform"; \
+		go build -trimpath -o "bin/$$GOOS-$$GOARCH/manager" ./cmd; \
+		go build -trimpath -ldflags "-X main.version=$$version" -o "bin/$$GOOS-$$GOARCH/crucible" ./cmd/crucible; \
+	done
+
 .PHONY: docker-build
-docker-build: ## Build docker image with the manager.
-	$(CONTAINER_TOOL) build $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) -t ${IMG} .
+docker-build: image-binaries ## Build docker image with the manager.
+	$(CONTAINER_TOOL) build --platform $(PLATFORMS) -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
@@ -199,27 +226,26 @@ seed-manifests: manifests kustomize ## Render what the seed image carries into S
 	OUT=$(SEED_MANIFESTS) IMG=$(IMG) KUSTOMIZE=$(KUSTOMIZE) ./hack/seed-manifests.sh
 
 .PHONY: seed-image
-seed-image: seed-manifests ## Build the seed image: the crucible CLI and SEED_MANIFESTS.
-	$(CONTAINER_TOOL) build -f Dockerfile.seed $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) \
-		--build-arg VERSION=$(shell git describe --tags --always --dirty 2>/dev/null || echo dev) \
+seed-image: image-binaries seed-manifests ## Build the seed image: the crucible CLI and SEED_MANIFESTS.
+	$(CONTAINER_TOOL) build --platform $(PLATFORMS) -f Dockerfile.seed \
 		--build-context manifests=$(SEED_MANIFESTS) -t ${SEED_IMG} .
 
-# PLATFORMS defines the target platforms for the manager image be built to provide support to multiple
-# architectures. (i.e. make docker-buildx IMG=myregistry/mypoperator:0.0.1). To use this option you need to:
-# - be able to use docker buildx. More info: https://docs.docker.com/build/buildx/
-# - have enabled BuildKit. More info: https://docs.docker.com/develop/develop-images/build_enhancements/
-# - be able to push the image to your registry (i.e. if you do not set a valid value via IMG=<myregistry/image:<tag>> then the export will fail)
-# To adequately provide solutions that are compatible with multiple platforms, you should consider using this option.
-PLATFORMS ?= linux/arm64,linux/amd64,linux/s390x,linux/ppc64le
+# BuildKit in a container can build for several architectures, and keep a cache
+# in a directory. It's Docker Hub's image, by digest, from Google's mirror.
+BUILDKIT_IMAGE ?= mirror.gcr.io/moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+.PHONY: buildx-builder
+buildx-builder:
+	@$(CONTAINER_TOOL) buildx inspect crucible-builder >/dev/null 2>&1 || \
+		$(CONTAINER_TOOL) buildx create --name crucible-builder --driver-opt image=$(BUILDKIT_IMAGE)
+
 .PHONY: docker-buildx
-docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
-	- $(CONTAINER_TOOL) buildx create --name crucible-builder
-	$(CONTAINER_TOOL) buildx use crucible-builder
-	- $(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) $(if $(BASE_IMAGE),--build-arg BASE_IMAGE=$(BASE_IMAGE)) --tag ${IMG} -f Dockerfile.cross .
-	- $(CONTAINER_TOOL) buildx rm crucible-builder
-	rm Dockerfile.cross
+docker-buildx: image-binaries buildx-builder ## Build and push the manager image for PLATFORMS.
+	$(CONTAINER_TOOL) buildx build --builder crucible-builder --push --platform $(PLATFORMS) -t ${IMG} .
+
+.PHONY: seed-buildx
+seed-buildx: image-binaries seed-manifests buildx-builder ## Build and push the seed image for PLATFORMS.
+	$(CONTAINER_TOOL) buildx build --builder crucible-builder --push --platform $(PLATFORMS) -f Dockerfile.seed \
+		--build-context manifests=$(SEED_MANIFESTS) -t ${SEED_IMG} .
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
