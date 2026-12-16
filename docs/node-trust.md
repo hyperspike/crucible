@@ -114,10 +114,10 @@ upgrades, with these rules.
 | `KEXEC_SIG_FORCE`, `KEXEC_BZIMAGE_VERIFY_SIG` | The running kernel checks the next one's signature |
 | `INTEGRITY_PLATFORM_KEYRING`, `LOAD_UEFI_KEYS` | It checks against the keys the firmware trusts |
 | `SECURITY_LOCKDOWN_LSM`, forced to integrity mode | Root can't patch the running kernel instead. Confidentiality mode would break Cilium |
-| `INITRAMFS_FORCE` | Ignores any initramfs but the signed, built-in one |
+| `INITRAMFS_FORCE` | `kexec_file_load` also takes an initramfs, which is never signed and would be unpacked over the built-in one. This ignores it. x86 doesn't offer the option, so the build changes one line of the kernel's Kconfig |
 
-The node's kernel doesn't have these yet. It inherits `KEXEC=y` from the
-default configuration, so today root on a node can start any kernel.
+#36 adds these settings. Until it merges, the kernel inherits `KEXEC=y` from
+the default configuration, and root on a node can start any kernel.
 
 **The TPM is told.** Before it jumps, `crucible-init` extends a PCR with the
 next kernel's hash. Attestation then shows the kernel the firmware started
