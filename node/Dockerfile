@@ -27,7 +27,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
     if [ "$(uname -m)" != x86_64 ]; then export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld; fi; \
     cargo build --release --locked --target x86_64-unknown-linux-musl \
     && mkdir /out && cp target/x86_64-unknown-linux-musl/release/crucible-init \
-                       target/x86_64-unknown-linux-musl/release/crucible-agent /out/ \
+                       target/x86_64-unknown-linux-musl/release/crucible-agent \
+                       target/x86_64-unknown-linux-musl/release/crucible-var /out/ \
     && mkdir /test && cp target/x86_64-unknown-linux-musl/release/crucible-kexec-test /test/
 
 # udevd, from upstream systemd without the rest of it.
@@ -193,7 +194,7 @@ COPY --from=kernel /out/ /
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
         dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
-        qemu-system-x86 sbsigntool \
+        qemu-system-x86 sbsigntool swtpm \
     && rm -rf /var/lib/apt/lists/*
 # For the cluster test.
 ARG TARGETARCH KUBERNETES_VERSION=1.37.4

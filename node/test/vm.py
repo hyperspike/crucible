@@ -21,12 +21,25 @@ PANIC = r"Kernel panic - not syncing"
 
 
 class VM:
-    """A VM with its serial console in a file."""
+    """A VM with its serial console in a file. Its software TPM keeps its state
+    in the directory tpm, or it has none if that's None."""
 
-    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=()):
+    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=(), tpm="tpm"):
         self.console = work / "console"
         self.console.write_bytes(b"")
         qmp = work / "qmp"
+        self.tpm, device = None, []
+        if tpm:
+            state, control = work / tpm, work / "tpm.sock"
+            state.mkdir(exist_ok=True)
+            control.unlink(missing_ok=True)
+            self.tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}", "--terminate",
+                                         "--ctrl", f"type=unixio,path={control}"])
+            while not control.exists():
+                assert self.tpm.poll() is None, "swtpm didn't start"
+                time.sleep(0.05)
+            device = ["-chardev", f"socket,id=tpm,path={control}", "-tpmdev", "emulator,id=tpm0,chardev=tpm",
+                      "-device", "tpm-crb,tpmdev=tpm0"]
         self.process = subprocess.Popen([
             "qemu-system-x86_64", "-nodefaults", "-display", "none", "-no-reboot",
             "-machine", "q35,smm=on", "-accel", ACCEL,
@@ -36,7 +49,7 @@ class VM:
             "-drive", f"if=pflash,format=raw,unit=1,file={variables}",
             "-drive", f"if=none,id=disk,format=raw,file={disk}",
             "-device", "virtio-blk-pci,drive=disk",
-            *nic,
+            *device, *nic,
             "-serial", f"file:{self.console}", "-qmp", f"unix:{qmp},server,wait=off",
         ])
         while not qmp.exists():
@@ -76,6 +89,9 @@ class VM:
     def stop(self):
         self.process.kill()
         self.process.wait()
+        if self.tpm:
+            self.tpm.kill()
+            self.tpm.wait()
 
     def ctrl_alt_delete(self):
         """Asks crucible-init to reboot."""
@@ -88,14 +104,17 @@ class VM:
         assert "/var unmounted" in self.output(), "/var wasn't unmounted"
 
 
-def firmware_variables(keys, path):
-    """Makes a variable store with Secure Boot on and only our key enrolled."""
+def firmware_variables(keys, path, *others):
+    """Makes a variable store with Secure Boot on and only our key enrolled,
+    and any other certificates given."""
     shutil.copy(FIRMWARE / "OVMF_VARS_4M.fd", path)
     cert = str(keys / "db.crt")
     subprocess.run(["virt-fw-vars", "--loglevel", "ERROR", "--inplace", path,
                     "--set-pk", OWNER, cert, "--add-kek", OWNER, cert,
-                    "--add-db", OWNER, cert, "--sb"], check=True)
+                    "--add-db", OWNER, cert, *(a for c in others for a in ("--add-db", OWNER, str(c))), "--sb"],
+                   check=True)
 
 
 def make_disk(image, kernel, disk, *var):
+    """Makes a disk, with /var's size in MiB and a machine config if given."""
     subprocess.run(["sh", HERE.parent / "image/disk.sh", image, image / kernel, disk, *map(str, var)], check=True)

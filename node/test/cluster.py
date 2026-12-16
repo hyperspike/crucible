@@ -134,9 +134,8 @@ class Node:
     def __init__(self, cluster, image, keys, index, name):
         self.name, self.address = name, NODES[name]
         self.work = cluster.work / name
-        files = self.work / "var"
-        config = files / "lib/crucible/machine.json"
-        config.parent.mkdir(parents=True)
+        self.work.mkdir()
+        config = self.work / "machine.json"
         mac = {"node": f"52:54:00:10:10:{index:02x}", "storage": f"52:54:00:10:20:{index:02x}"}
         nameservers = re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
         config.touch(0o600)
@@ -155,7 +154,7 @@ class Node:
                         "ca": cluster.ca if name == "cp1" else None},
         }))
         self.disk, self.variables = self.work / "disk", self.work / "vars"
-        make_disk(image, "kernel.signed.efi", self.disk, 8192, files)
+        make_disk(image, "kernel.signed.efi", self.disk, 8192, config)
         firmware_variables(keys, self.variables)
         self.nic = []
         # The storage NIC comes first, so a node that went by the kernel's

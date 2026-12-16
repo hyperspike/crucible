@@ -59,10 +59,11 @@ another cluster's cloud resources.
   function).
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
-  agent, `crates/init-api` the socket between them. `Dockerfile` builds the
+  agent, `crates/init-api` the socket between them, `crates/var` what opens
+  the encrypted `/var` with the TPM's key. `Dockerfile` builds the
   kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM,
   `test/kexec.py` tries to kexec past Secure Boot (with `crates/kexec-test`),
-  and `test/cluster.py` makes a cluster of three.
+  `test/var.py` attacks `/var`, and `test/cluster.py` makes a cluster of three.
   Keep `crates/init` small, with only `libc` and `nix` as dependencies: if
   it exits, the kernel panics. Nothing in it may read from the network.
 - `test/integration/` — a hub and a workload API server (envtest): the

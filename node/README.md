@@ -27,12 +27,19 @@ kernel; after that a change to the Rust code only relinks it.
 - `crates/agent` — `crucible-agent`. It reads the machine config, configures
   the network, builds `/etc`, runs kubeadm once, and reports when the node is
   up.
+- `crates/var` — `crucible-var`, which makes and opens the encrypted `/var`.
+  Stage 2 runs it before anything on `/var` is read.
+- `crates/dm` — creates device-mapper devices, for the root and `/var`.
 - `crates/init-api` — the protocol of the socket between them.
 - `image/` — the kernel config, the files on the root, and the scripts that
   sign a kernel and lay out a disk.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
+- `test/var.py` — checks that nothing on `/var` can be read from the disk,
+  that a node opens it again after a reboot, and that it refuses one that's
+  unencrypted, swapped, empty, in another machine, or opened under other
+  Secure Boot keys.
 - `test/kexec.py`, `crates/kexec-test` — check that root can't kexec a kernel
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test
@@ -44,10 +51,35 @@ kernel; after that a change to the Rust code only relinks it.
 
 ## The machine config
 
-The agent waits for `/var/lib/crucible/machine.json`, which the installer
-will write; `crates/agent/src/config.rs` describes it. `test/cluster.py`
-makes one for each role. It holds a private key and a token, so it's
-readable only by root.
+The agent waits for `/var/lib/crucible/machine.json`;
+`crates/agent/src/config.rs` describes it. `test/cluster.py` makes one for
+each role. It holds a private key and a token, so it's readable only by root.
+
+An installer leaves it at `crucible/machine.json` on the EFI system
+partition. The node moves it to `/var` when it makes `/var`, and never reads
+it from there again. Until then it isn't encrypted or signed, which is why
+[the design](../docs/self-managed.md) takes the secrets out of it.
+
+## /var
+
+`/var` is encrypted with a key that only this machine's TPM has, so a node
+needs a TPM 2.0 and Secure Boot. An installer leaves the partition empty, and
+the node formats it the first time it boots.
+
+The TPM gives out the key only while PCR 7, its record of the firmware's
+Secure Boot settings and keys, is what it was then. Nothing on the disk says
+how it's encrypted, so there's nothing to tamper with: a `/var` this node
+didn't make decrypts to noise, and the node panics instead of starting.
+
+- **A disk is never formatted twice.** A machine whose TPM has a key refuses
+  an empty disk, and one without a key refuses a disk that's in use. To start
+  over on purpose, clear the TPM in the firmware's setup and empty the
+  partition.
+- **There's no other way in yet.** Clearing the TPM, replacing the mainboard
+  or changing the firmware's Secure Boot keys loses `/var`. The first 16 MiB
+  are kept free for a LUKS2 header, which will hold a recovery key.
+- **It isn't authenticated.** Someone with the disk can't read it or choose
+  what it says, but can damage it or put back older blocks.
 
 ## The image
 
