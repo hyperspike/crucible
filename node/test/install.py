@@ -29,6 +29,9 @@ MIB = 1 << 20
 MAC = "52:54:00:09:00:01"
 SITE, BOOT, NODE = "10.9.0.1", "10.9.0.2", "10.9.0.50"
 INSTALLED = r"crucible-installer: installed"
+# Only HTTP Boot is served, and waiting for PXE takes minutes.
+NO_PXE = ["-fw_cfg", "name=opt/org.tianocore/IPv4PXESupport,string=n",
+          "-fw_cfg", "name=opt/org.tianocore/IPv6PXESupport,string=n"]
 REFUSED = r"crucible-installer: not installed: .*"
 
 
@@ -36,22 +39,23 @@ def sh(*command):
     subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
 
 
-def site_dhcp():
-    """Gives out one address, and knows nothing about booting."""
+def site_dhcp(bridge, server, leases):
+    """Gives each MAC its address, and knows nothing about booting."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     for option in (socket.SO_REUSEADDR, socket.SO_BROADCAST):
         s.setsockopt(socket.SOL_SOCKET, option, 1)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, b"br0")
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, bridge.encode())
     s.bind(("", 67))
     while True:
         p = s.recv(2048)
         kind = p[p.index(b"\x63\x82\x53\x63") + 6]
-        if p[0] != 1 or kind not in (1, 3):
+        address = leases.get(p[28:34].hex(":"))
+        if p[0] != 1 or kind not in (1, 3) or not address:
             continue
-        header = struct.pack("!BBBB4sHH4s4s4s4s", 2, 1, 6, 0, p[4:8], 0, 0x8000, bytes(4), socket.inet_aton(NODE),
+        header = struct.pack("!BBBB4sHH4s4s4s4s", 2, 1, 6, 0, p[4:8], 0, 0x8000, bytes(4), socket.inet_aton(address),
                              bytes(4), bytes(4)) + p[28:44] + bytes(192) + b"\x63\x82\x53\x63"
-        options = bytes([53, 1, 2 if kind == 1 else 5, 54, 4]) + socket.inet_aton(SITE) + bytes([51, 4]) \
-            + struct.pack("!I", 3600) + bytes([1, 4, 255, 255, 255, 0, 3, 4]) + socket.inet_aton(SITE) + b"\xff"
+        options = bytes([53, 1, 2 if kind == 1 else 5, 54, 4]) + socket.inet_aton(server) + bytes([51, 4]) \
+            + struct.pack("!I", 3600) + bytes([1, 4, 255, 255, 255, 0, 3, 4]) + socket.inet_aton(server) + b"\xff"
         s.sendto((header + options).ljust(300, b"\0"), ("255.255.255.255", 68))
 
 
@@ -104,9 +108,7 @@ class Machine:
             "-netdev", "tap,id=n,ifname=t0,script=no,downscript=no",
             "-device", f"virtio-net-pci,netdev=n,mac={MAC}{first}",
             "-object", "rng-random,id=r,filename=/dev/urandom", "-device", "virtio-rng-pci,rng=r",
-            # Only HTTP Boot is served, and waiting for PXE takes minutes.
-            "-fw_cfg", "name=opt/org.tianocore/IPv4PXESupport,string=n",
-            "-fw_cfg", "name=opt/org.tianocore/IPv6PXESupport,string=n",
+            *NO_PXE,
             "-smbios", "type=1,serial=S1",
             "-drive", f"if=none,id=data,format=raw,file={self.data}",
             "-device", "virtio-blk-pci,drive=data,serial=DATA",
@@ -179,7 +181,7 @@ def main():
     sh("ip", "link", "set", "br0", "up")
     sh("ip", "tuntap", "add", "t0", "mode", "tap")
     sh("ip", "link", "set", "t0", "master", "br0", "up")
-    threading.Thread(target=site_dhcp, daemon=True).start()
+    threading.Thread(target=site_dhcp, args=("br0", SITE, {MAC: NODE}), daemon=True).start()
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
