@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Checks that a node encrypts /var, and starts with no other /var than its own.
 
-    var.py <image dir> <key dir>
+    var.py <image dir> <key dir> <crucible>
 
 Runs in the tools container (`make node-test`). One machine boots for the
-first time, and again. Every attack then starts from a copy of it.
+first time, and again. Every attack then starts from a copy of it. Another has
+a recovery key, and its /var is read with that alone.
 """
 
 import json
@@ -14,6 +15,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from vm import PANIC, VM, Site, firmware_variables, machine_id, make_disk
 
@@ -136,8 +139,78 @@ def interrupted(m, keys):
     m.boot(starts("crucible-var: finished making /var"))
 
 
+class Recovery:
+    """A site's recovery key, and a machine whose config has the public half."""
+
+    def __init__(self, crucible, work, image, keys):
+        self.crucible, self.private = crucible, work / "recovery.key"
+        public = self.run("keygen", "--private-key-out", self.private).stdout.strip()
+        self.machine = Machine(work)
+        self.id = machine_id(work / "tpm")
+        config = work / "config"
+        config.write_text(Site(work / "site").sign(self.id, 1, {
+            "hostname": "worker1", "network": {"interfaces": []}, "recoveryKey": public,
+            "kubeadm": {"action": "Join", "config": ""}}))
+        self.config = config.read_bytes()
+        make_disk(image, "kernel.signed.efi", self.machine.disk, VAR_SIZE // MIB, config)
+        firmware_variables(keys, self.machine.variables)
+
+    def run(self, *args):
+        return subprocess.run([self.crucible, "recovery", *args], capture_output=True, text=True)
+
+    def boot(self, said, unsaid=None):
+        def check(vm):
+            vm.wait(r"crucible-agent: worker1 is configured")
+            assert said in vm.output(), f"it never said {said!r}"
+            assert not unsaid or unsaid not in vm.output(), f"it said {unsaid!r}"
+            vm.ctrl_alt_delete()
+            vm.wait_down()
+        self.machine.boot(check)
+
+    def open(self, private):
+        """What `crucible recovery open` makes of the disk: the result, and the
+        disk's key."""
+        with tempfile.TemporaryDirectory() as tmp, open(self.machine.disk, "rb") as disk:
+            partition, key = Path(tmp) / "partition", Path(tmp) / "key"
+            disk.seek(VAR)
+            partition.write_bytes(disk.read(HEADER))
+            result = self.run("open", "--partition", partition, "--private-key", private, "--disk-key-out", key)
+            return result, key.read_bytes() if key.exists() else None
+
+    def made(self):
+        self.boot("crucible-agent: the site's recovery key can open /var")
+
+    def kept(self):
+        self.boot("crucible-var: opened /var", "recovery re")
+
+    def repaired(self):
+        self.machine.write(VAR + 4096, b"\xff" * 4096)
+        self.boot("crucible-agent: repaired the disk's recovery record")
+
+    def opens_without_the_tpm(self):
+        shutil.rmtree(self.machine.work / "tpm")
+        result, key = self.open(self.private)
+        assert result.returncode == 0 and self.id in result.stdout, result.stderr
+        with tempfile.TemporaryDirectory() as tmp, open(self.machine.disk, "rb") as disk:
+            image = Path(tmp) / "image"
+            disk.seek(VAR + HEADER)
+            with open(image, "wb") as f:
+                for sector in range((VAR_SIZE - HEADER) // 512):
+                    cipher = Cipher(algorithms.AES(key), modes.XTS(sector.to_bytes(16, "little"))).decryptor()
+                    f.write(cipher.update(disk.read(512)))
+            found = subprocess.run(["debugfs", "-R", "cat /lib/crucible/machine.json", image], capture_output=True)
+            assert found.stdout == self.config, f"the machine config isn't there: {found.stderr}"
+
+    def another_key(self):
+        other = self.private.with_name("other.key")
+        self.run("keygen", "--private-key-out", other)
+        result, key = self.open(other)
+        assert result.returncode != 0 and key is None, "another recovery key opened it"
+        assert "another recovery key" in result.stderr, result.stderr
+
+
 def main():
-    image, keys = Path(sys.argv[1]), Path(sys.argv[2])
+    image, keys, crucible = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
     failed = False
 
     def case(name, check):
@@ -174,6 +247,15 @@ def main():
             with tempfile.TemporaryDirectory(dir=tmp) as work:
                 copy = machine.copy(Path(work))
                 case(attack.__name__, lambda: attack(copy, keys))
+
+        work = Path(tmp) / "recovery"
+        work.mkdir()
+        recovery = Recovery(crucible, work, image, keys)
+        case("the disk gets a recovery record", recovery.made)
+        case("which stays as it is", recovery.kept)
+        case("and is repaired", recovery.repaired)
+        case("another recovery key doesn't open it", recovery.another_key)
+        case("the recovery key opens /var without the TPM", recovery.opens_without_the_tpm)
     sys.exit(failed)
 
 

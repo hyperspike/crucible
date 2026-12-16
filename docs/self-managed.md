@@ -617,14 +617,14 @@ operator must, or the cluster fails in a way nothing above prevents.
 - **Clock before TLS.** The agent syncs time before it fetches anything
   over TLS. A machine with a wrong hardware clock otherwise rejects every
   certificate, including the boot server's.
-- **Disk encryption.** `/var` is encrypted with LUKS, with the key sealed
-  to the TPM against the measured boot, so a disk taken out of the
-  building is unreadable. This matters most on-prem.
-  Sealing has to allow for updates. A new kernel changes PCR 4, and BIOS
-  and Secure Boot revocation list (dbx) updates change others, so a key
-  sealed to fixed values leaves `/var` locked after the reboot. The key is
-  sealed to a signed PCR policy, or resealed before each update, and a
-  recovery key is kept off the node. In-place upgrades depend on this.
+- **Disk encryption.** `/var` is encrypted with a key that only the node's
+  TPM has, so a disk taken out of the building is unreadable. This matters
+  most on-prem. The TPM gives the key out only under the Secure Boot
+  settings it was made with (PCR 7), so a new kernel doesn't lock `/var`,
+  but a change to the firmware's keys does, and that includes the revocation
+  list (dbx). An update of those has to store the key again first, which
+  isn't built yet. A [recovery key](../node/README.md#the-recovery-key) that
+  the site keeps offline opens the disk if the TPM is lost.
 - **Firmware updates** come after the milestones below. Until then the agent
   reports firmware versions on the Machine's status.
   - Redfish's `UpdateService` comes first, for BIOS and BMC.

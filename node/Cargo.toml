@@ -11,6 +11,7 @@ publish = false
 libc = "0.2"
 crucible-attest = { path = "crates/attest" }
 crucible-dm = { path = "crates/dm" }
+crucible-recovery = { path = "crates/recovery" }
 crucible-tpm = { path = "crates/tpm" }
 crucible-trust = { path = "crates/trust" }
 crucible-init-api = { path = "crates/init-api" }

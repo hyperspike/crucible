@@ -47,7 +47,8 @@ kernel; after that a change to the Rust code only relinks it.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
-- `test/var.py` — checks that nothing on `/var` can be read from the disk,
+- `test/var.py` — checks that the recovery key opens `/var` without the TPM,
+  that nothing on `/var` can be read from the disk otherwise,
   that a node opens it again after a reboot, and that it refuses one that's
   unencrypted, swapped, empty, in another machine, or opened under other
   Secure Boot keys.
@@ -108,11 +109,44 @@ didn't make decrypts to noise, and the node panics instead of starting.
   an empty disk, and one without a key refuses a disk that's in use. To start
   over on purpose, clear the TPM in the firmware's setup and empty the
   partition.
-- **There's no other way in yet.** Clearing the TPM, replacing the mainboard
-  or changing the firmware's Secure Boot keys loses `/var`. The first 16 MiB
-  are kept free for a LUKS2 header, which will hold a recovery key.
+- **A lost TPM key loses `/var`,** unless the node has a [recovery
+  key](#the-recovery-key). Clearing the TPM, replacing the mainboard and
+  changing the firmware's Secure Boot keys all do that.
 - **It isn't authenticated.** Someone with the disk can't read it or choose
   what it says, but can damage it or put back older blocks.
+
+### The recovery key
+
+A site can keep one key offline that opens the `/var` of all its nodes:
+
+```sh
+crucible recovery keygen --private-key-out recovery.key
+```
+
+It prints the public key. Put that in each machine config as `recoveryKey`,
+and take the private key offline. Each node then seals its disk's key to it at
+the next boot and says `the site's recovery key can open /var` on the console.
+A node that already has a `/var` gets one the same way, from a newer config.
+
+When a TPM or a mainboard is gone, attach the disk to another Linux machine:
+
+```sh
+sudo crucible recovery open --partition /dev/sdb4 --private-key recovery.key \
+  --disk-key-out /dev/shm/disk.key
+```
+
+It says which machine the disk is from, and prints the `cryptsetup` and
+`mount` commands that read it.
+
+- **The private key opens every one of those disks.** Use it on a machine you
+  trust, and not on the nodes' network.
+- **Changing `recoveryKey` doesn't change the disk's key.** Someone with the
+  old private key and an old copy of the record can still open the disk. If
+  the private key leaks, reinstall the nodes with an empty `/var`.
+- **It gets the data back, not the node.** A new TPM makes it another machine,
+  and that can't take over an existing `/var` yet.
+- **A node still unlocks itself at boot.** Requiring an offline key for that
+  isn't built yet.
 
 ## Installing
 
