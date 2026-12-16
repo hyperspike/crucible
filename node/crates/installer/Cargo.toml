@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 crucible-attest.workspace = true
+crucible-boot-key.workspace = true
 crucible-config.workspace = true
 crucible-net.workspace = true
 crucible-recovery.workspace = true

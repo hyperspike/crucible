@@ -54,6 +54,8 @@ kernel; after that a change to the Rust code only relinks it.
   Secure Boot keys.
 - `test/config.py` — checks that a node refuses a machine config that's
   unsigned, changed, older, for another machine or from another site.
+- `test/bootkey.py` — checks that a node set to need a key server opens `/var`
+  only with one, and that this can be turned off again.
 - `test/transfer.py` — checks that a node keeps its `/var` when it gets
   another TPM.
 - `test/attest.py` — checks that a node gets its join token from a server it
@@ -175,7 +177,41 @@ It says which machine the disk is from, and prints the `cryptsetup` and
 - **A node still unlocks itself at boot.** Requiring an offline key for that
   isn't built yet.
 
-#### A new TPM for the same node
+### Needing a key server
+
+A node opens `/var` by itself, and so does a stolen one. A site can have its
+nodes need a key from its network too ([the
+design](../docs/node-trust.md#a-key-from-the-network)). It takes a [recovery
+key](#the-recovery-key) and at least one
+[`crucible keyserver`](../docs/node-attestation.md#boot-keys), on a machine
+that isn't one of those nodes. In the machine config:
+
+```json
+"bootKey": {
+  "servers": [
+    {"url": "http://10.0.0.6:8081", "key": "<that server's public key>"},
+    {"url": "http://10.0.0.7:8081", "key": "<the other one's>"}
+  ]
+}
+```
+
+- **Turning it on.** At the next boot the node gives its key to each server.
+  Once one has it, the node says `from now on it takes a key server to open
+  /var`. It tries the others again at each boot until they have it too.
+- **Any one server is enough.** If none answers, the node waits and goes on
+  asking. The URLs need IP addresses, because the node has no DNS that early.
+- **Turning it off.** Set `"required": false` and keep the servers. Once the
+  node has started with that, `bootKey` can go. A node that still needs a
+  server refuses a config that names none.
+- **Replacing a server.** Add the new one beside the old one, wait until every
+  node says that it `has this node's boot key`, then remove the old one. A node
+  refuses a config if none of its servers has the key. One that lost its keys
+  needs a new server key too, so that the nodes see it as new.
+- **A reinstall** has to name a server that has the node's key. The installer
+  can't check that. If it names none, the node waits; install it again with a
+  higher serial and a server that does.
+
+### A new TPM for the same node
 
 After a mainboard is replaced or a TPM cleared, the machine has another ID,
 and its TPM has no key for the disk. To keep the node and its data:

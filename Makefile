@@ -160,6 +160,7 @@ node-test-install: node-image ## Install a blank VM over the network and boot it
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
 	$(NODE_TOOLS) python3 /node/test/install.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/transfer.py /image /keys
+	$(NODE_TOOLS) python3 /node/test/bootkey.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/attest.py /image /keys /image/crucible
 
 .PHONY: node-addons

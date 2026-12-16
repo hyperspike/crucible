@@ -67,13 +67,16 @@ from booting matters more (see [Revocation](#revocation)).
 
 ### A key from the network
 
-Not built. Optional, and off by default. A node that needs a key from the
-site's network to open `/var` stays shut when it's stolen, and still restarts
-without a person.
+Optional, and off by default. A node that needs a key from the site's network
+to open `/var` stays shut when it's stolen, and still restarts without a
+person. [`node/README.md`](../node/README.md#needing-a-key-server) says how to
+turn it on.
 
 **Two halves.** The TPM keeps the disk's key encrypted with a **boot key**
-that only the key server has. Neither is any use alone: the server never sees
-the disk's key. Because only that wrapping changes, a node can start or stop
+that the key servers have. Neither is any use alone: a server never sees the
+disk's key. The node makes the boot key and gives it to every server, so they
+never have to talk to each other, and any one of them is enough. It also
+keeps it on `/var`, where only someone who has opened the disk can read it. Because only that wrapping changes, a node can start or stop
 needing the server without encrypting `/var` again. Which of the two applies
 is recorded in the TPM with the key, so nobody can turn it off by editing the
 disk.
@@ -100,9 +103,9 @@ Here the server knows each machine, and refuses a stolen one once it's told.
 
 **Withdrawing a machine isn't instant.** The key server can't ask the cluster
 at boot, because the cluster may be waiting for it. It has a list of its own,
-which is synced from the `Machine`s while the cluster is up. The design of
-that has to say how old the list may get, and a person has to be able to
-remove a machine on the server itself when the cluster is down.
+in a file that a person can edit on the server. Keeping that in step with the
+cluster's `Machine`s isn't built yet, so for now a machine has to be withdrawn
+in both places.
 
 **The server has to know a release before the nodes run it.** It refuses a
 kernel it doesn't know, and firmware that logs something new, and then every
@@ -110,8 +113,9 @@ node that restarts stays shut. So an upgrade adds the release to the key
 server first, and a firmware update is tried on one node.
 
 **Boot keys need a backup.** Without them every node that uses one needs the
-recovery key. The server writes a new boot key to its disk before it sends
-it, and each server has all of them.
+recovery key, which is why a config that asks for one has to have a
+`recoveryKey` too. A server writes a boot key to its disk before it says that
+it has it, and the node starts to need it only after that.
 
 **When the server can't be reached** the node waits and goes on asking. It
 doesn't panic, reboot in a loop or fall back to opening without it. The

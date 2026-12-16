@@ -253,6 +253,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "crucible-attest",
+ "crucible-boot-key",
  "crucible-config",
  "crucible-init-api",
  "crucible-net",
@@ -261,6 +262,8 @@ dependencies = [
  "crucible-trust",
  "nix 0.32.0",
  "p256",
+ "serde",
+ "serde_json",
  "sha2 0.11.3",
  "x509-cert",
 ]
@@ -279,6 +282,15 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "ureq",
+]
+
+[[package]]
+name = "crucible-boot-key"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "crucible-tpm",
+ "sha2 0.11.3",
 ]
 
 [[package]]
@@ -315,6 +327,7 @@ name = "crucible-installer"
 version = "0.1.0"
 dependencies = [
  "crucible-attest",
+ "crucible-boot-key",
  "crucible-config",
  "crucible-net",
  "crucible-recovery",
@@ -379,6 +392,7 @@ name = "crucible-var"
 version = "0.1.0"
 dependencies = [
  "crucible-attest",
+ "crucible-boot-key",
  "crucible-config",
  "crucible-dm",
  "crucible-net",

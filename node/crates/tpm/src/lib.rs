@@ -33,6 +33,16 @@ pub const VAR_KEY: Index = Index { handle: 0x0180_c7b1, size: 64 };
 /// Whose machine configs this machine takes, and the last one it took.
 pub const SITE: Index = Index { handle: 0x0180_c7b2, size: 72 };
 
+/// The key of /var, encrypted with a boot key (crates/boot-key). It's there
+/// instead of VAR_KEY on a node that needs a key server.
+pub const WRAPPED_VAR_KEY: Index = Index { handle: 0x0180_c7b3, size: 100 };
+
+impl Index {
+    pub fn size(&self) -> u16 {
+        self.size
+    }
+}
+
 /// Bytes that are wiped when they're no longer needed.
 pub struct Secret(pub Vec<u8>);
 
@@ -61,6 +71,7 @@ const RS_PASSWORD: u32 = 0x4000_0009;
 const SESSION_POLICY: u8 = 1;
 const SESSION_TRIAL: u8 = 3;
 
+const NV_UNDEFINE_SPACE: u32 = 0x122;
 const NV_DEFINE_SPACE: u32 = 0x12a;
 const CREATE_PRIMARY: u32 = 0x131;
 const NV_WRITE: u32 = 0x137;
@@ -153,6 +164,14 @@ impl Tpm {
             Some(stored) if stored.0 == data.0 => Ok(()),
             _ => Err("the TPM didn't keep what was stored".into()),
         }
+    }
+
+    /// Deletes an index, if it's there.
+    pub fn delete(&mut self, index: Index) -> Result<()> {
+        if self.public(index)?.is_some() {
+            self.run(NV_UNDEFINE_SPACE, &[RH_OWNER, index.handle], &[RS_PASSWORD], &[])?;
+        }
+        if self.public(index)?.is_some() { Err("the TPM didn't delete an index".into()) } else { Ok(()) }
     }
 
     /// The public half of the endorsement key, a TPMT_PUBLIC. Its maker built

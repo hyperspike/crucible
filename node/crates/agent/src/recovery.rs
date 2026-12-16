@@ -7,9 +7,9 @@ use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use crucible_recovery::{OFFSET, SIZE, is_for, seal};
-use crucible_tpm::{Tpm, VAR_KEY};
+use crucible_tpm::Tpm;
 
-use crate::{Result, host};
+use crate::{Result, boot_key, host};
 
 /// What the record should be. /var is encrypted and the partition's start
 /// isn't, so a difference means that someone or something damaged that one.
@@ -22,7 +22,7 @@ pub fn keep(public: Option<&str>) -> Result<Option<&'static str>> {
     let Some(public) = public else { return remove(&partition, Path::new(COPY)) };
     let machine = crucible_trust::machine_id(&mut tpm)?;
     keep_on(&partition, Path::new(COPY), public, &machine, || {
-        let key = tpm.load(VAR_KEY)?.ok_or("the TPM has no key for /var")?;
+        let key = boot_key::disk_key(&mut tpm)?;
         seal(public, &machine, &key.0)
     })
 }
@@ -81,7 +81,7 @@ fn write(partition: &Path, record: &[u8]) -> Result<()> {
 }
 
 /// The partition under the /var that's open, whatever other disks there are.
-fn partition() -> Result<PathBuf> {
+pub fn partition() -> Result<PathBuf> {
     for device in fs::read_dir("/sys/block")? {
         let device = device?.path();
         if fs::read_to_string(device.join("dm/name")).is_ok_and(|name| name.trim() == "crucible-var") {

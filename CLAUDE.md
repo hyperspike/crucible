@@ -64,13 +64,17 @@ another cluster's cloud resources.
   the protocol with `node/crates/installer`.
 - `internal/attest/` — gives nodes their join token once their TPM has proved
   what they booted; `docs/node-attestation.md` is the protocol.
+- `internal/attest/` — the server's side of `docs/node-attestation.md`, for
+  `crucible netboot` (machines from a cluster or a directory) and `crucible
+  keyserver` (`KeyStore`: boot keys, on a machine apart from the nodes).
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them, `crates/var` what opens
   the encrypted `/var` with the TPM's key, `crates/trust` what checks a
   signed machine config (`pkg/machineconfig` signs it), `crates/attest` what
   gets a node its join token, `crates/recovery` what seals the disk's key to
-  the site's offline key (`internal/recovery` opens it), `crates/installer`
+  the site's offline key (`internal/recovery` opens it), `crates/boot-key` what
+  makes the TPM need a key server as well, `crates/installer`
   what installs a blank machine. `Dockerfile` builds the
   kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM,
   `test/kexec.py` tries to kexec past Secure Boot (with `crates/kexec-test`),

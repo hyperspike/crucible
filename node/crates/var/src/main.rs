@@ -5,8 +5,8 @@
 //! crucible-init runs it before anything on /var is read, and mounts the
 //! device whose path it prints. If it fails, the node doesn't start.
 //!
-//! A disk from another machine is the exception to all of this being local: its
-//! key comes from the site, for this machine's TPM (takeover.rs).
+//! Two things take more than the TPM, and then this goes online (online.rs): a
+//! disk from another machine, and a node that's set to need a key server.
 //!
 //! The disk's key is kept in the TPM (crates/tpm), not on the disk, and nothing
 //! the disk says is believed: the cipher and the layout are fixed here. So a
@@ -14,7 +14,7 @@
 //! mounting it fails. The start of the partition has a mark, and the key sealed
 //! to the site's recovery key (crates/recovery), which this never reads.
 
-mod takeover;
+mod online;
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -23,6 +23,7 @@ use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+use crucible_boot_key::{Held, copy, held};
 use crucible_dm::Access;
 use crucible_tpm::{Secret, Tpm, VAR_KEY, wipe};
 use nix::mount::{MsFlags, mount, umount};
@@ -66,9 +67,31 @@ fn main() -> ExitCode {
 fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
     let finished = is_finished(var)?;
     let mut tpm = Tpm::open()?;
-    let stored = tpm.load(VAR_KEY)?;
-    match (stored, finished) {
-        (Some(key), true) => {
+    match (held(&mut tpm)?, finished) {
+        (Held::Wrapped(wrapped), true) => {
+            let seed = read_seed(esp)?;
+            let copies = with_mounted(esp, "vfat", MsFlags::MS_RDONLY, copy::read)?;
+            let configs = seed.iter().map(|s| s.0.clone()).chain(copies.iter().cloned());
+            let (config, key) = online::unlock(&mut tpm, configs, &wrapped)?;
+            let device = map(var, &key)?;
+            log("opened /var with the TPM's key and a key server's");
+            if copies.len() != 2 || copies.iter().any(|c| *c != config) {
+                // Before the installer's is removed, which stays if this fails.
+                let written = with_mounted(esp, "vfat", MsFlags::empty(), |esp| {
+                    copy::write(esp, &config, |c| crucible_trust::verify(c, &mut tpm).is_ok())
+                });
+                if let Err(e) = written {
+                    log(&format!("couldn't copy the machine config, trying again at the next boot: {e}"));
+                    return Ok(device);
+                }
+            }
+            if let Err(e) = take_newer(&device, esp) {
+                log(&format!("couldn't take the machine config of a reinstall: {e}"));
+            }
+            Ok(device)
+        }
+        (Held::Wrapped(_), false) => Err("it's empty, but this machine's TPM has a key for another".into()),
+        (Held::Plain(key), true) => {
             let device = map(var, &key)?;
             log("opened /var with the TPM's key");
             // A node with a /var starts without this too.
@@ -78,9 +101,9 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
             Ok(device)
         }
         // The disk came from another machine, or this one has a new TPM.
-        (None, true) => {
+        (Held::Nothing, true) => {
             require_secure_boot()?;
-            let key = takeover::fetch(&mut tpm, read_seed(esp)?)?;
+            let key = online::take_over(&mut tpm, read_seed(esp)?)?;
             let device = map(var, &key)?;
             with_mounted(&device, "ext4", MsFlags::empty(), |_| Ok(()))
                 .map_err(|e| format!("the key that was transferred is for another disk: {e}"))?;
@@ -92,7 +115,7 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
             }
             Ok(device)
         }
-        (None, false) => {
+        (Held::Nothing, false) => {
             // Without it PCR 7 vouches for nothing, and the key would open
             // for any OS.
             require_secure_boot()?;
@@ -109,7 +132,7 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
         }
         // Either the power went after the key was stored, or someone put in
         // an empty disk. Only the first has a filesystem under the key.
-        (Some(key), false) => {
+        (Held::Plain(key), false) => {
             let device = map(var, &key)?;
             with_mounted(&device, "ext4", MsFlags::MS_RDONLY, |_| Ok(()))
                 .map_err(|_| "it's empty, but this machine's TPM has a key for another")?;

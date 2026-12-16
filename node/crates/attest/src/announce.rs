@@ -53,14 +53,14 @@ struct Announcement {
 pub fn announce(url: &str, tpm: &mut Tpm, facts: &Facts, log: impl Fn(&str)) -> Result<()> {
     let certificate = certificate(tpm, &log);
     let mut attester = Attester::new(tpm)?;
-    let begun = begin(&mut attester, certificate, url, "machines/begin")?;
+    let begun = begin(&mut attester, certificate, url, None, TIMEOUT)?;
     let facts = serde_json::to_vec(facts)?;
     let announcement = Announcement {
-        proof: STANDARD.encode(prove(&begun.secret, &transcript([&begun.begin, &begun.challenged, &facts]))?),
+        proof: STANDARD.encode(prove(&begun.secret, &transcript(&[&begun.begin, &begun.challenged, &facts]))?),
         session: begun.session,
         facts: STANDARD.encode(facts),
     };
-    post(url, "machines/finish", &serde_json::to_vec(&announcement)?)?;
+    post(url, "machines/finish", &serde_json::to_vec(&announcement)?, TIMEOUT)?;
     Ok(())
 }
 

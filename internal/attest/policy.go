@@ -2,6 +2,7 @@ package attest
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/sha256"
 	"crypto/x509"
@@ -36,6 +37,14 @@ type Policy struct {
 	// SubjectPublicKeyInfo.
 	Site []byte
 }
+
+// Policies knows what each node must have booted.
+type Policies interface {
+	For(ctx context.Context, machine Identity) (Policy, error)
+}
+
+// For implements Policies, with the same for every machine.
+func (p Policy) For(context.Context, Identity) (Policy, error) { return p, nil }
 
 func (p Policy) validate() error {
 	if p.Certificate == nil || len(p.Kernels) == 0 || len(p.Site) == 0 {

@@ -26,8 +26,9 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crucible_boot_key::{Held, held};
 use crucible_config::{Cidr, Interface, Machine, Network};
-use crucible_tpm::{Tpm, VAR_KEY};
+use crucible_tpm::Tpm;
 use dhcp::Lease;
 use disk::{Disk, Holds};
 use layout::{Contents, Target};
@@ -73,7 +74,8 @@ fn run() -> Result<()> {
     // announcements.
     let macs = crucible_net::bring_up()?.iter().map(mac).collect();
     let mut facts = crucible_attest::Facts::new(macs);
-    if tpm.load(VAR_KEY)?.is_none() {
+    let held = held(&mut tpm)?;
+    if matches!(held, Held::Nothing) {
         // A disk from another machine, or from this one before it got another
         // TPM. The site can give this TPM its key (docs/node-trust.md).
         facts.recovery_record = recovery_record().unwrap_or_else(|e| {
@@ -91,12 +93,18 @@ fn run() -> Result<()> {
     let json = crucible_trust::verify(&config, &mut tpm).map_err(|e| format!("refusing the machine config: {e}"))?;
     let machine = Machine::parse(&json).map_err(|e| format!("the machine config isn't valid: {e}"))?;
 
+    if matches!(held, Held::Wrapped(_)) && machine.boot_key.is_none() {
+        return Err(
+            "this node needs a key server to open its /var, and the machine config names none in bootKey".into()
+        );
+    }
+
     // Every disk has had the download's time to appear by now.
     let disks = disk::find()?;
     let disk = disk::pick(&disks, &machine.install_disk)?;
     // The node never makes a second /var, so don't give it a disk that has
     // none.
-    if disk.holds == Holds::Nothing && tpm.load(VAR_KEY)?.is_some() {
+    if disk.holds == Holds::Nothing && !matches!(held, Held::Nothing) {
         return Err("this machine's TPM has the key of a node's /var, but no disk has that node; to start over, \
                     clear the TPM in the firmware's setup"
             .into());

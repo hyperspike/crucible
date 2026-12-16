@@ -4,6 +4,7 @@
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
 //! The gRPC API comes later; see docs/self-managed.md.
 
+mod boot_key;
 mod ca;
 mod host;
 mod kubeadm;
@@ -41,22 +42,36 @@ fn main() {
         Err(e) => log(&format!("can't tell which machine this is: {e}")),
     }
     match config::adopt(Path::new(config::NEW), Path::new(config::PATH), |signed| {
-        crucible_trust::verify(signed, &mut Tpm::open()?).and_then(|json| Machine::parse(&json)).map(|_| ())
+        let mut tpm = Tpm::open()?;
+        let json = crucible_trust::verify(signed, &mut tpm)?;
+        boot_key::can_take(&mut tpm, signed, &Machine::parse(&json)?)
     }) {
         Ok(true) => log("took a newer machine config"),
         Ok(false) => {}
         Err(e) => log(&format!("refusing the newer machine config: {e}")),
     }
+    // Before the TPM is told of the config: after that it refuses the copy of
+    // the last one, and a node that needs a key server couldn't open /var.
+    retry("copy the machine config to where it can be read before /var", boot_key::copy_config);
     let machine = load();
     // /var is open either way, so a node without it still starts.
-    match recovery::keep(machine.recovery_key.as_deref()) {
-        Ok(Some(done)) => log(done),
-        Ok(None) => {}
-        Err(e) => log(&format!("the recovery key may not open /var, trying again at the next boot: {e}")),
-    }
+    let recoverable = match recovery::keep(machine.recovery_key.as_deref()) {
+        Ok(done) => {
+            done.iter().for_each(|done| log(done));
+            machine.recovery_key.is_some()
+        }
+        Err(e) => {
+            log(&format!("the recovery key may not open /var, trying again at the next boot: {e}"));
+            false
+        }
+    };
     if !Path::new(host::CONFIGURED).exists() {
         retry("configure the network", || crucible_net::configure(&machine.network));
         retry("prepare the host", || host::prepare(&machine));
+        // It attests, so it has to come before that's closed.
+        if let Err(e) = boot_key::keep(&machine, recoverable) {
+            log(&format!("the boot key isn't what the machine config asks for, trying again at the next boot: {e}"));
+        }
         // The rest of the node starts after this, pods included.
         if kubeadm::is_done() || machine.secrets.is_none() {
             retry("give up attesting", || crucible_trust::close(&mut Tpm::open()?));
