@@ -39,8 +39,10 @@ type machine struct {
 	ak       *ecdsa.PrivateKey
 	ekPublic tpm2.TPMTPublic
 	akPublic tpm2.TPMTPublic
-	log      []byte
-	pcrs     [][]byte
+	// From the TPM's maker, if it has one.
+	certificate []byte
+	log         []byte
+	pcrs        [][]byte
 }
 
 func newMachine(g Gomega) *machine {
@@ -228,7 +230,7 @@ func newWorld(t *testing.T, g Gomega) *world {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	g.Expect(err).NotTo(HaveOccurred())
 	policy := Policy{Certificate: w.ours, Kernels: [][32]byte{{1}, kernel}, Site: w.site}
-	w.server, err = New(w.secrets, key, policy, slog.New(slog.DiscardHandler))
+	w.server, err = New(w.secrets, key, policy, nil, slog.New(slog.DiscardHandler))
 	g.Expect(err).NotTo(HaveOccurred())
 	w.server.now = func() time.Time { return w.clock }
 	g.Expect(os.WriteFile(w.file(), []byte(`{"joinToken":"abcdef.0123456789abcdef"}`), 0o600)).To(Succeed())
@@ -284,7 +286,8 @@ func must(g Gomega, v any) []byte {
 
 func (w *world) beginBody(g Gomega) []byte {
 	return must(g, beginRequest{
-		EndorsementKey: tpm2.Marshal(w.ekPublic), AttestationKey: tpm2.Marshal(w.akPublic),
+		EndorsementKey: tpm2.Marshal(w.ekPublic), EndorsementCertificate: w.certificate,
+		AttestationKey: tpm2.Marshal(w.akPublic),
 	})
 }
 
@@ -486,7 +489,7 @@ func TestASessionEnds(t *testing.T) {
 	g.Expect(w.attest(g, func(r *finishRequest) {
 		g.Expect(os.Remove(w.file())).To(Succeed())
 	})).To(BeNil(), "no longer accepted")
-	_, err := w.secrets.Secrets(context.Background(), "../"+w.id())
+	_, err := w.secrets.Secrets(context.Background(), Identity{ID: "../" + w.id()})
 	g.Expect(err).To(MatchError(ErrNotAccepted))
 }
 

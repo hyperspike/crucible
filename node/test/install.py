@@ -22,7 +22,8 @@ import threading
 import time
 from pathlib import Path
 
-from vm import PANIC, VM, Site, firmware_variables, machine_id
+from attest import CrucibleServer
+from vm import PANIC, VM, Site, certify_tpm, firmware_variables, machine_id
 
 MIB = 1 << 20
 MAC = "52:54:00:09:00:01"
@@ -106,6 +107,7 @@ class Machine:
             # Only HTTP Boot is served, and waiting for PXE takes minutes.
             "-fw_cfg", "name=opt/org.tianocore/IPv4PXESupport,string=n",
             "-fw_cfg", "name=opt/org.tianocore/IPv6PXESupport,string=n",
+            "-smbios", "type=1,serial=S1",
             "-drive", f"if=none,id=data,format=raw,file={self.data}",
             "-device", "virtio-blk-pci,drive=data,serial=DATA",
         ])
@@ -206,8 +208,21 @@ def main():
         with BootServer(program, bad, machines):
             machine.run("refuses an altered root", True, refuses("the root isn't the one"))
         assert digest(machine.disk) == before, "a root that was refused changed the disk"
+        served.unlink()
+
+        # It's how the site learns of a machine: its TPM proves its ID, and its
+        # maker that it's a TPM.
+        makers = work / "makers"
+        certify_tpm(work / "tpm", makers)
+        server = CrucibleServer(program, image, keys, ours, "br0", BOOT, 80, makers)
+        machine.run("announces a machine that has no config", True, refuses(f"machines/{machine.id}.json"))
+        said = [l for l in server.log.read_text().splitlines() if "a machine announced itself" in l]
+        for fact in (machine.id, "certificate=Verified", 'issuer="CN=a TPM maker"', "serial=S1", MAC):
+            assert said and fact in said[-1], f"no {fact} in {server.log.read_text()}"
+        server.stop()
 
         with BootServer(program, image, machines):
+            served.write_text(first)
             machine.run("installs a blank machine", True, installs)
             # Other programs than the installer's own have to agree.
             problems = subprocess.run(["sgdisk", "--verify", machine.disk], check=True, capture_output=True, text=True)

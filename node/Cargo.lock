@@ -242,6 +242,7 @@ dependencies = [
  "base64",
  "crucible-tpm",
  "hkdf",
+ "hmac",
  "p256",
  "serde",
  "serde_json",
@@ -282,6 +283,7 @@ version = "0.1.0"
 name = "crucible-installer"
 version = "0.1.0"
 dependencies = [
+ "crucible-attest",
  "crucible-config",
  "crucible-net",
  "crucible-tpm",

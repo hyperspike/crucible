@@ -8,7 +8,7 @@
 - [Bootstrapping a workload cluster](workload-bootstrap.md): a `Seed` on the
   hub, a seed in the workload account, argocd-agent from then on.
 - [Resources](resources.md): `ProviderConfig`, `Network`, `Cluster`,
-  `NodePool`, `Identity` and `Seed`.
+  `NodePool`, `Identity`, `Seed` and `Machine`.
 - [AWS](aws.md): what crucible creates on AWS, running EKS without add-ons
   (the seed installs Cilium, CoreDNS and the Pod Identity agent),
   `crucible account init`, and Karpenter.

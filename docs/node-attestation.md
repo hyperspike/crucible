@@ -63,7 +63,8 @@ structures are as the TPM marshals them.
 The server:
 
 1. looks up the machine ID, which is the SHA-256 of `endorsementKey`, and
-   answers 403 if it isn't an accepted machine;
+   answers 403 if it isn't an accepted machine, or if its certificate isn't
+   good enough for how it was accepted;
 2. checks the EK has exactly the template's attributes, policy and
    algorithms;
 3. checks the AK is an ECC P-256 key with ECDSA and SHA-256, whose attributes
@@ -134,13 +135,37 @@ second request's body, byte for byte as sent:
 Inside is JSON: `{"joinToken": "abcdef.0123456789abcdef"}`. The node refuses
 fields it doesn't know.
 
+## Announcing a machine
+
+A blank machine isn't a node yet, and may be one the site has never seen. Its
+installer announces it, so that someone can accept it:
+
+1. `POST /v1/machines/begin` is the same request and answer as
+   `/v1/attest/begin`, for any machine.
+2. `POST /v1/machines/finish` has:
+
+| Field | What it is |
+| --- | --- |
+| `session` | From the first answer. It's no good for `/v1/attest/finish` |
+| `facts` | JSON, in base64: `manufacturer`, `model`, `serial` and `macs` |
+| `proof` | HMAC-SHA256, with the session secret as key, over `"crucible machine v1 announce\n" \|\| T` |
+
+`T` is as above, over the first request's body, its answer's body, and the
+decoded `facts`. The proof shows that the machine with this TPM sent them. It
+doesn't show that they're true: only the TPM's certificate is checked. The
+answer is `{}`.
+
+The certificate has to be for the endorsement key, have the usage
+`tcg-kp-EKCertificate`, and lead to a root in `--tpm-makers`. It counts even
+if it has run out since it was issued, because the key is in the TPM for good.
+
 ## What it doesn't do
 
-- **It doesn't accept machines.** Who decides that a machine ID belongs to the
-  site, and how, is the `Machine` kind's job. A manufacturer's certificate
-  shows that a TPM is real, not that it's yours.
-  But it's needed too: a key made in software passes everything here, so
-  whoever accepts a machine ID has to check the certificate or the machine.
+- **It doesn't accept machines.** A person does, on the
+  [`Machine`](resources.md#machine). A key made in software passes everything
+  here, so unless they say otherwise the server also wants a certificate from
+  a TPM maker the site trusts. That shows that a TPM is real, not that it's
+  yours.
 - **It doesn't prove what runs now**, only what the firmware started. After a
   kexec the quote still describes the first kernel, until `crucible-init`
   measures the next one.

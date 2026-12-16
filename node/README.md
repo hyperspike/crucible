@@ -61,9 +61,10 @@ kernel; after that a change to the Rust code only relinks it.
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test
   kernel, and never in the image.
-- `test/install.py` — checks that a blank machine becomes a node over the
-  network, that a reinstall keeps `/var` and takes a newer config, and that an
-  altered root, another site's config or a planted one changes nothing.
+- `test/install.py` — checks that a machine nobody knows announces itself, that
+  a blank machine becomes a node over the network, that a reinstall keeps
+  `/var` and takes a newer config, and that an altered root, another site's
+  config or a planted one changes nothing.
 - `test/cluster.py` — checks that three VMs form a cluster, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
@@ -125,13 +126,23 @@ sudo crucible netboot --interface eth0 --images dist/node --machines machines/
 ```
 
 `machines/` has each machine's signed [config](#the-machine-config), named
-`<machine ID>.json`. A machine you don't know yet asks for one that isn't
-there, and the server logs its ID. `installDisk` in the config says which disk
+`<machine ID>.json`. `installDisk` in the config says which disk
 to use. Every field is optional:
 
 ```json
 {"installDisk": {"minSize": 400000000000, "model": "SAMSUNG*", "serial": "S4EVNX0"}}
 ```
+
+A machine you don't know yet announces itself with its ID, serial number and
+MAC addresses, if the server gives nodes their secrets. That takes a few more
+flags:
+
+| Flag | What it is |
+| --- | --- |
+| `--secrets-key`, `--site-key`, `--kernel-certificate` | What the server signs with, and what it expects of a node |
+| `--namespace` | The namespace of the cluster's [`Machine`s](../docs/resources.md#machine). The machine appears there, and once you accept it, it gets a join token |
+| `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. The server logs the ones that announce themselves |
+| `--tpm-makers` | The TPM makers' certificates, to tell a TPM from a program that pretends to be one |
 
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release
@@ -148,12 +159,10 @@ If it fails, it says why on the console, reboots and tries again.
 
 A machine whose TPM has the key of a `/var` that isn't there is refused.
 
-**Don't serve secrets with it yet.** Configs are signed but not encrypted, and
-anyone who knows a machine's ID can fetch its config, which still holds a
-token. A machine that has no site yet also takes the first config signed by
-anyone. Attestation closes the first
-([design](../docs/self-managed.md#machine-identity)). There is also no
-fallback for firmware without HTTP Boot.
+**Keep secrets out of the configs.** They are signed but not encrypted, and
+anyone who knows a machine's ID can fetch its config. Let nodes
+[attest](../docs/node-attestation.md) for their join token instead. There is no
+fallback yet for firmware without HTTP Boot.
 
 ## The image
 

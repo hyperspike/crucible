@@ -300,7 +300,9 @@ what decides who gets secrets.
 - The machine config, including the bootstrap token, is only handed to an
   accepted machine that has just attested. It is never in the boot image.
 
-That needs a new kind for the inventory:
+The [`Machine`](resources.md#machine) kind is the inventory. A person accepting
+a machine, the TPM's certificate and the facts are built; the pool, the BMC and
+the policy aren't. This is what it will become:
 
 ```yaml
 kind: Machine

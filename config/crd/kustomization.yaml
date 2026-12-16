@@ -8,6 +8,7 @@ resources:
 - bases/crucible.hyperspike.io_nodepools.yaml
 - bases/crucible.hyperspike.io_identities.yaml
 - bases/crucible.hyperspike.io_seeds.yaml
+- bases/crucible.hyperspike.io_machines.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

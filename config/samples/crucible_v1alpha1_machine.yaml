@@ -1,0 +1,7 @@
+# The boot server makes these. To accept a machine, set accepted on its own.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Machine
+metadata:
+  name: 0000000000000000000000000000000000000000000000000000000000000001
+spec:
+  accepted: true

@@ -67,3 +67,33 @@ On a hub only. Asks the hub to bootstrap one workload cluster; see
 certificate expires (`notAfter`) and how many times it has been renewed; the
 annotation `crucible.hyperspike.io/renew-agent`, set to a new value, renews
 it now. See [Renewing the agent's certificate](workload-bootstrap.md#renewing-the-agents-certificate).
+
+## Machine
+
+On a bare metal cluster only. A `Machine` is a machine at the cluster's site,
+named after its ID: the SHA-256 of its TPM's endorsement key. The boot server,
+`crucible netboot --namespace <namespace>`, makes one for each machine that
+boots the installer. The machine gets nothing until someone accepts it:
+
+```sh
+kubectl get machines    # compare the serial number with the machine's
+kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `spec.accepted` | The machine is the site's. Once it has [attested](node-attestation.md), it gets a join token of its own, which is good for an hour. |
+| `spec.acceptWithoutCertificate` | Also accept a TPM whose certificate isn't `Verified`. A program can then pass for the machine, so set it only if you got the ID from the machine itself. Most virtual machines need it. |
+| `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
+| `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |
+| `status.lastAnnounced`, `lastAttested` | When it last booted the installer, and last got a token |
+
+Deleting a Machine, or no longer accepting it, keeps it from getting another
+token. It doesn't remove a node that has already joined.
+
+Anyone on the machines' network can announce a machine, so the boot server
+stops making new ones while a thousand wait to be accepted.
+
+The boot server needs to `get`, `list` and `create` Machines and `patch` their
+`status` in that namespace, and to `create` and `delete` Secrets in
+`kube-system`.
