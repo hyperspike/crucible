@@ -7,6 +7,7 @@ Runs in the tools container (`make node-test`). One machine boots for the
 first time, and again. Every attack then starts from a copy of it.
 """
 
+import json
 import shutil
 import subprocess
 import sys
@@ -14,14 +15,14 @@ import tempfile
 import time
 from pathlib import Path
 
-from vm import PANIC, VM, firmware_variables, make_disk
+from vm import PANIC, VM, Site, firmware_variables, machine_id, make_disk
 
 MIB = 1 << 20
 VAR = (1 + 256 + 1024 + 16) * MIB  # where disk.sh puts it
 VAR_SIZE = 512 * MIB
 HEADER = 16 * MIB  # as in crates/var
-# Not a valid machine config, so the agent quotes it: it has been read.
-SECRET = "nobody-may-read-this-from-the-disk"
+# Not a hostname a node can have, so the agent stops there, and says so.
+HOSTNAME = "not_a_hostname"
 READ = r"crucible-agent: /var/lib/crucible/machine.json isn't valid"
 
 
@@ -153,17 +154,20 @@ def main():
         machine = Machine(Path(tmp) / "machine")
         machine.work.mkdir()
         config = machine.work / "config"
-        config.write_text(SECRET)
+        payload = {"hostname": HOSTNAME, "network": {"interfaces": []}, "kubeadm": {"action": "Join", "config": ""}}
+        config.write_text(Site(machine.work / "site").sign(machine_id(machine.work / "tpm"), 1, payload))
+        # What's on the disk is the signed envelope, in base64.
+        signature = json.loads(config.read_text())["signatures"][0]["sig"]
         make_disk(image, "kernel.signed.efi", machine.disk, VAR_SIZE // MIB, config)
         firmware_variables(keys, machine.variables)
-        assert contains(machine.disk, SECRET), "the test can't find what it looks for"
+        assert contains(machine.disk, signature), "the test can't find what it looks for"
 
         case("first boot", lambda: machine.boot(starts("crucible-var: made /var")))
         if failed:
             sys.exit(1)
 
         def encrypted():
-            assert not contains(machine.disk, SECRET), "the machine config can be read from the disk"
+            assert not contains(machine.disk, signature), "the machine config can be read from the disk"
         case("nothing on the disk is readable", encrypted)
         case("second boot", lambda: machine.boot(starts("crucible-var: opened /var")))
         for attack in (unencrypted, swapped, emptied, stolen, other_firmware_keys, no_tpm, interrupted):

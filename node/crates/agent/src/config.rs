@@ -1,7 +1,8 @@
 //! The machine config: the one document that describes a node.
 //!
-//! The installer writes it to /var, so it survives upgrades. It holds a
-//! bootstrap token and may hold the cluster CA's key, so only root reads it.
+//! The installer leaves it on the node, signed by the site (crates/trust), and
+//! /var keeps it, so it survives upgrades. It holds a bootstrap token and may
+//! hold the cluster CA's key, so only root reads it.
 
 use std::net::IpAddr;
 

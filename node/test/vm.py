@@ -1,11 +1,14 @@
 """UEFI VMs that run a node image, for the tests beside this file."""
 
+import base64
+import hashlib
 import json
 import os
 import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -102,6 +105,50 @@ class VM:
         self.wait(r"crucible-init: going down")
         assert self.process.wait(TIMEOUT) == 0, "QEMU failed"
         assert "/var unmounted" in self.output(), "/var wasn't unmounted"
+
+
+def machine_id(state):
+    """Makes a machine's software TPM in the directory, and returns what the
+    node will call the machine. tpm2-tools works it out, not our own code."""
+    state.mkdir(exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}", "--server",
+                                "type=tcp,port=2321", "--ctrl", "type=tcp,port=2322", "--flags",
+                                "not-need-init,startup-clear"])
+        try:
+            for attempt in range(50):
+                done = subprocess.run(["tpm2_createek", "-T", "swtpm:host=127.0.0.1,port=2321", "-G", "ecc",
+                                       "-c", f"{tmp}/context", "-u", f"{tmp}/public"], capture_output=True, text=True)
+                if done.returncode == 0:
+                    break
+                time.sleep(0.1)
+            assert done.returncode == 0, done.stderr
+            # A TPM2B_PUBLIC: two bytes of length, then what the name covers.
+            return hashlib.sha256(Path(f"{tmp}/public").read_bytes()[2:]).hexdigest()
+        finally:
+            tpm.kill()
+            tpm.wait()
+
+
+class Site:
+    """A site's key, which signs machine configs as pkg/machineconfig does."""
+
+    TYPE = "application/vnd.crucible.machine-config.v1+json"
+
+    def __init__(self, path):
+        self.key = path
+        subprocess.run(["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", path], check=True)
+        self.public = subprocess.run(["openssl", "ec", "-in", path, "-pubout", "-outform", "DER"], check=True,
+                                     capture_output=True).stdout
+
+    def sign(self, machine, serial, config):
+        payload = json.dumps({"machine": machine, "serial": serial, "config": config}).encode()
+        signed = f"DSSEv1 {len(self.TYPE)} {self.TYPE} {len(payload)} ".encode() + payload
+        sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", self.key], input=signed, check=True,
+                             capture_output=True).stdout
+        b64 = lambda b: base64.b64encode(b).decode()
+        return json.dumps({"payloadType": self.TYPE, "payload": b64(payload),
+                           "signatures": [{"keyid": b64(self.public), "sig": b64(sig)}]})
 
 
 def firmware_variables(keys, path, *others):

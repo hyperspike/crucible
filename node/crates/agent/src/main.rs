@@ -18,6 +18,7 @@ use std::time::Duration;
 
 use config::Machine;
 use crucible_init_api::{SOCKET, ServiceStatus, status};
+use crucible_tpm::Tpm;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -28,6 +29,11 @@ fn main() {
     wait("devices", || services().is_ok_and(|s| s.iter().any(|s| s.name == "udev-trigger" && s.state == "done")));
     log(&format!("devices are ready: {} disks by partition", partitions()));
 
+    // What a machine config has to name.
+    match Tpm::open().and_then(|mut tpm| crucible_trust::machine_id(&mut tpm)) {
+        Ok(id) => log(&format!("this is machine {id}")),
+        Err(e) => log(&format!("can't tell which machine this is: {e}")),
+    }
     let machine = load();
     if !Path::new(host::CONFIGURED).exists() {
         retry("configure the network", || network::configure(&machine.network));
@@ -48,10 +54,15 @@ fn main() {
 fn load() -> Machine {
     let mut last = String::new();
     loop {
-        let problem = match fs::read_to_string(config::PATH) {
-            Ok(json) => match Machine::parse(&json) {
+        let problem = match fs::read(config::PATH) {
+            // Checked at every boot, not only when it's installed.
+            Ok(signed) => match Tpm::open()
+                .and_then(|mut tpm| crucible_trust::accept(&signed, &mut tpm))
+                .map_err(|e| format!("refusing {}: {e}", config::PATH))
+                .and_then(|json| Machine::parse(&json).map_err(|e| format!("{} isn't valid: {e}", config::PATH)))
+            {
                 Ok(machine) => return machine,
-                Err(e) => format!("{} isn't valid: {e}", config::PATH),
+                Err(e) => e,
             },
             Err(e) if e.kind() == ErrorKind::NotFound => format!("no machine config at {}", config::PATH),
             Err(e) => format!("{}: {e}", config::PATH),

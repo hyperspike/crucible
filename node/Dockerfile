@@ -194,7 +194,7 @@ COPY --from=kernel /out/ /
 FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
         dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
-        qemu-system-x86 sbsigntool swtpm \
+        qemu-system-x86 sbsigntool swtpm tpm2-tools \
     && rm -rf /var/lib/apt/lists/*
 # For the cluster test.
 ARG TARGETARCH KUBERNETES_VERSION=1.37.4

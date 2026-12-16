@@ -5,13 +5,11 @@
 //! crucible-init runs it before anything on /var is read, and mounts the
 //! device whose path it prints. If it fails, the node doesn't start.
 //!
-//! The disk's key is kept in the TPM (tpm.rs), not on the disk, and nothing
+//! The disk's key is kept in the TPM (crates/tpm), not on the disk, and nothing
 //! the disk says is believed: the cipher and the layout are fixed here. So a
 //! /var that was swapped, edited or never encrypted decrypts to noise, and
 //! mounting it fails. The start of the partition is left free for a LUKS2
 //! header, which would give people another way to open it.
-
-mod tpm;
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -21,11 +19,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use crucible_dm::Access;
+use crucible_tpm::{Secret, Tpm, VAR_KEY, wipe};
 use nix::mount::{MsFlags, mount, umount};
-use tpm::{KEY, Stored, Tpm};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+/// The two halves of an AES-256 XTS key.
+const KEY: usize = 64;
 /// Space before the encrypted data, the size of a LUKS2 header.
 const HEADER: u64 = 16 << 20;
 const SECTOR: u64 = 512;
@@ -35,23 +35,6 @@ const MARK: &[u8] = b"crucible-var 1\n";
 /// and where it ends up.
 const SEED: &str = "crucible/machine.json";
 const CONFIG: &str = "lib/crucible/machine.json";
-
-/// Bytes that are wiped when they're no longer needed.
-pub struct Secret<const N: usize>([u8; N]);
-
-impl<const N: usize> Drop for Secret<N> {
-    fn drop(&mut self) {
-        wipe(&mut self.0);
-    }
-}
-
-fn wipe(bytes: &mut [u8]) {
-    for b in bytes {
-        // SAFETY: b is a valid reference; volatile, so it isn't optimized
-        // away as a write nobody reads.
-        unsafe { std::ptr::write_volatile(b, 0) };
-    }
-}
 
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
@@ -74,32 +57,32 @@ fn main() -> ExitCode {
 fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
     let finished = is_finished(var)?;
     let mut tpm = Tpm::open()?;
-    let stored = tpm.load()?;
+    let stored = tpm.load(VAR_KEY)?;
     match (stored, finished) {
-        (Stored::Key(key), true) => {
+        (Some(key), true) => {
             let device = map(var, &key)?;
             log("opened /var with the TPM's key");
             Ok(device)
         }
-        (Stored::Nothing, true) => Err("it's encrypted, and this machine's TPM has no key for it".into()),
-        (Stored::Nothing, false) => {
+        (None, true) => Err("it's encrypted, and this machine's TPM has no key for it".into()),
+        (None, false) => {
             // Without it PCR 7 vouches for nothing, and the key would open
             // for any OS.
             require_secure_boot()?;
-            let mut key = Secret([0; KEY]);
+            let mut key = Secret(vec![0; KEY]);
             File::open("/dev/urandom")?.read_exact(&mut key.0)?;
             let device = map(var, &key)?;
             make(&device, esp)?;
             // Only once /var is complete: a machine that has a key never
             // formats a disk again.
-            tpm.store(&key)?;
+            tpm.store(VAR_KEY, &key)?;
             finish(var, esp)?;
             log("made /var, encrypted with a new key in the TPM");
             Ok(device)
         }
         // Either the power went after the key was stored, or someone put in
         // an empty disk. Only the first has a filesystem under the key.
-        (Stored::Key(key), false) => {
+        (Some(key), false) => {
             let device = map(var, &key)?;
             with_mounted(&device, "ext4", MsFlags::MS_RDONLY, |_| Ok(()))
                 .map_err(|_| "it's empty, but this machine's TPM has a key for another")?;
@@ -126,7 +109,7 @@ fn is_finished(var: &Path) -> Result<bool> {
 }
 
 /// Maps the encrypted part of the partition.
-fn map(var: &Path, key: &Secret<KEY>) -> Result<PathBuf> {
+fn map(var: &Path, key: &Secret) -> Result<PathBuf> {
     let mut f = File::open(var)?;
     let sectors = f.seek(SeekFrom::End(0))? / SECTOR;
     let offset = HEADER / SECTOR;
@@ -140,11 +123,11 @@ fn map(var: &Path, key: &Secret<KEY>) -> Result<PathBuf> {
 
 /// The same cipher and layout as LUKS2's defaults, so a LUKS2 header over the
 /// same key describes the same data.
-fn table(var: &Path, offset: u64, key: &Secret<KEY>) -> String {
+fn table(var: &Path, offset: u64, key: &Secret) -> String {
     // Big enough from the start: growing would leave copies of the key.
     let mut table = String::with_capacity(512);
     table.push_str("aes-xts-plain64 ");
-    for b in key.0 {
+    for b in &key.0 {
         let _ = write!(table, "{b:02x}");
     }
     let _ = write!(table, " 0 {} {offset}", var.display());
@@ -257,7 +240,7 @@ mod tests {
 
     #[test]
     fn the_table_has_the_key_and_the_offset() {
-        let table = table(Path::new("/dev/vda4"), 32768, &Secret([0xab; KEY]));
+        let table = table(Path::new("/dev/vda4"), 32768, &Secret(vec![0xab; KEY]));
         assert_eq!(table, format!("aes-xts-plain64 {} 0 /dev/vda4 32768", "ab".repeat(KEY)));
         assert!(table.len() < 512);
     }

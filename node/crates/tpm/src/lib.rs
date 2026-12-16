@@ -1,22 +1,50 @@
-//! The few TPM 2.0 commands that keep one key in the TPM, spoken straight to
-//! the kernel's resource manager. Numbers and layouts are from the TCG's
-//! "TPM 2.0 Library", parts 2 and 3.
+//! The few TPM 2.0 commands a node uses, spoken straight to the kernel's
+//! resource manager. Numbers and layouts are from the TCG's "TPM 2.0
+//! Library", parts 2 and 3.
 //!
-//! The key is in an NV index that can be read and written only while PCR 7
-//! has the value it had when the index was made. PCR 7 records the firmware's
-//! Secure Boot settings and the certificate that verified the kernel.
+//! What a node keeps in its TPM is in NV indices that can be read and written
+//! only while PCR 7 has the value it had when the index was made. PCR 7
+//! records the firmware's Secure Boot settings and the certificate that
+//! verified the kernel.
 
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
 
-use crate::{Result, Secret};
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const DEVICE: &str = "/dev/tpmrm0";
-/// In the range the TPM's owner hands out. Anything else on a node that uses
-/// the TPM has to stay clear of it.
-const INDEX: u32 = 0x0180_c7b1;
-pub const KEY: usize = 64;
+
+/// Somewhere to keep a few bytes in the TPM. The handles are in the range the
+/// TPM's owner hands out; anything else on a node that uses the TPM has to
+/// stay clear of them.
+#[derive(Clone, Copy)]
+pub struct Index {
+    handle: u32,
+    size: u16,
+}
+
+/// The key of /var.
+pub const VAR_KEY: Index = Index { handle: 0x0180_c7b1, size: 64 };
+/// Whose machine configs this machine takes, and the last one it took.
+pub const SITE: Index = Index { handle: 0x0180_c7b2, size: 72 };
+
+/// Bytes that are wiped when they're no longer needed.
+pub struct Secret(pub Vec<u8>);
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes {
+        // SAFETY: b is a valid reference; volatile, so it isn't optimized
+        // away as a write nobody reads.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
 
 const NO_SESSIONS: u16 = 0x8001;
 const SESSIONS: u16 = 0x8002;
@@ -24,11 +52,13 @@ const SHA256: u16 = 0x000b;
 const ALG_NULL: u16 = 0x0010;
 const RH_OWNER: u32 = 0x4000_0001;
 const RH_NULL: u32 = 0x4000_0007;
+const RH_ENDORSEMENT: u32 = 0x4000_000b;
 const RS_PASSWORD: u32 = 0x4000_0009;
 const SESSION_POLICY: u8 = 1;
 const SESSION_TRIAL: u8 = 3;
 
 const NV_DEFINE_SPACE: u32 = 0x12a;
+const CREATE_PRIMARY: u32 = 0x131;
 const NV_WRITE: u32 = 0x137;
 const NV_READ: u32 = 0x14e;
 const FLUSH_CONTEXT: u32 = 0x165;
@@ -53,12 +83,6 @@ const ATTRIBUTES: u32 = POLICYWRITE | POLICYREAD | NO_DA;
 /// PCR 7 of the SHA-256 bank, as a TPML_PCR_SELECTION.
 const PCR_7: [u8; 10] = [0, 0, 0, 1, 0, 0x0b, 3, 0x80, 0, 0];
 
-pub enum Stored {
-    Key(Secret<KEY>),
-    /// Nothing was ever stored, or storing it was interrupted.
-    Nothing,
-}
-
 pub struct Tpm {
     device: File,
 }
@@ -76,50 +100,79 @@ impl Tpm {
         Err("this machine has no TPM 2.0, which a node needs for its disk's key".into())
     }
 
-    /// Reads the key, after checking that only this firmware state could have
-    /// stored it.
-    pub fn load(&mut self) -> Result<Stored> {
-        let Some(public) = self.public()? else { return Ok(Stored::Nothing) };
-        public.check(&self.policy_digest()?)?;
+    /// Reads an index, after checking that only this firmware state could have
+    /// written it. None means nothing was ever written, or not completely.
+    pub fn load(&mut self, index: Index) -> Result<Option<Secret>> {
+        let Some(public) = self.public(index)? else { return Ok(None) };
+        public.check(index, &self.policy_digest()?)?;
         if public.attributes & WRITTEN == 0 {
-            return Ok(Stored::Nothing);
+            return Ok(None);
         }
         let session = self.policy_session(SESSION_POLICY)?;
         let mut args = Vec::new();
-        args.extend((KEY as u16).to_be_bytes());
+        args.extend(index.size.to_be_bytes());
         args.extend(0u16.to_be_bytes());
-        let reply = self.run(NV_READ, &[INDEX, INDEX], Some(session), &args)?;
+        let reply = self.run(NV_READ, &[index.handle, index.handle], Some(session), &args)?;
         let mut reply = Reply(&reply.0);
         reply.take(4)?; // the size of the parameters
-        Ok(Stored::Key(Secret(reply.sized()?.try_into()?)))
+        let data = reply.sized()?;
+        if data.len() != index.size.into() {
+            return Err("the TPM returned less than was stored".into());
+        }
+        Ok(Some(Secret(data.to_vec())))
     }
 
-    /// Stores a key where none is.
-    pub fn store(&mut self, key: &Secret<KEY>) -> Result<()> {
+    /// Writes an index, and makes it first if it isn't there.
+    pub fn store(&mut self, index: Index, data: &Secret) -> Result<()> {
+        if data.0.len() != index.size.into() {
+            return Err("that doesn't fit its place in the TPM".into());
+        }
         let policy = self.policy_digest()?;
-        if self.public()?.is_none() {
-            let public = Public { attributes: ATTRIBUTES, policy, size: KEY as u16 }.encode();
-            let mut args = vec![0, 0]; // no password
-            args.extend((public.len() as u16).to_be_bytes());
-            args.extend(public);
-            self.run(NV_DEFINE_SPACE, &[RH_OWNER], Some(RS_PASSWORD), &args)?;
+        match self.public(index)? {
+            Some(public) => public.check(index, &policy)?,
+            None => {
+                let public = Public { handle: index.handle, attributes: ATTRIBUTES, policy, size: index.size }.encode();
+                let mut args = vec![0, 0]; // no password
+                args.extend((public.len() as u16).to_be_bytes());
+                args.extend(public);
+                self.run(NV_DEFINE_SPACE, &[RH_OWNER], Some(RS_PASSWORD), &args)?;
+            }
         }
         let session = self.policy_session(SESSION_POLICY)?;
-        let mut args = Secret([0; 2 + KEY + 2]);
-        args.0[..2].copy_from_slice(&(KEY as u16).to_be_bytes());
-        args.0[2..2 + KEY].copy_from_slice(&key.0);
-        self.run(NV_WRITE, &[INDEX, INDEX], Some(session), &args.0)?;
-        match self.load()? {
-            Stored::Key(stored) if stored.0 == key.0 => Ok(()),
-            _ => Err("the TPM didn't keep the key".into()),
+        // Big enough from the start: growing would leave a copy behind.
+        let mut args = Secret(Vec::with_capacity(data.0.len() + 4));
+        args.0.extend(index.size.to_be_bytes());
+        args.0.extend(&data.0);
+        args.0.extend(0u16.to_be_bytes());
+        self.run(NV_WRITE, &[index.handle, index.handle], Some(session), &args.0)?;
+        match self.load(index)? {
+            Some(stored) if stored.0 == data.0 => Ok(()),
+            _ => Err("the TPM didn't keep what was stored".into()),
         }
     }
 
-    fn public(&mut self) -> Result<Option<Public>> {
-        match self.try_run(NV_READ_PUBLIC, &[INDEX], None, &[])? {
+    /// The public half of the endorsement key, a TPMT_PUBLIC. Its maker built
+    /// the TPM with the seed of this key, so it's the same for the machine's
+    /// life, whatever is cleared or installed.
+    pub fn endorsement_key(&mut self) -> Result<Vec<u8>> {
+        let mut args = vec![0, 4, 0, 0, 0, 0]; // no password, no data
+        args.extend((EK_TEMPLATE.len() as u16).to_be_bytes());
+        args.extend(EK_TEMPLATE);
+        args.extend([0; 6]); // nothing to record about its creation
+        let reply = self.run(CREATE_PRIMARY, &[RH_ENDORSEMENT], Some(RS_PASSWORD), &args)?;
+        let mut reply = Reply(&reply.0);
+        let key = reply.u32()?;
+        reply.take(4)?; // the size of the parameters
+        let public = reply.sized()?.to_vec();
+        self.run(FLUSH_CONTEXT, &[key], None, &[])?;
+        Ok(public)
+    }
+
+    fn public(&mut self, index: Index) -> Result<Option<Public>> {
+        match self.try_run(NV_READ_PUBLIC, &[index.handle], None, &[])? {
             Ok(reply) => Public::decode(Reply(&reply.0).sized()?).map(Some),
             Err(RC_HANDLE_1) => Ok(None),
-            Err(code) => Err(format!("the TPM refused to describe the key's index: {code:#x}").into()),
+            Err(code) => Err(format!("the TPM refused to describe index {:#x}: {code:#x}", index.handle).into()),
         }
     }
 
@@ -149,7 +202,7 @@ impl Tpm {
         Ok(session)
     }
 
-    fn run(&mut self, code: u32, handles: &[u32], session: Option<u32>, args: &[u8]) -> Result<Secret<BUF>> {
+    fn run(&mut self, code: u32, handles: &[u32], session: Option<u32>, args: &[u8]) -> Result<Secret> {
         self.try_run(code, handles, session, args)?
             .map_err(|rc| format!("TPM command {code:#x} failed with {rc:#x}").into())
     }
@@ -162,11 +215,11 @@ impl Tpm {
         handles: &[u32],
         session: Option<u32>,
         args: &[u8],
-    ) -> Result<std::result::Result<Secret<BUF>, u32>> {
-        let mut command = Secret([0; BUF]);
+    ) -> Result<std::result::Result<Secret, u32>> {
+        let mut command = Secret(vec![0; BUF]);
         let size = encode(&mut command.0, code, handles, session, args)?;
         self.device.write_all(&command.0[..size])?;
-        let mut reply = Secret([0; BUF]);
+        let mut reply = Secret(vec![0; BUF]);
         let size = self.device.read(&mut reply.0)?;
         let mut header = Reply(&reply.0[..size]);
         header.take(2)?;
@@ -183,6 +236,30 @@ impl Tpm {
 }
 
 const BUF: usize = 1024;
+
+/// The TCG's template for an endorsement key on P-256 ("EK Credential
+/// Profile", template L-2). Every tool that follows it gets the same key.
+const EK_TEMPLATE: [u8; 122] = {
+    let head = [
+        0x00, 0x23, 0x00, 0x0b, // ECC, SHA-256
+        0x00, 0x03, 0x00, 0xb2, // fixed to this TPM, restricted to decryption
+        0x00, 0x20, // the policy: whoever may use the endorsement hierarchy
+        0x83, 0x71, 0x97, 0x67, 0x44, 0x84, 0xb3, 0xf8, 0x1a, 0x90, 0xcc, 0x8d, 0x46, 0xa5, 0xd7, 0x24, //
+        0xfd, 0x52, 0xd7, 0x6e, 0x06, 0x52, 0x0b, 0x64, 0xf2, 0xa1, 0xda, 0x1b, 0x33, 0x14, 0x69, 0xaa, //
+        0x00, 0x06, 0x00, 0x80, 0x00, 0x43, // AES-128 CFB
+        0x00, 0x10, 0x00, 0x03, 0x00, 0x10, // no scheme, P-256, no KDF
+        0x00, 0x20,
+    ];
+    // Then 32 zeros, and another 32 with their length.
+    let mut out = [0; 122];
+    let mut i = 0;
+    while i < head.len() {
+        out[i] = head[i];
+        i += 1;
+    }
+    out[head.len() + 33] = 0x20;
+    out
+};
 
 fn encode(buf: &mut [u8], code: u32, handles: &[u32], session: Option<u32>, args: &[u8]) -> Result<usize> {
     let mut size = 10;
@@ -207,9 +284,12 @@ fn encode(buf: &mut [u8], code: u32, handles: &[u32], session: Option<u32>, args
     Ok(size)
 }
 
-/// What the TPM says about the index.
+const NOT_OURS: &str = "the index in the TPM isn't one a node made";
+
+/// What the TPM says about an index.
 #[derive(Debug, PartialEq, Eq)]
 struct Public {
+    handle: u32,
     attributes: u32,
     policy: Vec<u8>,
     size: u16,
@@ -218,7 +298,7 @@ struct Public {
 impl Public {
     fn encode(&self) -> Vec<u8> {
         let mut out = Vec::new();
-        out.extend(INDEX.to_be_bytes());
+        out.extend(self.handle.to_be_bytes());
         out.extend(SHA256.to_be_bytes());
         out.extend(self.attributes.to_be_bytes());
         out.extend((self.policy.len() as u16).to_be_bytes());
@@ -229,19 +309,20 @@ impl Public {
 
     fn decode(bytes: &[u8]) -> Result<Self> {
         let mut r = Reply(bytes);
-        if r.u32()? != INDEX || r.u16()? != SHA256 {
-            return Err("the key's index in the TPM isn't one a node made".into());
+        let handle = r.u32()?;
+        if r.u16()? != SHA256 {
+            return Err(NOT_OURS.into());
         }
-        Ok(Self { attributes: r.u32()?, policy: r.sized()?.to_vec(), size: r.u16()? })
+        Ok(Self { handle, attributes: r.u32()?, policy: r.sized()?.to_vec(), size: r.u16()? })
     }
 
     /// Whether only a node booted the way this one is can have written it.
-    fn check(&self, policy: &[u8]) -> Result<()> {
-        if self.attributes & !WRITTEN != ATTRIBUTES || usize::from(self.size) != KEY {
-            return Err("the key's index in the TPM isn't one a node made".into());
+    fn check(&self, index: Index, policy: &[u8]) -> Result<()> {
+        if self.handle != index.handle || self.size != index.size || self.attributes & !WRITTEN != ATTRIBUTES {
+            return Err(NOT_OURS.into());
         }
         if self.policy != policy {
-            return Err("the TPM keeps the key for other Secure Boot settings than the firmware has now".into());
+            return Err("the TPM keeps it for other Secure Boot settings than the firmware has now".into());
         }
         Ok(())
     }
@@ -276,19 +357,26 @@ mod tests {
     use super::*;
 
     fn ours() -> Public {
-        Public { attributes: ATTRIBUTES | WRITTEN, policy: vec![7; 32], size: KEY as u16 }
+        Public { handle: VAR_KEY.handle, attributes: ATTRIBUTES | WRITTEN, policy: vec![7; 32], size: VAR_KEY.size }
     }
 
     #[test]
     fn only_an_index_like_ours_is_trusted() {
-        assert!(ours().check(&[7; 32]).is_ok());
-        assert!(ours().check(&[8; 32]).is_err(), "another firmware state");
+        assert!(ours().check(VAR_KEY, &[7; 32]).is_ok());
+        assert!(ours().check(VAR_KEY, &[8; 32]).is_err(), "another firmware state");
         // What an attacker could make and fill from another OS.
         for extra in [1 << 1, 1 << 2, 1 << 16, 1 << 17, 1 << 18] {
             let planted = Public { attributes: ours().attributes | extra, ..ours() };
-            assert!(planted.check(&[7; 32]).is_err(), "attribute {extra:#x}");
+            assert!(planted.check(VAR_KEY, &[7; 32]).is_err(), "attribute {extra:#x}");
         }
-        assert!(Public { size: 32, ..ours() }.check(&[7; 32]).is_err());
+        assert!(Public { size: 32, ..ours() }.check(VAR_KEY, &[7; 32]).is_err());
+    }
+
+    #[test]
+    fn the_endorsement_key_template_is_the_standard_one() {
+        assert_eq!(EK_TEMPLATE.len(), 56 + 2 + 32 + 32);
+        assert_eq!(EK_TEMPLATE[54..56], [0, 0x20]);
+        assert_eq!(EK_TEMPLATE[88..90], [0, 0x20]);
     }
 
     #[test]
@@ -300,7 +388,8 @@ mod tests {
     #[test]
     fn commands_have_the_layout_the_tpm_expects() {
         let mut buf = [0; 64];
-        let size = encode(&mut buf, NV_READ, &[INDEX, INDEX], Some(0x0300_0000), &[0, 64, 0, 0]).unwrap();
+        let size =
+            encode(&mut buf, NV_READ, &[VAR_KEY.handle, VAR_KEY.handle], Some(0x0300_0000), &[0, 64, 0, 0]).unwrap();
         assert_eq!(
             buf[..size],
             [
@@ -310,6 +399,6 @@ mod tests {
                 0, 64, 0, 0,
             ]
         );
-        assert!(encode(&mut [0; 16], NV_READ, &[INDEX, INDEX], None, &[]).is_err());
+        assert!(encode(&mut [0; 16], NV_READ, &[VAR_KEY.handle, VAR_KEY.handle], None, &[]).is_err());
     }
 }
