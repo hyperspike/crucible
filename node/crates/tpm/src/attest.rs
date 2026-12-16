@@ -25,6 +25,9 @@ const PCR_14: [u8; 10] = [0, 0, 0, 1, 0, 0x0b, 3, 0, 0x40, 0];
 /// A P-256 key that signs only what the TPM itself says. Its attributes are
 /// fixedTPM, fixedParent, sensitiveDataOrigin, userWithAuth, restricted and
 /// sign.
+// `crucible recovery transfer` encrypts to the key that the installer announced,
+// and the node opens that in a later boot. So a change here cuts off transfers
+// that are under way.
 const AK_TEMPLATE: [u8; 24] = [
     0x00, 0x23, 0x00, 0x0b, // ECC, SHA-256
     0x00, 0x05, 0x00, 0x72, // the attributes

@@ -5,6 +5,9 @@
 //! crucible-init runs it before anything on /var is read, and mounts the
 //! device whose path it prints. If it fails, the node doesn't start.
 //!
+//! A disk from another machine is the exception to all of this being local: its
+//! key comes from the site, for this machine's TPM (takeover.rs).
+//!
 //! The disk's key is kept in the TPM (crates/tpm), not on the disk, and nothing
 //! the disk says is believed: the cipher and the layout are fixed here. So a
 //! /var that was swapped, edited or never encrypted decrypts to noise, and

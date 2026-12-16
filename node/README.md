@@ -54,6 +54,8 @@ kernel; after that a change to the Rust code only relinks it.
   Secure Boot keys.
 - `test/config.py` — checks that a node refuses a machine config that's
   unsigned, changed, older, for another machine or from another site.
+- `test/transfer.py` — checks that a node keeps its `/var` when it gets
+  another TPM.
 - `test/attest.py` — checks that a node gets its join token from a server it
   can trust, and that a machine taken over with another site's config can't.
   `make node-test` runs it against a stand-in for the server, and `make
@@ -143,10 +145,38 @@ It says which machine the disk is from, and prints the `cryptsetup` and
 - **Changing `recoveryKey` doesn't change the disk's key.** Someone with the
   old private key and an old copy of the record can still open the disk. If
   the private key leaks, reinstall the nodes with an empty `/var`.
-- **It gets the data back, not the node.** A new TPM makes it another machine,
-  and that can't take over an existing `/var` yet.
 - **A node still unlocks itself at boot.** Requiring an offline key for that
   isn't built yet.
+
+#### A new TPM for the same node
+
+After a mainboard is replaced or a TPM cleared, the machine has another ID,
+and its TPM has no key for the disk. To keep the node and its data:
+
+1. Boot it from the network. It announces itself with the disk's recovery
+   record, and then stops, as any machine without a config does.
+2. Accept the new `Machine`, and sign a config for its ID. The config needs a
+   `secrets` server, with an IP address in its URL.
+3. Save the `Machine`, and take it to where the recovery key is:
+
+   ```sh
+   kubectl get machine <ID> -o json > machine.json
+   crucible recovery transfer --machine machine.json --to <ID> \
+     --private-key recovery.key > patch.json
+   ```
+
+   Read the ID for `--to` off the machine's own console. Whoever has the
+   machine you name there can read the disk.
+4. Apply it with `kubectl patch machine <ID> --type merge --patch-file
+   patch.json`, and boot the machine from the network again. It's installed,
+   keeps `/var`, and gets the disk's key once it has attested. If it starts
+   before step 3 is done, it waits.
+5. Remove `spec.varKey` once the node has started, and delete the old
+   `Machine`. Someone who can read that field and has the machine can read the
+   disk.
+
+Without a cluster, the server writes the `Machine` to its `--secrets`
+directory as `<ID>.announced.json`, and `varKey` goes in `<ID>.json` there.
 
 ## Installing
 
