@@ -32,6 +32,9 @@ kernel; after that a change to the Rust code only relinks it.
   Stage 2 runs it before anything on `/var` is read.
 - `crates/trust` — checks a machine config's signature, machine and serial
   number. `pkg/machineconfig` signs them, in Go.
+- `crates/attest` — proves to the cluster which machine this is and what it
+  booted, and gets its join token
+  ([the protocol](../docs/node-attestation.md)).
 - `crates/tpm` — the few TPM commands a node uses.
 - `crates/dm` — creates device-mapper devices, for the root and `/var`.
 - `crates/installer` — `crucible-installer`, which installs a node from the
@@ -50,6 +53,8 @@ kernel; after that a change to the Rust code only relinks it.
   Secure Boot keys.
 - `test/config.py` — checks that a node refuses a machine config that's
   unsigned, changed, older, for another machine or from another site.
+- `test/attest.py` — checks that a node gets its join token from a server it
+  can trust, and that a machine taken over with another site's config can't.
 - `test/kexec.py`, `crates/kexec-test` — check that root can't kexec a kernel
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test

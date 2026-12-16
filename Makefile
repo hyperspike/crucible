@@ -135,6 +135,7 @@ node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (u
 	$(NODE_TOOLS) python3 /node/test/boot.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/var.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/config.py /image /keys
+	$(NODE_TOOLS) python3 /node/test/attest.py /image /keys
 	$(CONTAINER_TOOL) buildx build --target kexec-test -o type=local,dest="$(NODE_IMAGE)" node
 	$(NODE_TOOLS) python3 /node/test/kexec.py /image /keys
 

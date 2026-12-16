@@ -24,6 +24,7 @@ use sha2::{Digest, Sha256};
 
 pub use crucible_tpm::Result;
 
+const CLOSED: &[u8] = b"crucible attest closed\n";
 pub const PAYLOAD_TYPE: &str = "application/vnd.crucible.machine-config.v1+json";
 
 #[derive(Deserialize)]
@@ -91,13 +92,47 @@ pub fn verify(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
 /// Checks the signed machine config this node runs with, and returns the
 /// config in it. The TPM remembers it, so from then on an older one is
 /// refused.
+///
+/// It also measures the site into a PCR, before anything from the config is
+/// used. A machine someone took over with a config of their own can then not
+/// pass for one of ours (docs/node-attestation.md).
 pub fn accept(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
     let (config, record, known) = check_with(envelope, tpm)?;
     // The TPM's memory wears out, so it's written only when it changes.
     if known.as_ref() != Some(&record) {
         tpm.store(SITE, &record.encode())?;
     }
+    if tpm.site_pcr()? == [0; 32] {
+        tpm.extend_site_pcr(&record.site)?;
+    }
     Ok(config)
+}
+
+/// Whether this machine can still attest since it was last reset: it has
+/// measured its site, and isn't closed.
+pub fn can_attest(tpm: &mut Tpm) -> Result<bool> {
+    let known = tpm.load(SITE)?.ok_or("this machine has no site")?;
+    let open = extended(&[0; 32], &Record::decode(&known.0)?.site);
+    let pcr = tpm.site_pcr()?;
+    if pcr != open && pcr != extended(&open, &Sha256::digest(CLOSED).into()) {
+        return Err("something else has measured into the PCR kept for the site".into());
+    }
+    Ok(pcr == open)
+}
+
+/// Makes the machine unable to attest until it's reset, so that nothing that
+/// gets root on it later can ask for secrets in its name.
+pub fn close(tpm: &mut Tpm) -> Result<()> {
+    if !matches!(can_attest(tpm), Ok(true)) {
+        return Ok(()); // it already can't
+    }
+    tpm.extend_site_pcr(&Sha256::digest(CLOSED).into())?;
+    if can_attest(tpm)? { Err("the TPM didn't measure that the node is closed".into()) } else { Ok(()) }
+}
+
+/// What extending a PCR makes of it.
+fn extended(pcr: &[u8; 32], digest: &[u8; 32]) -> [u8; 32] {
+    Sha256::new().chain_update(pcr).chain_update(digest).finalize().into()
 }
 
 fn check_with(envelope: &[u8], tpm: &mut Tpm) -> Result<(String, Record, Option<Record>)> {

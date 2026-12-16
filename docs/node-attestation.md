@@ -1,4 +1,4 @@
-# Attesting a node (protocol)
+# Attesting a node
 
 How a self-managed node gets its secrets, such as the token it joins its
 cluster with. It first proves which machine it is and what it booted, and the
@@ -25,6 +25,26 @@ server can then hold a key of its own, and not the site's.
 Where kubeadm's configuration needs the token it has
 `${CRUCIBLE_JOIN_TOKEN}`, which the agent replaces. A config that asks for
 secrets and has no such place is an error, and so is the reverse.
+
+## Whose node it is
+
+What the firmware measures is the same whoever configured the node. Someone
+who takes an accepted machine, clears its TPM and gives it a config of their
+own would pass on that alone. So the agent measures the site too, into
+**PCR 14**, which neither the firmware nor the kernel uses:
+
+- **Open.** Before it uses anything from the machine config, the agent extends
+  the PCR with the SHA-256 of the site's public key, the `keyid` of the
+  config's signature. The node can attest only while the PCR has that value.
+- **Closed.** The agent extends it again, with
+  `SHA-256("crucible attest closed\n")`, as soon as it has its secrets and
+  before it runs kubeadm. A node that needs none does it before CRI-O and
+  kubelet start. Nothing but a reset undoes it, so a pod that gets root later
+  can't ask for secrets in the node's name.
+
+kubeadm's retries use the token the agent already has. If they fail for half an
+hour, or the agent loses the token, the node reboots and attests again. It
+hasn't joined yet, so it runs nothing that would miss it.
 
 ## The exchange
 
@@ -66,9 +86,9 @@ Only a TPM that holds both keys can recover the session secret
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
-| `quote` | `TPMS_ATTEST`: PCRs 0 to 7 of the SHA-256 bank, signed by the AK |
+| `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
-| `pcrs` | The eight PCR values, in order |
+| `pcrs` | The nine PCR values, in that order |
 | `eventLog` | The firmware's event log (`binary_bios_measurements`) |
 
 The quote's `extraData` is

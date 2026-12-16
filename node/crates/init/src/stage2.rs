@@ -63,6 +63,8 @@ fn mount_all() -> Result<()> {
         ("tmpfs", "/dev/shm", sealed, "mode=1777"),
         ("cgroup2", "/sys/fs/cgroup", sealed, "nsdelegate"),
         ("bpf", "/sys/fs/bpf", sealed, "mode=0700"),
+        // Where the kernel shows the firmware's log of what it measured.
+        ("securityfs", "/sys/kernel/security", sealed, ""),
         ("efivarfs", "/sys/firmware/efi/efivars", sealed, ""),
     ] {
         // /dev is a devtmpfs, so directories in it have to be made.

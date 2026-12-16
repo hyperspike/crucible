@@ -7,9 +7,13 @@
 //! records the firmware's Secure Boot settings and the certificate that
 //! verified the kernel.
 
+mod attest;
+
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
+
+pub use attest::{Attester, Quote};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -112,7 +116,7 @@ impl Tpm {
         let mut args = Vec::new();
         args.extend(index.size.to_be_bytes());
         args.extend(0u16.to_be_bytes());
-        let reply = self.run(NV_READ, &[index.handle, index.handle], Some(session), &args)?;
+        let reply = self.run(NV_READ, &[index.handle, index.handle], &[session], &args)?;
         let mut reply = Reply(&reply.0);
         reply.take(4)?; // the size of the parameters
         let data = reply.sized()?;
@@ -135,7 +139,7 @@ impl Tpm {
                 let mut args = vec![0, 0]; // no password
                 args.extend((public.len() as u16).to_be_bytes());
                 args.extend(public);
-                self.run(NV_DEFINE_SPACE, &[RH_OWNER], Some(RS_PASSWORD), &args)?;
+                self.run(NV_DEFINE_SPACE, &[RH_OWNER], &[RS_PASSWORD], &args)?;
             }
         }
         let session = self.policy_session(SESSION_POLICY)?;
@@ -144,7 +148,7 @@ impl Tpm {
         args.0.extend(index.size.to_be_bytes());
         args.0.extend(&data.0);
         args.0.extend(0u16.to_be_bytes());
-        self.run(NV_WRITE, &[index.handle, index.handle], Some(session), &args.0)?;
+        self.run(NV_WRITE, &[index.handle, index.handle], &[session], &args.0)?;
         match self.load(index)? {
             Some(stored) if stored.0 == data.0 => Ok(()),
             _ => Err("the TPM didn't keep what was stored".into()),
@@ -155,21 +159,27 @@ impl Tpm {
     /// the TPM with the seed of this key, so it's the same for the machine's
     /// life, whatever is cleared or installed.
     pub fn endorsement_key(&mut self) -> Result<Vec<u8>> {
-        let mut args = vec![0, 4, 0, 0, 0, 0]; // no password, no data
-        args.extend((EK_TEMPLATE.len() as u16).to_be_bytes());
-        args.extend(EK_TEMPLATE);
-        args.extend([0; 6]); // nothing to record about its creation
-        let reply = self.run(CREATE_PRIMARY, &[RH_ENDORSEMENT], Some(RS_PASSWORD), &args)?;
-        let mut reply = Reply(&reply.0);
-        let key = reply.u32()?;
-        reply.take(4)?; // the size of the parameters
-        let public = reply.sized()?.to_vec();
-        self.run(FLUSH_CONTEXT, &[key], None, &[])?;
+        let (key, public) = self.create_primary(&EK_TEMPLATE)?;
+        self.run(FLUSH_CONTEXT, &[key], &[], &[])?;
         Ok(public)
     }
 
+    /// Derives a key from the endorsement hierarchy's seed: the same one for
+    /// the same template. Returns its handle and TPMT_PUBLIC.
+    fn create_primary(&mut self, template: &[u8]) -> Result<(u32, Vec<u8>)> {
+        let mut args = vec![0, 4, 0, 0, 0, 0]; // no password, no data
+        args.extend((template.len() as u16).to_be_bytes());
+        args.extend(template);
+        args.extend([0; 6]); // nothing to record about its creation
+        let reply = self.run(CREATE_PRIMARY, &[RH_ENDORSEMENT], &[RS_PASSWORD], &args)?;
+        let mut reply = Reply(&reply.0);
+        let key = reply.u32()?;
+        reply.take(4)?; // the size of the parameters
+        Ok((key, reply.sized()?.to_vec()))
+    }
+
     fn public(&mut self, index: Index) -> Result<Option<Public>> {
-        match self.try_run(NV_READ_PUBLIC, &[index.handle], None, &[])? {
+        match self.try_run(NV_READ_PUBLIC, &[index.handle], &[], &[])? {
             Ok(reply) => Public::decode(Reply(&reply.0).sized()?).map(Some),
             Err(RC_HANDLE_1) => Ok(None),
             Err(code) => Err(format!("the TPM refused to describe index {:#x}: {code:#x}", index.handle).into()),
@@ -179,31 +189,35 @@ impl Tpm {
     /// The policy "PCR 7 is what it is now", worked out by the TPM.
     fn policy_digest(&mut self) -> Result<Vec<u8>> {
         let session = self.policy_session(SESSION_TRIAL)?;
-        let reply = self.run(POLICY_GET_DIGEST, &[session], None, &[])?;
+        let reply = self.run(POLICY_GET_DIGEST, &[session], &[], &[])?;
         let digest = Reply(&reply.0).sized()?.to_vec();
-        self.run(FLUSH_CONTEXT, &[session], None, &[])?;
+        self.run(FLUSH_CONTEXT, &[session], &[], &[])?;
         Ok(digest)
     }
 
     /// A policy session that has checked PCR 7. The TPM ends it after the
     /// command it authorizes.
     fn policy_session(&mut self, kind: u8) -> Result<u32> {
+        let session = self.start_session(kind)?;
+        let mut args = vec![0, 0]; // whatever PCR 7 is now
+        args.extend(PCR_7);
+        self.run(POLICY_PCR, &[session], &[], &args)?;
+        Ok(session)
+    }
+
+    fn start_session(&mut self, kind: u8) -> Result<u32> {
         let mut args = vec![0, 16];
         args.extend([0; 16]); // our nonce, which matters only to sessions with an HMAC
         args.extend([0, 0]); // no salt
         args.push(kind);
         args.extend(ALG_NULL.to_be_bytes());
         args.extend(SHA256.to_be_bytes());
-        let reply = self.run(START_AUTH_SESSION, &[RH_NULL, RH_NULL], None, &args)?;
-        let session = Reply(&reply.0).u32()?;
-        let mut args = vec![0, 0]; // whatever PCR 7 is now
-        args.extend(PCR_7);
-        self.run(POLICY_PCR, &[session], None, &args)?;
-        Ok(session)
+        let reply = self.run(START_AUTH_SESSION, &[RH_NULL, RH_NULL], &[], &args)?;
+        Reply(&reply.0).u32()
     }
 
-    fn run(&mut self, code: u32, handles: &[u32], session: Option<u32>, args: &[u8]) -> Result<Secret> {
-        self.try_run(code, handles, session, args)?
+    fn run(&mut self, code: u32, handles: &[u32], sessions: &[u32], args: &[u8]) -> Result<Secret> {
+        self.try_run(code, handles, sessions, args)?
             .map_err(|rc| format!("TPM command {code:#x} failed with {rc:#x}").into())
     }
 
@@ -213,11 +227,11 @@ impl Tpm {
         &mut self,
         code: u32,
         handles: &[u32],
-        session: Option<u32>,
+        sessions: &[u32],
         args: &[u8],
     ) -> Result<std::result::Result<Secret, u32>> {
         let mut command = Secret(vec![0; BUF]);
-        let size = encode(&mut command.0, code, handles, session, args)?;
+        let size = encode(&mut command.0, code, handles, sessions, args)?;
         self.device.write_all(&command.0[..size])?;
         let mut reply = Secret(vec![0; BUF]);
         let size = self.device.read(&mut reply.0)?;
@@ -261,7 +275,7 @@ const EK_TEMPLATE: [u8; 122] = {
     out
 };
 
-fn encode(buf: &mut [u8], code: u32, handles: &[u32], session: Option<u32>, args: &[u8]) -> Result<usize> {
+fn encode(buf: &mut [u8], code: u32, handles: &[u32], sessions: &[u32], args: &[u8]) -> Result<usize> {
     let mut size = 10;
     let mut put = |bytes: &[u8]| -> Result<()> {
         buf.get_mut(size..size + bytes.len()).ok_or("a TPM command is too long")?.copy_from_slice(bytes);
@@ -271,13 +285,15 @@ fn encode(buf: &mut [u8], code: u32, handles: &[u32], session: Option<u32>, args
     for h in handles {
         put(&h.to_be_bytes())?;
     }
-    if let Some(session) = session {
-        put(&9u32.to_be_bytes())?; // the size of what follows
-        put(&session.to_be_bytes())?;
-        put(&[0; 5])?; // no nonce, no attributes, no HMAC or password
+    if !sessions.is_empty() {
+        put(&(9 * sessions.len() as u32).to_be_bytes())?; // the size of what follows
+        for session in sessions {
+            put(&session.to_be_bytes())?;
+            put(&[0; 5])?; // no nonce, no attributes, no HMAC or password
+        }
     }
     put(args)?;
-    let tag = if session.is_some() { SESSIONS } else { NO_SESSIONS };
+    let tag = if !sessions.is_empty() { SESSIONS } else { NO_SESSIONS };
     buf[..2].copy_from_slice(&tag.to_be_bytes());
     buf[2..6].copy_from_slice(&(size as u32).to_be_bytes());
     buf[6..10].copy_from_slice(&code.to_be_bytes());
@@ -389,7 +405,7 @@ mod tests {
     fn commands_have_the_layout_the_tpm_expects() {
         let mut buf = [0; 64];
         let size =
-            encode(&mut buf, NV_READ, &[VAR_KEY.handle, VAR_KEY.handle], Some(0x0300_0000), &[0, 64, 0, 0]).unwrap();
+            encode(&mut buf, NV_READ, &[VAR_KEY.handle, VAR_KEY.handle], &[0x0300_0000], &[0, 64, 0, 0]).unwrap();
         assert_eq!(
             buf[..size],
             [
@@ -399,6 +415,6 @@ mod tests {
                 0, 64, 0, 0,
             ]
         );
-        assert!(encode(&mut [0; 16], NV_READ, &[VAR_KEY.handle, VAR_KEY.handle], None, &[]).is_err());
+        assert!(encode(&mut [0; 16], NV_READ, &[VAR_KEY.handle, VAR_KEY.handle], &[], &[]).is_err());
     }
 }
