@@ -13,13 +13,26 @@ pub struct Facts {
     pub model: String,
     pub serial: String,
     pub macs: Vec<String>,
+    /// The recovery record of the disk's /var, as it's on the disk.
+    #[serde(rename = "recoveryRecord", serialize_with = "base64", skip_serializing_if = "Option::is_none")]
+    pub recovery_record: Option<Vec<u8>>,
+}
+
+fn base64<S: serde::Serializer>(record: &Option<Vec<u8>>, s: S) -> std::result::Result<S::Ok, S::Error> {
+    s.serialize_some(&record.as_ref().map(|r| STANDARD.encode(r)))
 }
 
 impl Facts {
     /// What the firmware says the machine is.
     pub fn new(macs: Vec<String>) -> Self {
         let dmi = |name| fact(&fs::read_to_string(format!("/sys/class/dmi/id/{name}")).unwrap_or_default());
-        Self { manufacturer: dmi("sys_vendor"), model: dmi("product_name"), serial: dmi("product_serial"), macs }
+        Self {
+            manufacturer: dmi("sys_vendor"),
+            model: dmi("product_name"),
+            serial: dmi("product_serial"),
+            macs,
+            recovery_record: None,
+        }
     }
 }
 
@@ -67,5 +80,12 @@ mod tests {
         assert_eq!(fact(" PowerEdge R650\n"), "PowerEdge R650");
         assert_eq!(fact("\u{1b}[2J\0\u{ff}S1"), "[2JS1");
         assert_eq!(fact(&"x".repeat(500)).len(), 128);
+    }
+
+    #[test]
+    fn a_record_is_sent_only_if_there_is_one() {
+        let json = |recovery_record| serde_json::to_string(&Facts { recovery_record, ..Facts::default() }).unwrap();
+        assert!(!json(None).contains("recoveryRecord"));
+        assert!(json(Some(vec![1, 2, 3])).contains(r#""recoveryRecord":"AQID""#));
     }
 }

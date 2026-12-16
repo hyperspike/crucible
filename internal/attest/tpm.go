@@ -40,9 +40,9 @@ func parse[T tpm2.Marshallable, P interface {
 	return v, nil
 }
 
-// makeCredential encrypts a secret so that only the TPM with this endorsement
+// MakeCredential encrypts a secret so that only the TPM with this endorsement
 // key can recover it, and only if it holds the key with this name too.
-func makeCredential(endorsementKey, name, secret []byte) (credential, encrypted []byte, err error) {
+func MakeCredential(endorsementKey, name, secret []byte) (credential, encrypted []byte, err error) {
 	ek, err := parse[tpm2.TPMTPublic](endorsementKey)
 	if err != nil {
 		return nil, nil, err
@@ -66,9 +66,9 @@ func makeCredential(endorsementKey, name, secret []byte) (credential, encrypted 
 	return tpm2.Marshal(tpm2.TPM2BData{Buffer: id}), tpm2.Marshal(tpm2.TPM2BData{Buffer: seed}), nil
 }
 
-// attestationKey returns a key and its name, if it's one that signs only what
+// AttestationKey returns a key and its name, if it's one that signs only what
 // the TPM itself says.
-func attestationKey(raw []byte) (*ecdsa.PublicKey, []byte, error) {
+func AttestationKey(raw []byte) (*ecdsa.PublicKey, []byte, error) {
 	public, err := parse[tpm2.TPMTPublic](raw)
 	if err != nil {
 		return nil, nil, err

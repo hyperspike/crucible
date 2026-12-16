@@ -173,8 +173,8 @@ def config(hostname):
     }
 
 
-def main():
-    image, keys = Path(sys.argv[1]), Path(sys.argv[2])
+def network():
+    """The site's network, with a DHCP server that knows nothing of booting."""
     sh("ip", "link", "add", "br0", "type", "bridge")
     sh("ip", "addr", "add", f"{SITE}/24", "dev", "br0")
     sh("ip", "addr", "add", f"{BOOT}/24", "dev", "br0")
@@ -182,6 +182,11 @@ def main():
     sh("ip", "tuntap", "add", "t0", "mode", "tap")
     sh("ip", "link", "set", "t0", "master", "br0", "up")
     threading.Thread(target=site_dhcp, args=("br0", SITE, {MAC: NODE}), daemon=True).start()
+
+
+def main():
+    image, keys = Path(sys.argv[1]), Path(sys.argv[2])
+    network()
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)

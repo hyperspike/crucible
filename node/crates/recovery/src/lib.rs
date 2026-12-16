@@ -5,6 +5,10 @@
 //! `crucible recovery` (internal/recovery) opens it, so the two have to agree
 //! on everything here.
 
+mod transfer;
+
+pub use transfer::Transfer;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hpke::{Deserializable, Kem, OpModeS, Serializable};
@@ -22,7 +26,8 @@ pub const PUBLIC_PREFIX: &str = "crucible-recovery-public-1:";
 /// Where the record is in the partition, and the space it has.
 pub const OFFSET: u64 = 4096;
 pub const SIZE: usize = 4096;
-const MAGIC: &[u8] = b"crucible-recovery 1\n";
+/// How a record starts.
+pub const MAGIC: &[u8] = b"crucible-recovery 1\n";
 const INFO: &[u8] = b"crucible var recovery 1\n";
 const MACHINE: usize = 64;
 /// The magic, the machine's ID and the recovery key's hash.

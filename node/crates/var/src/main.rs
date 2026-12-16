@@ -5,11 +5,16 @@
 //! crucible-init runs it before anything on /var is read, and mounts the
 //! device whose path it prints. If it fails, the node doesn't start.
 //!
+//! A disk from another machine is the exception to all of this being local: its
+//! key comes from the site, for this machine's TPM (takeover.rs).
+//!
 //! The disk's key is kept in the TPM (crates/tpm), not on the disk, and nothing
 //! the disk says is believed: the cipher and the layout are fixed here. So a
 //! /var that was swapped, edited or never encrypted decrypts to noise, and
 //! mounting it fails. The start of the partition has a mark, and the key sealed
 //! to the site's recovery key (crates/recovery), which this never reads.
+
+mod takeover;
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -72,7 +77,21 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
             }
             Ok(device)
         }
-        (None, true) => Err("it's encrypted, and this machine's TPM has no key for it".into()),
+        // The disk came from another machine, or this one has a new TPM.
+        (None, true) => {
+            require_secure_boot()?;
+            let key = takeover::fetch(&mut tpm, read_seed(esp)?)?;
+            let device = map(var, &key)?;
+            with_mounted(&device, "ext4", MsFlags::empty(), |_| Ok(()))
+                .map_err(|e| format!("the key that was transferred is for another disk: {e}"))?;
+            // Only a key that opens it: from here on this machine takes no other.
+            tpm.store(VAR_KEY, &key)?;
+            log("took over another machine's /var, and stored its key in the TPM");
+            if let Err(e) = take_newer(&device, esp) {
+                log(&format!("couldn't take the machine config of a reinstall: {e}"));
+            }
+            Ok(device)
+        }
         (None, false) => {
             // Without it PCR 7 vouches for nothing, and the key would open
             // for any OS.

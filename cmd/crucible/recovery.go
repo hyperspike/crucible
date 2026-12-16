@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -16,9 +17,11 @@ func runRecovery(args []string) error {
 			return runRecoveryKeygen(args[1:])
 		case "open":
 			return runRecoveryOpen(args[1:])
+		case "transfer":
+			return runRecoveryTransfer(args[1:])
 		}
 	}
-	return errors.New("usage: crucible recovery keygen|open [flags]")
+	return errors.New("usage: crucible recovery keygen|open|transfer [flags]")
 }
 
 func runRecoveryKeygen(args []string) error {
@@ -54,13 +57,9 @@ func runRecoveryOpen(args []string) error {
 	if *partition == "" || *private == "" || *out == "" {
 		return errors.New("recovery open needs --partition, --private-key and --disk-key-out")
 	}
-	encoded, err := os.ReadFile(*private)
+	key, err := readRecoveryKey(*private)
 	if err != nil {
 		return err
-	}
-	key, err := recovery.ParseKey(string(encoded))
-	if err != nil {
-		return fmt.Errorf("%s: %w", *private, err)
 	}
 	f, err := os.Open(*partition)
 	if err != nil {
@@ -87,6 +86,83 @@ func runRecoveryOpen(args []string) error {
 Delete %s when you're done: it opens this disk.
 `, record.Machine, recovery.KeySize*8, recovery.DataOffset, *out, *partition, *out)
 	return nil
+}
+
+// announced is what a transfer needs of a Machine.
+type announced struct {
+	Metadata struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
+	Status struct {
+		Serial         string `json:"serial"`
+		EndorsementKey []byte `json:"endorsementKey"`
+		AttestationKey []byte `json:"attestationKey"`
+		RecoveryRecord []byte `json:"recoveryRecord"`
+	} `json:"status"`
+}
+
+func runRecoveryTransfer(args []string) error {
+	fs := flag.NewFlagSet("recovery transfer", flag.ExitOnError)
+	machine := fs.String("machine", "", "the new Machine, from kubectl get machine <ID> -o json (required)")
+	to := fs.String("to", "", "the new machine's ID. Read it off the machine's own console: whoever has the machine "+
+		"you name here can read the disk (required)")
+	private := fs.String("private-key", "", "the site's recovery private key (required)")
+	_ = fs.Parse(args)
+	if *machine == "" || *to == "" || *private == "" {
+		return errors.New("recovery transfer needs --machine, --to and --private-key")
+	}
+	raw, err := os.ReadFile(*machine)
+	if err != nil {
+		return err
+	}
+	var m announced
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("%s: %w", *machine, err)
+	}
+	target := recovery.Target{EndorsementKey: m.Status.EndorsementKey, AttestationKey: m.Status.AttestationKey}
+	// The name is what the cluster says. The key is what can read the disk.
+	if target.Machine() != *to || m.Metadata.Name != *to {
+		return fmt.Errorf("%s isn't for machine %s: it's named %q, and its TPM is %s's",
+			*machine, *to, m.Metadata.Name, target.Machine())
+	}
+	if len(m.Status.RecoveryRecord) == 0 {
+		return fmt.Errorf("%s has no recovery record: the machine found no disk of another node", *machine)
+	}
+	key, err := readRecoveryKey(*private)
+	if err != nil {
+		return err
+	}
+	record, err := recovery.ParseRecord(m.Status.RecoveryRecord)
+	if err != nil {
+		return fmt.Errorf("%s: %w", *machine, err)
+	}
+	blob, err := record.Transfer(key, target)
+	if err != nil {
+		return fmt.Errorf("the disk of machine %s: %w", record.Machine, err)
+	}
+	patch, err := json.Marshal(map[string]any{"spec": map[string]any{"varKey": blob}})
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "Gives the disk of machine %s to machine %s. Save this as patch.json, then:\n"+
+		"  kubectl patch machine %s --type merge --patch-file patch.json\n"+
+		"Without a cluster, put varKey in %s.json in the boot server's --secrets directory instead.\n"+
+		"Once the node has started, remove varKey again: with the machine in hand, it's enough to read the disk.\n",
+		record.Machine, *to, *to, *to)
+	fmt.Println(string(patch))
+	return nil
+}
+
+func readRecoveryKey(path string) (*recovery.Key, error) {
+	encoded, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	key, err := recovery.ParseKey(string(encoded))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return key, nil
 }
 
 // writeSecret writes a new file that only its owner can read.

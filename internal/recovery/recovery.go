@@ -101,7 +101,12 @@ func ReadRecord(partition io.ReaderAt) (*Record, error) {
 	if _, err := partition.ReadAt(raw, recordOffset); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
-	if !bytes.HasPrefix(raw, []byte(magic)) {
+	return ParseRecord(raw)
+}
+
+// ParseRecord reads a record as it is in the partition.
+func ParseRecord(raw []byte) (*Record, error) {
+	if len(raw) != recordSize || !bytes.HasPrefix(raw, []byte(magic)) {
 		return nil, errors.New("there's no recovery record: it isn't the crucible-var partition of a node, " +
 			"or the node's machine config had no recoveryKey")
 	}

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use crucible_attest::NewCluster;
+use crucible_attest::{NewCluster, Want};
 use crucible_config::{self as config, JOIN_TOKEN, Machine, Secrets};
 use crucible_init_api::{Request, SOCKET, ServiceStatus, call, status};
 use crucible_tpm::Tpm;
@@ -107,8 +107,9 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
             }),
             _ => None,
         };
-        let secrets = crucible_attest::fetch(&from.url, &from.key, cluster.as_ref(), log)?;
-        config = machine.kubeadm.config.replace(JOIN_TOKEN, &secrets.join_token);
+        let secrets = crucible_attest::fetch(&from.url, &from.key, &[Want::JoinToken], cluster.as_ref(), log)?;
+        let token = secrets.join_token.ok_or("there's no join token in the answer")?;
+        config = machine.kubeadm.config.replace(JOIN_TOKEN, &token);
         Ok(())
     });
     retry("give up attesting", || crucible_trust::close(&mut Tpm::open()?));

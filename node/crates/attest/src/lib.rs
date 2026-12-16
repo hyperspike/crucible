@@ -25,10 +25,27 @@ const CLUSTER_QUOTE: &[u8] = b"crucible attest v1 quote, new cluster\n";
 const ANSWER_KEY: &[u8] = b"crucible attest v1 answer";
 const ANSWER: &[u8] = b"crucible attest v1 answer\n";
 
+/// What a node can ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Want {
+    /// A token to join the cluster with.
+    JoinToken,
+    /// The key of a /var that another machine made, encrypted to this TPM.
+    VarKey,
+}
+
+/// The answer, with what was asked for.
+pub struct Secrets {
+    pub join_token: Option<String>,
+    pub var_key: Option<Vec<u8>>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Secrets {
-    pub join_token: String,
+struct Sealed {
+    join_token: Option<String>,
+    var_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -51,6 +68,7 @@ struct Challenge {
 #[serde(rename_all = "camelCase")]
 struct Finish {
     session: String,
+    want: Vec<Want>,
     quote: String,
     signature: String,
     pcrs: Vec<String>,
@@ -80,7 +98,13 @@ struct Answer {
 ///
 /// The TPM vouches for the cluster this machine is about to make, if it is, so
 /// the site knows whose CA it is.
-pub fn fetch(url: &str, server: &str, cluster: Option<&NewCluster>, log: impl Fn(&str)) -> Result<Secrets> {
+pub fn fetch(
+    url: &str,
+    server: &str,
+    want: &[Want],
+    cluster: Option<&NewCluster>,
+    log: impl Fn(&str),
+) -> Result<Secrets> {
     let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
         .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
     let mut tpm = Tpm::open()?;
@@ -92,6 +116,7 @@ pub fn fetch(url: &str, server: &str, cluster: Option<&NewCluster>, log: impl Fn
     let quote = attester.quote(&extra_data(&secret, cluster.as_deref()))?;
     let finish = serde_json::to_vec(&Finish {
         session,
+        want: want.to_vec(),
         quote: STANDARD.encode(quote.attest),
         signature: STANDARD.encode(quote.signature),
         pcrs: quote.pcrs.iter().map(|p| STANDARD.encode(p)).collect(),
@@ -99,7 +124,13 @@ pub fn fetch(url: &str, server: &str, cluster: Option<&NewCluster>, log: impl Fn
         cluster: cluster.map(|c| STANDARD.encode(c)),
     })?;
     let answer = post(url, "attest/finish", &finish)?;
-    open(&answer, &server, &secret, &transcript([&begin, &challenged, &finish]))
+    let secrets = open(&answer, &server, &secret, &transcript([&begin, &challenged, &finish]))?;
+    if secrets.join_token.is_some() != want.contains(&Want::JoinToken)
+        || secrets.var_key.is_some() != want.contains(&Want::VarKey)
+    {
+        return Err("the answer isn't what this node asked for".into());
+    }
+    Ok(secrets)
 }
 
 fn extra_data(secret: &Secret, cluster: Option<&[u8]>) -> [u8; 32] {
@@ -182,7 +213,9 @@ fn open(answer: &[u8], server: &VerifyingKey, secret: &Secret, transcript: &[u8;
     // The key is used once, so the nonce can be fixed.
     let opened = cipher.decrypt(&Nonce::from([0; 12]), sealed.as_slice()).map_err(|_| "the answer doesn't decrypt")?;
     // Not serde's own message, which could quote a secret.
-    serde_json::from_slice(&Secret(opened).0).map_err(|_| "the answer isn't what a node expects".into())
+    let sealed: Sealed =
+        serde_json::from_slice(&Secret(opened).0).map_err(|_| "the answer isn't what a node expects")?;
+    Ok(Secrets { join_token: sealed.join_token, var_key: sealed.var_key.map(|k| STANDARD.decode(k)).transpose()? })
 }
 
 #[cfg(test)]
@@ -210,7 +243,7 @@ mod tests {
         let secret = Secret(vec![7; 32]);
         let text = r#"{"joinToken":"abcdef.0123456789abcdef"}"#;
         let check = |answer: Vec<u8>| open(&answer, server.verifying_key(), &secret, &T).map_err(|e| e.to_string());
-        assert_eq!(check(answer(&server, &[7; 32], &T, text)).unwrap().join_token, "abcdef.0123456789abcdef");
+        assert_eq!(check(answer(&server, &[7; 32], &T, text)).unwrap().join_token.unwrap(), "abcdef.0123456789abcdef");
         for (bad, why) in [
             (answer(&stranger, &[7; 32], &T, text), "isn't from"),
             (answer(&server, &[7; 32], &[4; 32], text), "isn't from"),
