@@ -99,9 +99,20 @@ The server ends the session, whatever comes of it, and then checks that:
 
 1. the signature is the AK's, `extraData` is right, the quote covers exactly
    those PCRs, and `pcrs` hash to its digest;
-2. the event log replays to those PCRs;
-3. according to the log, Secure Boot was on, and the certificate that verified
-   what the firmware started is the site's.
+2. PCR 14 says that the node runs this site's config, and hasn't had its
+   secrets yet;
+3. the event log replays to PCRs 0 to 7, and leaves none of them unexplained;
+4. every program the firmware loaded, according to PCR 4, is a node kernel of
+   the current release or, during an upgrade, of the one before. The log's
+   event types aren't covered by the quote, so an event in PCR 4 that isn't
+   understood is refused too;
+5. Secure Boot was on, and after PCR 7's separator only the site's certificate
+   verified anything. Before it there may be others, such as Microsoft's for a
+   network card's firmware.
+
+The fifth check isn't enough without the fourth. A firmware records each
+certificate only once, so if a network card's firmware was signed by
+Microsoft, a boot loader signed by Microsoft isn't seen in PCR 7.
 
 Any failure is a 403, without saying which check it was. The server's log says.
 
@@ -128,6 +139,8 @@ fields it doesn't know.
 - **It doesn't accept machines.** Who decides that a machine ID belongs to the
   site, and how, is the `Machine` kind's job. A manufacturer's certificate
   shows that a TPM is real, not that it's yours.
+  But it's needed too: a key made in software passes everything here, so
+  whoever accepts a machine ID has to check the certificate or the machine.
 - **It doesn't prove what runs now**, only what the firmware started. After a
   kexec the quote still describes the first kernel, until `crucible-init`
   measures the next one.

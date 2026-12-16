@@ -10,6 +10,8 @@ import (
 	"net/netip"
 	"net/url"
 	"time"
+
+	"hyperspike.io/crucible/internal/attest"
 )
 
 // Server is a boot server on one network: the proxyDHCP answers and the files
@@ -24,7 +26,9 @@ type Server struct {
 	Images string
 	// Machines is the directory with each machine's config.
 	Machines string
-	Log      *slog.Logger
+	// Attest gives nodes their secrets, at the same address. Optional.
+	Attest *attest.Server
+	Log    *slog.Logger
 }
 
 // Run serves until ctx is done.
@@ -37,12 +41,17 @@ func (s *Server) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	mux := http.NewServeMux()
+	mux.Handle("/", handler)
+	if s.Attest != nil {
+		s.Attest.Register(mux)
+	}
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", address.String())
 	if err != nil {
 		return err
 	}
 	// No limit on writing: a slow network may need minutes for a root.
-	files := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
+	files := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	proxy := &ProxyDHCP{
 		Address:   address.Addr(),
 		Installer: &url.URL{Scheme: "http", Host: address.String(), Path: InstallerPath},
