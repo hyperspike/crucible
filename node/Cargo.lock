@@ -40,9 +40,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-dm"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "crucible-init"
 version = "0.1.0"
 dependencies = [
+ "crucible-dm",
  "crucible-init-api",
  "libc",
  "nix 0.32.0",
@@ -56,6 +64,15 @@ version = "0.1.0"
 name = "crucible-kexec-test"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "nix 0.32.0",
+]
+
+[[package]]
+name = "crucible-var"
+version = "0.1.0"
+dependencies = [
+ "crucible-dm",
  "libc",
  "nix 0.32.0",
 ]
