@@ -85,6 +85,10 @@ pub struct Kubeadm {
     /// cluster's CA, and sends back a certificate for this key
     /// (docs/self-managed.md, "The cluster's CA").
     pub admin: Option<String>,
+    /// For a node that joins: whether it's to be a control-plane node. Those
+    /// that are there give it the cluster's keys only if this says so.
+    #[serde(default)]
+    pub control_plane: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -143,6 +147,16 @@ impl Machine {
         }
         if m.kubeadm.admin.is_some() && m.secrets.is_none() {
             return Err("a node that makes a cluster needs a secrets server, to send the admin's certificate to".into());
+        }
+        if m.kubeadm.control_plane {
+            if m.kubeadm.action != Action::Join || m.secrets.is_none() || m.api_servers.is_empty() {
+                return Err(
+                    "kubeadm.controlPlane is for a node that joins, with a secrets server and apiServers".into()
+                );
+            }
+            if !m.kubeadm.config.contains("sha256:") {
+                return Err("a control-plane node's kubeadm config needs caCertHashes".into());
+            }
         }
         if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
             return Err("recoveryKey isn't what `crucible recovery keygen` prints".into());

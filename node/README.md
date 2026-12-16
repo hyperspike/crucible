@@ -70,11 +70,12 @@ kernel; after that a change to the Rust code only relinks it.
   a blank machine becomes a node over the network, that a reinstall keeps
   `/var` and takes a newer config, and that an altered root, another site's
   config or a planted one changes nothing.
-- `test/cluster.py` — checks that three blank VMs become a cluster, the last two
+- `test/cluster.py` — checks that four blank VMs become a cluster, the last three
   through its own `Machine`s, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
-  it comes back after every node reboots at once.
+  it comes back after every node reboots at once. Then it powers off each of the
+  three control-plane nodes in turn.
 
 ## The machine config
 
@@ -124,6 +125,24 @@ kubectl config use-context site
 
 The certificate is good for a day, so set up another way in before then. The
 node's clock has to be right, or the server refuses it.
+
+### More control-plane nodes
+
+Their configs have `"action": "Join"` and `"controlPlane": true`, and their
+kubeadm configuration has `controlPlane` and `caCertHashes`. Install them one at
+a time. Every node's config lists the control-plane nodes' API servers:
+
+```json
+"apiServers": ["10.0.0.11:6443", "10.0.0.12:6443", "10.0.0.13:6443"]
+```
+
+The agent listens on `127.0.0.1:7443` and passes connections on to one that
+answers. kubeadm's `controlPlaneEndpoint` (on the first node) and
+`apiServerEndpoint` (on the others) are that address.
+
+A control-plane node gives a new one the cluster's keys over port 7444; see
+[how it decides](../docs/self-managed.md#more-control-plane-nodes). The nodes'
+network has to let them reach that port, 6443, and etcd's 2379 and 2380.
 
 ## /var
 

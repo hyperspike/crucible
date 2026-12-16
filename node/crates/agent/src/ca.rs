@@ -78,7 +78,7 @@ pub fn forget() -> Result<()> {
 }
 
 impl Ca {
-    fn make(now: SystemTime) -> Result<Self> {
+    pub fn make(now: SystemTime) -> Result<Self> {
         let key = SigningKey::generate();
         let spki = SubjectPublicKeyInfoOwned::from_key(key.verifying_key())?;
         let name: Name = CA_NAME.parse()?;

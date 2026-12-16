@@ -68,5 +68,5 @@ jobs:
       - name: Install a blank machine over the network
         run: make node-test-install
 
-      - name: Make a cluster of three blank machines and reboot it
+      - name: Make a cluster of four blank machines, reboot it and lose some
         run: make node-test-cluster

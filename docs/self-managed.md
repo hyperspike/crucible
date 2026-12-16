@@ -415,13 +415,13 @@ the site's offline `recoveryKey`, because that opens `/var`. Without a
 `recoveryKey` there's another risk: if the node's TPM is lost, so is the CA's
 key. The node logs a warning then.
 
-**Only one control-plane node works so far**, and it has the only copy of the
-key. The next section is how there will be more.
+With one control-plane node, that's the only copy of the key. The next section is
+how there are more.
 
 ### More control-plane nodes
 
-Status: proposal. Tracked in
-[#53](https://github.com/hyperspike/crucible/issues/53).
+Tracked in [#53](https://github.com/hyperspike/crucible/issues/53). Built,
+except where it says otherwise.
 
 Three control-plane nodes keep a cluster working when one of them is lost. Two
 are no better than one, because etcd needs a majority. The second and third
@@ -434,27 +434,31 @@ whatever the API server says is a control-plane node:
 
 1. The site says which machine is one, in its signed machine config:
    `"action": "Join"` with `"controlPlane": true`.
-2. The machine attests as usual, and also asks for the cluster's keys. It sends
-   its signed machine config along. The server records the request on the
-   `Machine`, and answers that the keys aren't there yet.
-3. The agent on a control-plane node sees the request. It checks the config's
-   signature against the site key that its own TPM remembers, that the config
-   is for this machine and says `controlPlane`, and that the machine's ID is
-   the hash of the endorsement key in the request.
-4. It encrypts the keys to that endorsement key, the way [a disk's key is
-   transferred](node-trust.md#a-new-tpm-for-an-old-var), and puts the result in
-   a Secret.
-5. The machine asks again, gets it once it has attested, and joins. The agent
-   that made the Secret deletes it when the node has joined, or after an hour.
+2. The new machine connects to a control-plane node in `apiServers`, on port
+   7444, and sends its signed config and its TPM's public keys.
+3. The agent there checks the config's signature against the site key that its
+   own TPM remembers, that the config says `controlPlane`, and that it's for
+   the machine whose ID is the hash of that endorsement key. It answers with a
+   random number.
+4. The machine attests to the server its config names, which
+   [signs that number](node-attestation.md#being-vouched-for) along with the
+   machine's ID. So the server says that the machine runs the site's OS now.
+5. The agent checks that signature, encrypts the keys to the machine's TPM and
+   sends them.
+6. The machine checks that the CA is the one in its kubeadm config's
+   `caCertHashes` and that it got that CA's key. Then it gets its token, gives
+   up attesting, and joins.
 
-So neither the boot server nor someone who can write any object in the cluster
-can get the keys sent to a machine that the site didn't choose. What remains:
+So two parties have to agree: the site, which signed the config, and its
+server, which saw the machine attest. Neither the server alone nor someone who
+can write any object in the cluster can get the keys sent elsewhere. Nothing is
+stored on the way. What remains:
 
-- The TPM decrypts whatever OS is running. Someone who has the chosen machine
-  itself, boots something else on it and can read that Secret gets the keys.
-  That's why it's deleted.
 - A config that was once signed for a control-plane machine stays valid proof.
-  A machine that's no longer trusted has to lose `accepted` on its `Machine`.
+  Until withdrawing a machine is built, that means a machine taken out of the
+  control plane can ask for the keys again, if the server still accepts it.
+- Whoever has the server's key and a machine that the site chose can vouch for
+  that machine whatever it runs.
 
 kubeadm's `--upload-certs` isn't used. It stores the same keys under a symmetric
 key that would have to reach the node some other way.

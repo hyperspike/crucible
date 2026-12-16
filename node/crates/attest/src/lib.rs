@@ -28,6 +28,7 @@ const CLUSTER_QUOTE: &[u8] = b"crucible attest v1 quote, new cluster\n";
 const ANSWER_KEY: &[u8] = b"crucible attest v1 answer";
 const ANSWER: &[u8] = b"crucible attest v1 answer\n";
 const BEGIN: &[u8] = b"crucible attest v1 begin\n";
+const VOUCH: &[u8] = b"crucible attest v1 vouch\n";
 const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What a node can ask for.
@@ -40,6 +41,9 @@ pub enum Want {
     VarKey,
     /// The key this node gave the server before. `fetch_boot_key` asks for it.
     BootKey,
+    /// The server's word that this machine attested. `get_vouched_for` asks
+    /// for it.
+    Vouch,
 }
 
 /// The answer, with what was asked for.
@@ -54,6 +58,7 @@ struct Sealed {
     join_token: Option<String>,
     var_key: Option<String>,
     boot_key: Option<String>,
+    vouch: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -91,6 +96,8 @@ struct Finish {
     boot_key_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     give_boot_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vouch_nonce: Option<String>,
 }
 
 /// What the node that makes a cluster tells the site about it. Both are
@@ -132,11 +139,28 @@ struct Ask<'a> {
     cluster: Option<&'a NewCluster>,
     boot_key_id: Option<&'a str>,
     give_boot_key: Option<&'a Secret>,
+    vouch_nonce: Option<&'a [u8]>,
+}
+
+/// Attests, and returns the server's signature that says so to whoever made the
+/// nonce. They check it with `check_vouch`.
+pub fn get_vouched_for(url: &str, server: &str, nonce: &[u8], log: impl Fn(&str)) -> Result<String> {
+    let ask = Ask { want: &[Want::Vouch], vouch_nonce: Some(nonce), ..Ask::default() };
+    Ok(exchange(url, server, &ask, TIMEOUT, log)?.vouch.ok_or("the server didn't vouch for this machine")?)
+}
+
+/// Whether a server says that a machine attested after this nonce was made.
+pub fn check_vouch(server: &str, machine: &str, nonce: &[u8; 32], vouch: &str) -> Result<()> {
+    verify(&server_key(server)?, &[VOUCH, machine.as_bytes(), nonce].concat(), vouch)
+}
+
+fn server_key(server: &str) -> Result<VerifyingKey> {
+    Ok(VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
+        .map_err(|_| "the secrets server's key isn't a P-256 public key")?)
 }
 
 fn exchange(url: &str, server: &str, ask: &Ask, timeout: Duration, log: impl Fn(&str)) -> Result<Sealed> {
-    let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
-        .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
+    let server = server_key(server)?;
     let mut tpm = Tpm::open()?;
     let certificate = certificate(&mut tpm, &log);
     let mut attester = Attester::new(&mut tpm)?;
@@ -157,12 +181,14 @@ fn exchange(url: &str, server: &str, ask: &Ask, timeout: Duration, log: impl Fn(
             Some(key) => Some(STANDARD.encode(bootkey::seal(key, &secret, &transcript(&[&begin, &challenged]))?)),
             None => None,
         },
+        vouch_nonce: ask.vouch_nonce.map(|n| STANDARD.encode(n)),
     })?;
     let answer = post(url, "attest/finish", &finish, timeout)?;
     let secrets = open(&answer, &server, &secret, &transcript(&[&begin, &challenged, &finish]))?;
     if secrets.join_token.is_some() != ask.want.contains(&Want::JoinToken)
         || secrets.var_key.is_some() != ask.want.contains(&Want::VarKey)
         || secrets.boot_key.is_some() != ask.want.contains(&Want::BootKey)
+        || secrets.vouch.is_some() != ask.want.contains(&Want::Vouch)
     {
         return Err("the answer isn't what this node asked for".into());
     }
@@ -312,6 +338,21 @@ mod tests {
         ] {
             assert!(check(bad).err().unwrap().contains(why), "{why}");
         }
+    }
+
+    #[test]
+    fn a_vouch_is_for_one_machine_and_nonce() {
+        use p256::pkcs8::EncodePublicKey;
+        let server = SigningKey::from_slice(&[1; 32]).unwrap();
+        let key = STANDARD.encode(server.verifying_key().to_public_key_der().unwrap());
+        let machine = "aa".repeat(32);
+        // internal/attest pins the same message.
+        let message = [&b"crucible attest v1 vouch\n"[..], machine.as_bytes(), &[7; 32]].concat();
+        let signature: Signature = server.sign(&message);
+        let vouch = STANDARD.encode(signature.to_der());
+        assert!(check_vouch(&key, &machine, &[7; 32], &vouch).is_ok());
+        assert!(check_vouch(&key, &machine, &[8; 32], &vouch).is_err());
+        assert!(check_vouch(&key, &"ab".repeat(32), &[7; 32], &vouch).is_err());
     }
 
     #[test]

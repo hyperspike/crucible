@@ -106,6 +106,16 @@ pub fn accept(envelope: &[u8], tpm: &mut Tpm) -> Result<String> {
     Ok(config)
 }
 
+/// Checks another machine's signed config and returns the config in it. It has
+/// to be from the site that this machine belongs to. Whether that machine has
+/// had a newer one since, only its own TPM knows.
+pub fn verify_other(envelope: &[u8], machine: &str, tpm: &mut Tpm) -> Result<String> {
+    let known = tpm.load(SITE)?.ok_or("this machine has no site")?;
+    let (site, payload) = signed(envelope)?;
+    of_site(&site, &Record::decode(&known.0)?)?;
+    Ok(body_for(machine, &payload)?.config.get().to_owned())
+}
+
 /// Measures the site of a machine that has one, so that it can attest before
 /// it has settled on a machine config.
 pub fn measure_site(tpm: &mut Tpm) -> Result<()> {
@@ -178,7 +188,8 @@ fn check_with(envelope: &[u8], tpm: &mut Tpm) -> Result<(String, Record, Option<
     Ok((config, record, known))
 }
 
-fn check(envelope: &[u8], machine: &str, known: Option<&Record>) -> Result<(String, Record)> {
+/// The SHA-256 of the site's key that signed a config, and the payload.
+fn signed(envelope: &[u8]) -> Result<([u8; 32], Vec<u8>)> {
     let envelope: Envelope = serde_json::from_slice(envelope).map_err(|e| format!("it isn't a signed config: {e}"))?;
     if envelope.payload_type != PAYLOAD_TYPE {
         return Err(format!("it's a {}, not a {PAYLOAD_TYPE}", envelope.payload_type).into());
@@ -191,17 +202,28 @@ fn check(envelope: &[u8], machine: &str, known: Option<&Record>) -> Result<(Stri
     let key = VerifyingKey::from_public_key_der(&site).map_err(|_| "its keyid isn't a P-256 public key")?;
     let signature = Signature::from_der(&STANDARD.decode(&signature.sig)?).map_err(|_| "its signature is malformed")?;
     key.verify(&signed_bytes(&payload), &signature).map_err(|_| "its signature is wrong")?;
+    Ok((Sha256::digest(&site).into(), payload))
+}
 
-    let record =
-        |serial| Record { site: Sha256::digest(&site).into(), serial, payload: Sha256::digest(&payload).into() };
-    if known.is_some_and(|k| k.site != record(0).site) {
-        return Err("it's signed by another site than this machine belongs to".into());
-    }
-    let body: Payload = serde_json::from_slice(&payload)?;
+fn of_site(site: &[u8; 32], known: &Record) -> Result<()> {
+    if known.site == *site { Ok(()) } else { Err("it's signed by another site than this machine belongs to".into()) }
+}
+
+fn body_for<'a>(machine: &str, payload: &'a [u8]) -> Result<Payload<'a>> {
+    let body: Payload = serde_json::from_slice(payload)?;
     if body.machine != machine {
         return Err(format!("it's for machine {}, and this is {machine}", body.machine).into());
     }
-    let record = record(body.serial);
+    Ok(body)
+}
+
+fn check(envelope: &[u8], machine: &str, known: Option<&Record>) -> Result<(String, Record)> {
+    let (site, payload) = signed(envelope)?;
+    if let Some(known) = known {
+        of_site(&site, known)?;
+    }
+    let body = body_for(machine, &payload)?;
+    let record = Record { site, serial: body.serial, payload: Sha256::digest(&payload).into() };
     if let Some(known) = known {
         if record.serial < known.serial {
             return Err(format!("it's number {}, and this machine has had {}", record.serial, known.serial).into());

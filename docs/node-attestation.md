@@ -97,13 +97,14 @@ the node use that session's keys again.
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
-| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`. It's empty only with `giveBootKey` |
+| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`, `vouch`. It's empty only with `giveBootKey` |
 | `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
 | `eventLog` | The firmware's event log (`binary_bios_measurements`) |
 | `cluster` | Only from a node that makes a cluster, see [below](#a-new-cluster) |
 | `bootKeyID`, `giveBootKey` | Only to a [key server](#boot-keys) |
+| `vouchNonce` | Only with `vouch`: 32 bytes, see [below](#being-vouched-for) |
 
 The quote's `extraData` is
 `SHA-256("crucible attest v1 quote\n" || session secret)`, so it's fresh and
@@ -151,10 +152,22 @@ Inside is JSON with what the node asked for, and nothing else:
 | --- | --- |
 | `joinToken` | A token to join the cluster with, such as `abcdef.0123456789abcdef`. A server in a cluster makes it only when it's asked for |
 | `varKey` | The key of a `/var` that another machine made, encrypted to this machine's TPM by `crucible recovery transfer`, in base64 |
+| `vouch` | The server's [word](#being-vouched-for) that the machine attested, in base64 |
 | `bootKey` | The [boot key](#boot-keys) with the ID in `bootKeyID`, 32 bytes in base64 |
 
 If one of them isn't there the server refuses the request. The node refuses
 fields it doesn't know, and an answer without what it asked for.
+
+## Being vouched for
+
+A machine that's to be a control-plane node has to show [another control-plane
+node](self-managed.md#more-control-plane-nodes) that it attests. That node
+makes 32 random bytes, and the machine passes them on as `vouchNonce`. `vouch`
+is the server's ECDSA P-256 signature in ASN.1, with SHA-256, over
+`"crucible attest v1 vouch\n" || machine ID in hex || vouchNonce`.
+
+It says only that this machine attested after the number was made. Whether it
+may have the cluster's keys is for its signed machine config to say.
 
 ## Boot keys
 

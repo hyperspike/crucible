@@ -5,7 +5,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::ca::Ca;
+use crate::handover::{Keys, PKI};
 use crate::{Result, host};
 use crucible_config::{Action, Kubeadm};
 
@@ -29,19 +29,18 @@ pub fn hold_kubelet() -> Result<()> {
 }
 
 /// Runs `kubeadm init` or `kubeadm join`, with the configuration as given, and
-/// the CA of a cluster that this node makes.
-pub fn bootstrap(kubeadm: &Kubeadm, config: &str, ca: Option<&Ca>) -> Result<()> {
+/// keys that kubeadm is to use instead of making its own.
+pub fn bootstrap(kubeadm: &Kubeadm, config: &str, keys: &Keys) -> Result<()> {
     if fs::read_dir("/etc/kubernetes")?.next().is_some() {
         // What an attempt that didn't finish left behind. Nothing of value
         // can be in it: a node that ever joined has DONE.
         crate::log("undoing an unfinished kubeadm run");
         run(&["reset", "--force", "--cri-socket=unix:///run/crio/crio.sock"])?;
     }
-    if let Some(ca) = ca {
-        let pki = Path::new("/etc/kubernetes/pki");
-        fs::create_dir_all(pki)?;
-        host::write(&pki.join("ca.crt"), &ca.certificate, 0o644)?;
-        host::write(&pki.join("ca.key"), ca.key.as_bytes(), 0o600)?;
+    for (name, content) in keys {
+        let path = Path::new(PKI).join(name);
+        fs::create_dir_all(path.parent().ok_or("no directory")?)?;
+        host::write(&path, content, if name.ends_with(".key") { 0o600 } else { 0o644 })?;
     }
     // Only ever in memory, because it can hold a token: /run is a tmpfs.
     host::write(Path::new(CONFIG), config, 0o600)?;
@@ -56,7 +55,7 @@ pub fn bootstrap(kubeadm: &Kubeadm, config: &str, ca: Option<&Ca>) -> Result<()>
     run(&[&[action, "--config", CONFIG], hide].concat())?;
     fs::remove_file(CONFIG)?;
     host::write(Path::new(DONE), "", 0o644)?;
-    if ca.is_some() {
+    if kubeadm.action == Action::Init {
         crate::ca::forget()?; // kubeadm keeps it from here on
     }
     crate::log(&format!("kubeadm {action} is done"));
