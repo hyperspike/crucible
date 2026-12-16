@@ -23,6 +23,8 @@
 - [Self-managed clusters](self-managed.md) (design): the provider roadmap,
   and the kubeadm-based distribution crucible will run where no cloud runs
   the control plane.
+- [Trusting and repairing nodes](node-trust.md) (design): what a node proves
+  when it boots, what survives on `/var`, kexec, and repair without a person.
 - [On-prem plan](on-prem.md) (design): running Rook/Ceph on bare metal,
   with Multus beside Cilium.
 
