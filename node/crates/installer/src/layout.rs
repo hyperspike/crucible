@@ -131,6 +131,19 @@ impl Target {
         Ok(true)
     }
 
+    /// The record that opens a finished /var without the TPM it was made with
+    /// (crates/recovery), if the node left one.
+    pub fn recovery_record(&mut self) -> Result<Option<Vec<u8>>> {
+        let Some([.., var]) = self.existing else { return Ok(None) };
+        if !self.has_var()? {
+            return Ok(None);
+        }
+        let mut record = vec![0; crucible_recovery::SIZE];
+        self.file.seek(SeekFrom::Start(var.start + crucible_recovery::OFFSET))?;
+        self.file.read_exact(&mut record)?;
+        Ok(record.starts_with(crucible_recovery::MAGIC).then_some(record))
+    }
+
     /// Writes a node to the disk. The first sector of the EFI system partition
     /// is wiped first and written last: without it the firmware finds nothing
     /// to boot and goes on to the network, so an install that's cut off starts
@@ -311,6 +324,10 @@ mod tests {
             image.write(var + VAR_HEADER, b"data");
             let mut t = image.open(block);
             assert!(t.has_var().unwrap());
+            assert_eq!(t.recovery_record().unwrap(), None);
+            image.write(var + 4096, b"crucible-recovery 1\nand the rest");
+            let record = image.open(block).recovery_record().unwrap().unwrap();
+            assert_eq!(record, image.read(var + 4096, 4096));
             install(&mut t, 2, b"newer");
             assert_eq!(on_esp(&image, KERNEL), [2; 9000]);
             assert_eq!(on_esp(&image, "crucible/machine.json"), b"newer");

@@ -314,6 +314,7 @@ dependencies = [
  "crucible-attest",
  "crucible-config",
  "crucible-net",
+ "crucible-recovery",
  "crucible-tpm",
  "crucible-trust",
  "fatfs",
@@ -348,6 +349,7 @@ dependencies = [
 name = "crucible-recovery"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "base64",
  "hpke",
  "sha2 0.11.3",
@@ -373,8 +375,13 @@ dependencies = [
 name = "crucible-var"
 version = "0.1.0"
 dependencies = [
+ "crucible-attest",
+ "crucible-config",
  "crucible-dm",
+ "crucible-net",
+ "crucible-recovery",
  "crucible-tpm",
+ "crucible-trust",
  "libc",
  "nix 0.32.0",
 ]

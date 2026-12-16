@@ -11,6 +11,8 @@
 //! mounting it fails. The start of the partition has a mark, and the key sealed
 //! to the site's recovery key (crates/recovery), which this never reads.
 
+mod takeover;
+
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
@@ -72,7 +74,21 @@ fn open(var: &Path, esp: &Path) -> Result<PathBuf> {
             }
             Ok(device)
         }
-        (None, true) => Err("it's encrypted, and this machine's TPM has no key for it".into()),
+        // The disk came from another machine, or this one has a new TPM.
+        (None, true) => {
+            require_secure_boot()?;
+            let key = takeover::fetch(&mut tpm, read_seed(esp)?)?;
+            let device = map(var, &key)?;
+            with_mounted(&device, "ext4", MsFlags::empty(), |_| Ok(()))
+                .map_err(|e| format!("the key that was transferred is for another disk: {e}"))?;
+            // Only a key that opens it: from here on this machine takes no other.
+            tpm.store(VAR_KEY, &key)?;
+            log("took over another machine's /var, and stored its key in the TPM");
+            if let Err(e) = take_newer(&device, esp) {
+                log(&format!("couldn't take the machine config of a reinstall: {e}"));
+            }
+            Ok(device)
+        }
         (None, false) => {
             // Without it PCR 7 vouches for nothing, and the key would open
             // for any OS.

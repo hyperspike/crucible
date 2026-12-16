@@ -3,6 +3,7 @@ package recovery
 import (
 	"bytes"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,5 +92,28 @@ func TestKeyRoundTrip(t *testing.T) {
 	}
 	if _, err := ParseKey(k.Public()); err == nil {
 		t.Error("took a public key for a private one")
+	}
+}
+
+// What node/crates/recovery's test opens.
+func TestWrapsForTheNode(t *testing.T) {
+	head := slices.Concat([]byte(transferMagic), []byte(strings.Repeat("ab", 32)), []byte(strings.Repeat("cd", 32)),
+		[]byte("\x00\x0acredential"), []byte("\x00\x06secret"))
+	blob, err := wrap(bytes.Repeat([]byte{3}, 32), head, bytes.Repeat([]byte{0x5a}, KeySize))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const path = "../../node/crates/recovery/testdata/transfer"
+	if os.Getenv("CRUCIBLE_WRITE_TRANSFER") != "" {
+		if err := os.WriteFile(path, blob, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(blob, want) {
+		t.Error("it changed, so nodes can't open it")
 	}
 }

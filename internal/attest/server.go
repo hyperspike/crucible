@@ -194,13 +194,13 @@ func (s *Server) begin(purpose purpose) func(context.Context, []byte) (string, [
 				return machine.ID, nil, err
 			}
 		}
-		ak, name, err := attestationKey(req.AttestationKey)
+		ak, name, err := AttestationKey(req.AttestationKey)
 		if err != nil {
 			return machine.ID, nil, fmt.Errorf("attestation key: %w", err)
 		}
 		secret := make([]byte, 32)
 		_, _ = rand.Read(secret) // never fails
-		credential, encrypted, err := makeCredential(req.EndorsementKey, name, secret)
+		credential, encrypted, err := MakeCredential(req.EndorsementKey, name, secret)
 		if err != nil {
 			return machine.ID, nil, fmt.Errorf("endorsement key: %w", err)
 		}

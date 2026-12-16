@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 use crucible_config::{Cidr, Interface, Machine, Network};
 use crucible_tpm::{Tpm, VAR_KEY};
 use dhcp::Lease;
-use disk::Holds;
+use disk::{Disk, Holds};
 use layout::{Contents, Target};
 use release::Release;
 
@@ -72,7 +72,16 @@ fn run() -> Result<()> {
     // has a config can be installed without, if the server takes no
     // announcements.
     let macs = crucible_net::bring_up()?.iter().map(mac).collect();
-    match crucible_attest::announce(&server.base, &mut tpm, &crucible_attest::Facts::new(macs), log) {
+    let mut facts = crucible_attest::Facts::new(macs);
+    if tpm.load(VAR_KEY)?.is_none() {
+        // A disk from another machine, or from this one before it got another
+        // TPM. The site can give this TPM its key (docs/node-trust.md).
+        facts.recovery_record = recovery_record().unwrap_or_else(|e| {
+            log(&format!("can't look for another machine's /var: {e}"));
+            None
+        });
+    }
+    match crucible_attest::announce(&server.base, &mut tpm, &facts, log) {
         Ok(()) => log("announced this machine to the site"),
         Err(e) => log(&format!("can't announce this machine: {e}")),
     }
@@ -92,10 +101,7 @@ fn run() -> Result<()> {
                     clear the TPM in the firmware's setup"
             .into());
     }
-    let mut block = 0;
-    // SAFETY: the file is open for the call, and block is the int it fills.
-    unsafe { block_size(File::open(&disk.path)?.as_raw_fd(), &mut block)? };
-    let mut target = Target::open(&disk.path, disk.size, u32::try_from(block)?, disk.holds)?;
+    let mut target = open(disk)?;
     log(&format!(
         "installing {} on {} ({} {}){}",
         machine.hostname,
@@ -109,6 +115,26 @@ fn run() -> Result<()> {
     boot::set(&esp)?;
     log("installed");
     Ok(())
+}
+
+fn open(disk: &Disk) -> Result<Target> {
+    let mut block = 0;
+    // SAFETY: the file is open for the call, and block is the int it fills.
+    unsafe { block_size(File::open(&disk.path)?.as_raw_fd(), &mut block)? };
+    Target::open(&disk.path, disk.size, u32::try_from(block)?, disk.holds)
+}
+
+/// The recovery record of the one disk that has a node's /var.
+fn recovery_record() -> Result<Option<Vec<u8>>> {
+    let mut found = None;
+    for disk in disk::find()?.iter().filter(|d| d.holds == Holds::Node) {
+        let Some(record) = open(disk)?.recovery_record()? else { continue };
+        log(&format!("{} has another machine's /var", disk.path.display()));
+        if found.replace(record).is_some() {
+            return Err("two disks have one".into());
+        }
+    }
+    Ok(found)
 }
 
 /// The boot server, on the network it was found on.

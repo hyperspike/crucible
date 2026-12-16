@@ -13,7 +13,7 @@
 // the seed function or job in a workload account, project or subscription; keygen makes a seed key for a
 // seed installed by hand. netboot installs bare-metal machines that boot from
 // the network. recovery makes the offline key that opens a node's /var when its
-// TPM is lost, and opens one with it.
+// TPM is lost, opens one with it, and gives one to a new machine.
 package main
 
 import (
@@ -59,8 +59,9 @@ Usage:
   crucible netboot --interface <name> [flags]                 install bare-metal machines that boot from the
                                                              network (experimental: machines aren't
                                                              authenticated yet)
-  crucible recovery keygen|open [flags]                       make the site's offline recovery key, or open the
-                                                             disk of a node whose TPM is lost
+  crucible recovery keygen|open|transfer [flags]              make the site's offline recovery key, and with it
+                                                             open the disk of a node whose TPM is lost, or
+                                                             give it to a new machine
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
