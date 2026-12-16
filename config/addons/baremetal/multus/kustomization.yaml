@@ -1,0 +1,12 @@
+# Multus's thick plugin, with its directories where a crucible node has them.
+# hack/seed-manifests.sh puts upstream's manifest beside this file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - upstream.yaml
+images:
+  - name: ghcr.io/k8snetworkplumbingwg/multus-cni
+    newTag: ${MULTUS_VERSION}-thick
+patches:
+  - path: config.yaml
+  - path: daemonset.yaml

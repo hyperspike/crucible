@@ -14,6 +14,9 @@ FIRMWARE = Path("/usr/share/OVMF")
 OWNER = "2f4d9c1e-6a53-4b0f-9b57-6f0f3a6d8c21"  # an arbitrary owner GUID for our key
 KVM = os.access("/dev/kvm", os.R_OK | os.W_OK)
 TIMEOUT = 120 if KVM else 600
+# By default an emulated VM caches up to 1 GiB of translated code besides its
+# memory, too much for three of them in Docker Desktop.
+ACCEL = "kvm" if KVM else "tcg,tb-size=256"
 PANIC = r"Kernel panic - not syncing"
 
 
@@ -26,7 +29,7 @@ class VM:
         qmp = work / "qmp"
         self.process = subprocess.Popen([
             "qemu-system-x86_64", "-nodefaults", "-display", "none", "-no-reboot",
-            "-machine", "q35,smm=on", "-accel", "kvm" if KVM else "tcg",
+            "-machine", "q35,smm=on", "-accel", ACCEL,
             "-cpu", "host" if KVM else "max", "-smp", str(cpus), "-m", str(memory),
             "-global", "driver=cfi.pflash01,property=secure,value=on",
             "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={FIRMWARE}/OVMF_CODE_4M.secboot.fd",
@@ -75,8 +78,11 @@ class VM:
         self.process.wait()
 
     def ctrl_alt_delete(self):
-        """Asks crucible-init to reboot, and waits for QEMU to exit."""
+        """Asks crucible-init to reboot."""
         self.command("send-key", keys=[{"type": "qcode", "data": k} for k in ("ctrl", "alt", "delete")])
+
+    def wait_down(self):
+        """Waits for QEMU to exit after a clean shutdown."""
         self.wait(r"crucible-init: going down")
         assert self.process.wait(TIMEOUT) == 0, "QEMU failed"
         assert "/var unmounted" in self.output(), "/var wasn't unmounted"

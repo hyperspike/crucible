@@ -1,0 +1,13 @@
+[package]
+name = "crucible-kexec-test"
+description = "PID 1 of a test kernel, which tries to kexec what a node must refuse"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+nix = { version = "0.32", features = ["fs", "mount", "reboot"] }
+
+[lints]
+workspace = true

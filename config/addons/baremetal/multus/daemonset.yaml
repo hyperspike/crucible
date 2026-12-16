@@ -1,0 +1,32 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: kube-multus-ds
+  namespace: kube-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: kube-multus
+          # Upstream's 50Mi is too little when many pods start at once, as
+          # they do after a reboot, and its CPU limit slows every one of them.
+          resources:
+            limits:
+              $patch: replace
+              memory: 256Mi
+          volumeMounts:
+            # The path has to be the same in the pod as on the host.
+            - mountPath: /opt/cni/bin
+              $patch: delete
+            - name: cnibin
+              mountPath: /var/lib/cni/bin
+            - name: cilium-cni
+              mountPath: /host/etc/cni/cilium.d
+      volumes:
+        - name: cnibin
+          hostPath:
+            path: /var/lib/cni/bin
+        - name: cilium-cni
+          hostPath:
+            path: /etc/cni/cilium.d
+            type: DirectoryOrCreate

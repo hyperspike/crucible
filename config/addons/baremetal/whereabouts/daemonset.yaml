@@ -1,0 +1,14 @@
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: whereabouts
+  namespace: kube-system
+spec:
+  template:
+    spec:
+      # A node without it can't start pods with a storage interface.
+      priorityClassName: system-node-critical
+      volumes:
+        - name: cnibin
+          hostPath:
+            path: /var/lib/cni/bin
