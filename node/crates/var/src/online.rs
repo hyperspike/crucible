@@ -16,6 +16,9 @@ use crucible_tpm::{Attester, Secret, Tpm};
 
 use crate::{Result, log};
 
+/// How long one key server may take before the next is asked.
+const SERVER: Duration = Duration::from_secs(10);
+
 /// Gets the key of another machine's /var. `config` is what the installer
 /// left: the one on /var can't be read yet, and is the old machine's.
 pub fn take_over(tpm: &mut Tpm, config: Option<Secret>) -> Result<Secret> {
@@ -45,11 +48,7 @@ pub fn take_over(tpm: &mut Tpm, config: Option<Secret>) -> Result<Secret> {
 /// Opens the disk's key with a key server's. Returns the machine config that
 /// was used too, the first of these that the site signed for this node and
 /// that names a server.
-pub fn unlock(
-    tpm: &mut Tpm,
-    configs: impl Iterator<Item = Vec<u8>>,
-    wrapped: &Wrapped,
-) -> Result<(Vec<u8>, Secret)> {
+pub fn unlock(tpm: &mut Tpm, configs: impl Iterator<Item = Vec<u8>>, wrapped: &Wrapped) -> Result<(Vec<u8>, Secret)> {
     let mut why = String::from("there's no machine config on the EFI system partition");
     let mut usable = None;
     for config in configs {
@@ -82,10 +81,7 @@ pub fn unlock(
 }
 
 fn ask(server: &Secrets, id: &str) -> Result<BootKey> {
-    let want = [Want::BootKey(id.into())];
-    BootKey::from_bytes(
-        crucible_attest::fetch(&server.url, &server.key, &want, None, log)?.boot_key.ok_or("the server has none")?,
-    )
+    BootKey::new(crucible_attest::fetch_boot_key(&server.url, &server.key, id, SERVER, log)?)
 }
 
 fn accept(tpm: &mut Tpm, config: &[u8]) -> Result<Machine> {

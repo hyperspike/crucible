@@ -8,6 +8,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -19,6 +20,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, host, log, recovery};
 
+/// A server that's down mustn't hold the node up for long.
+const SERVER: Duration = Duration::from_secs(5);
 const STATE: &str = "/var/lib/crucible/boot-key.json";
 
 #[derive(Serialize, Deserialize)]
@@ -47,7 +50,7 @@ impl State {
     }
 
     fn key(&self) -> Result<BootKey> {
-        BootKey::from_bytes(STANDARD.decode(&self.key)?)
+        BootKey::new(Secret(STANDARD.decode(&self.key)?))
     }
 }
 
@@ -100,7 +103,8 @@ pub fn keep(machine: &Machine) -> Result<()> {
     let mut state = match State::load(&id)? {
         Some(state) => state,
         None => {
-            let state = State { machine: id, key: STANDARD.encode(BootKey::generate()?.as_bytes()), given: Vec::new() };
+            let state =
+                State { machine: id, key: STANDARD.encode(&BootKey::generate()?.secret().0), given: Vec::new() };
             // Before any server has it: a server keeps every key it's given,
             // and only a few.
             state.save()?;
@@ -149,7 +153,7 @@ pub fn disk_key(tpm: &mut Tpm) -> Result<Secret> {
 }
 
 fn give(server: &Secrets, key: &BootKey) -> Result<()> {
-    crucible_attest::give_boot_key(&server.url, &server.key, key.as_bytes(), log)
+    crucible_attest::give_boot_key(&server.url, &server.key, key.secret(), SERVER, log)
 }
 
 fn on_esp<T>(how: MsFlags, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {

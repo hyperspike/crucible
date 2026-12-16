@@ -33,13 +33,12 @@ impl BootKey {
         Ok(Self(key))
     }
 
-    pub fn from_bytes(bytes: Vec<u8>) -> Result<Self> {
-        let key = Secret(bytes);
+    pub fn new(key: Secret) -> Result<Self> {
         if key.0.len() == Self::SIZE { Ok(Self(key)) } else { Err("that isn't a boot key".into()) }
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.0.0
+    pub fn secret(&self) -> &Secret {
+        &self.0
     }
 
     /// Tells a machine's boot keys apart. It says nothing about the key.
@@ -53,7 +52,7 @@ impl BootKey {
     }
 
     fn cipher(&self) -> Result<Aes256Gcm> {
-        let key = <&AesKey<Aes256Gcm>>::try_from(self.as_bytes()).map_err(|_| "that isn't a boot key")?;
+        let key = <&AesKey<Aes256Gcm>>::try_from(self.0.0.as_slice()).map_err(|_| "that isn't a boot key")?;
         Ok(Aes256Gcm::new(key))
     }
 }
@@ -157,9 +156,8 @@ mod tests {
 
     #[test]
     fn the_id_is_the_one_the_servers_use() {
-        // internal/attest works it out too.
-        let key = BootKey::from_bytes(vec![7; 32]).unwrap();
-        assert_eq!(key.id().len(), 16);
-        assert!(BootKey::from_bytes(vec![7; 31]).is_err());
+        // crates/attest and internal/attest pin the same one.
+        assert_eq!(BootKey::new(Secret(vec![7; 32])).unwrap().id(), "4bc4628c3e4bd2fa");
+        assert!(BootKey::new(Secret(vec![7; 31])).is_err());
     }
 }

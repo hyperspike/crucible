@@ -26,8 +26,8 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crucible_config::{Cidr, Interface, Machine, Network};
 use crucible_boot_key::{Held, held};
+use crucible_config::{Cidr, Interface, Machine, Network};
 use crucible_tpm::Tpm;
 use dhcp::Lease;
 use disk::{Disk, Holds};
@@ -94,7 +94,9 @@ fn run() -> Result<()> {
     let machine = Machine::parse(&json).map_err(|e| format!("the machine config isn't valid: {e}"))?;
 
     if matches!(held, Held::Wrapped(_)) && machine.boot_key.is_none() {
-        return Err("this node needs a key server to open its /var, and the machine config names none in bootKey".into());
+        return Err(
+            "this node needs a key server to open its /var, and the machine config names none in bootKey".into()
+        );
     }
 
     // Every disk has had the download's time to appear by now.
