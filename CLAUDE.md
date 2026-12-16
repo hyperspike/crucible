@@ -24,7 +24,9 @@ another cluster's cloud resources.
 - `api/v1alpha1/` — CRD types. `ProviderConfig` (cluster-scoped), the managed
   kinds `Network`, `Cluster`, `NodePool`, `Identity` (they share
   `ManagedSpec`/`ManagedStatus` in `common_types.go`, and implement
-  `Managed` in `managed.go`), and the hub-only `Seed`.
+  `Managed` in `managed.go`), the hub-only `Seed`, and `Machine`, the bare
+  metal inventory, which the boot server writes (`internal/attest/cluster.go`)
+  and which has no controller.
 - `pkg/provider/` — the `Provider` and `ExternalClient` interfaces every
   cloud implements, the registry, and `Ensure` (Observe, then Create or
   Update). `fake/` is an in-memory cloud for tests and dry runs. Real clouds
@@ -67,8 +69,9 @@ another cluster's cloud resources.
   agent, `crates/init-api` the socket between them, `crates/var` what opens
   the encrypted `/var` with the TPM's key, `crates/trust` what checks a
   signed machine config (`pkg/machineconfig` signs it), `crates/attest` what
-  gets a node its join token, `crates/installer` what
-  installs a blank machine. `Dockerfile` builds the
+  gets a node its join token, `crates/recovery` what seals the disk's key to
+  the site's offline key (`internal/recovery` opens it), `crates/installer`
+  what installs a blank machine. `Dockerfile` builds the
   kernel, udevd and the dm-verity root; `test/boot.py` boots them in a VM,
   `test/kexec.py` tries to kexec past Secure Boot (with `crates/kexec-test`),
   `test/var.py` attacks `/var`, `test/config.py` machine configs,

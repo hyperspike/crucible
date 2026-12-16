@@ -1,5 +1,7 @@
 //! The node's side of docs/node-attestation.md.
 
+mod announce;
+
 use std::fs;
 use std::time::Duration;
 
@@ -14,6 +16,8 @@ use p256::ecdsa::{Signature, VerifyingKey};
 use p256::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+pub use announce::{Facts, announce};
 
 const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
 const QUOTE: &[u8] = b"crucible attest v1 quote\n";
@@ -65,37 +69,54 @@ pub fn fetch(url: &str, server: &str, log: impl Fn(&str)) -> Result<Secrets> {
     let server = VerifyingKey::from_public_key_der(&STANDARD.decode(server)?)
         .map_err(|_| "the secrets server's key isn't a P-256 public key")?;
     let mut tpm = Tpm::open()?;
-    // Optional, and makers differ in how they store it. Whether to do without
-    // is up to the server.
-    let certificate = tpm.endorsement_certificate().unwrap_or_else(|e| {
-        log(&format!("attesting without the TPM maker's certificate: {e}"));
-        None
-    });
+    let certificate = certificate(&mut tpm, &log);
     let mut attester = Attester::new(&mut tpm)?;
-
-    let begin = serde_json::to_vec(&Begin {
-        endorsement_key: STANDARD.encode(&attester.endorsement_key),
-        endorsement_certificate: certificate.map(|c| STANDARD.encode(c)),
-        attestation_key: STANDARD.encode(&attester.attestation_key),
-    })?;
-    let challenged = post(url, "begin", &begin)?;
-    let challenge: Challenge = serde_json::from_slice(&challenged)?;
-    let secret = attester.activate(&STANDARD.decode(&challenge.credential)?, &STANDARD.decode(&challenge.secret)?)?;
+    let Begun { begin, challenged, session, secret } = begin(&mut attester, certificate, url, "attest/begin")?;
 
     let extra = Sha256::new().chain_update(QUOTE).chain_update(&secret.0).finalize();
     let quote = attester.quote(&extra.into())?;
     let finish = serde_json::to_vec(&Finish {
-        session: challenge.session,
+        session,
         quote: STANDARD.encode(quote.attest),
         signature: STANDARD.encode(quote.signature),
         pcrs: quote.pcrs.iter().map(|p| STANDARD.encode(p)).collect(),
         event_log: STANDARD.encode(fs::read(EVENT_LOG).map_err(|e| format!("the firmware's event log: {e}"))?),
     })?;
-    let answer = post(url, "finish", &finish)?;
+    let answer = post(url, "attest/finish", &finish)?;
     open(&answer, &server, &secret, &transcript([&begin, &challenged, &finish]))
 }
 
-fn post(url: &str, step: &str, body: &[u8]) -> Result<Vec<u8>> {
+/// Optional, and makers differ in how they store it. Whether to do without is
+/// up to the server.
+fn certificate(tpm: &mut Tpm, log: &impl Fn(&str)) -> Option<Vec<u8>> {
+    tpm.endorsement_certificate().unwrap_or_else(|e| {
+        log(&format!("going on without the TPM maker's certificate: {e}"));
+        None
+    })
+}
+
+/// The first half of an exchange, and the secret that only this machine's TPM
+/// could recover from it.
+struct Begun {
+    begin: Vec<u8>,
+    challenged: Vec<u8>,
+    session: String,
+    secret: Secret,
+}
+
+fn begin(attester: &mut Attester, certificate: Option<Vec<u8>>, url: &str, path: &str) -> Result<Begun> {
+    let begin = serde_json::to_vec(&Begin {
+        endorsement_key: STANDARD.encode(&attester.endorsement_key),
+        endorsement_certificate: certificate.map(|c| STANDARD.encode(c)),
+        attestation_key: STANDARD.encode(&attester.attestation_key),
+    })?;
+    let challenged = post(url, path, &begin)?;
+    let challenge: Challenge = serde_json::from_slice(&challenged)?;
+    let secret = attester.activate(&STANDARD.decode(&challenge.credential)?, &STANDARD.decode(&challenge.secret)?)?;
+    Ok(Begun { begin, challenged, session: challenge.session, secret })
+}
+
+fn post(url: &str, path: &str, body: &[u8]) -> Result<Vec<u8>> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(30)))
         // It only ever talks to the server the site named.
@@ -104,10 +125,10 @@ fn post(url: &str, step: &str, body: &[u8]) -> Result<Vec<u8>> {
         .build()
         .into();
     let mut answer = agent
-        .post(format!("{}/v1/attest/{step}", url.trim_end_matches('/')))
+        .post(format!("{}/v1/{path}", url.trim_end_matches('/')))
         .header("Content-Type", "application/json")
         .send(body)
-        .map_err(|e| format!("attest, {step}: {e}"))?;
+        .map_err(|e| format!("{path}: {e}"))?;
     Ok(answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)
 }
 

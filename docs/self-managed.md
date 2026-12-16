@@ -300,7 +300,9 @@ what decides who gets secrets.
 - The machine config, including the bootstrap token, is only handed to an
   accepted machine that has just attested. It is never in the boot image.
 
-That needs a new kind for the inventory:
+The [`Machine`](resources.md#machine) kind is the inventory. A person accepting
+a machine, the TPM's certificate and the facts are built; the pool, the BMC and
+the policy aren't. This is what it will become:
 
 ```yaml
 kind: Machine
@@ -615,8 +617,8 @@ operator must, or the cluster fails in a way nothing above prevents.
 - **Clock before TLS.** The agent syncs time before it fetches anything
   over TLS. A machine with a wrong hardware clock otherwise rejects every
   certificate, including the boot server's.
-- **Disk encryption.** `/var` is encrypted with LUKS, with the key sealed
-  to the TPM, so a disk taken out of the building is unreadable. See
+- **Disk encryption.** `/var` is encrypted with a key that only the node's
+  TPM has, so a disk taken out of the building is unreadable. See
   [Trusting and repairing nodes](node-trust.md#encryption).
 - **Firmware updates** come after the milestones below. Until then the agent
   reports firmware versions on the Machine's status.

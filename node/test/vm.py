@@ -1,6 +1,8 @@
 """UEFI VMs that run a node image, for the tests beside this file."""
 
 import base64
+import contextlib
+import datetime
 import hashlib
 import json
 import os
@@ -11,6 +13,11 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
 HERE = Path(__file__).resolve().parent
 FIRMWARE = Path("/usr/share/OVMF")
@@ -107,27 +114,62 @@ class VM:
         assert "/var unmounted" in self.output(), "/var wasn't unmounted"
 
 
+@contextlib.contextmanager
+def running_tpm(state):
+    """The machine's software TPM, for tpm2-tools while the machine is off."""
+    state.mkdir(exist_ok=True)
+    tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}", "--server",
+                            "type=tcp,port=2321", "--ctrl", "type=tcp,port=2322", "--flags",
+                            "not-need-init,startup-clear"])
+
+    def run(tool, *arguments):
+        for attempt in range(50):
+            done = subprocess.run([tool, "-T", "swtpm:host=127.0.0.1,port=2321", *arguments],
+                                  capture_output=True, text=True)
+            if done.returncode == 0:
+                return
+            time.sleep(0.1)
+        raise AssertionError(done.stderr)
+
+    try:
+        yield run
+    finally:
+        tpm.kill()
+        tpm.wait()
+
+
 def machine_id(state):
     """Makes a machine's software TPM in the directory, and returns what the
     node will call the machine. tpm2-tools works it out, not our own code."""
-    state.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        tpm = subprocess.Popen(["swtpm", "socket", "--tpm2", "--tpmstate", f"dir={state}", "--server",
-                                "type=tcp,port=2321", "--ctrl", "type=tcp,port=2322", "--flags",
-                                "not-need-init,startup-clear"])
-        try:
-            for attempt in range(50):
-                done = subprocess.run(["tpm2_createek", "-T", "swtpm:host=127.0.0.1,port=2321", "-G", "ecc",
-                                       "-c", f"{tmp}/context", "-u", f"{tmp}/public"], capture_output=True, text=True)
-                if done.returncode == 0:
-                    break
-                time.sleep(0.1)
-            assert done.returncode == 0, done.stderr
-            # A TPM2B_PUBLIC: two bytes of length, then what the name covers.
-            return hashlib.sha256(Path(f"{tmp}/public").read_bytes()[2:]).hexdigest()
-        finally:
-            tpm.kill()
-            tpm.wait()
+    with running_tpm(state) as run, tempfile.TemporaryDirectory() as tmp:
+        run("tpm2_createek", "-G", "ecc", "-c", f"{tmp}/context", "-u", f"{tmp}/public")
+        # A TPM2B_PUBLIC: two bytes of length, then what the name covers.
+        return hashlib.sha256(Path(f"{tmp}/public").read_bytes()[2:]).hexdigest()
+
+
+def certify_tpm(state, makers):
+    """Stores a certificate for the endorsement key in the TPM, as its maker
+    would, and writes that maker's own."""
+    when = {"not_valid_before": datetime.datetime(2020, 1, 1), "not_valid_after": datetime.datetime(2049, 1, 1)}
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "a TPM maker")])
+    key = ec.generate_private_key(ec.SECP256R1())
+
+    def certificate(subject, public, extension, critical):
+        builder = x509.CertificateBuilder(issuer_name=name, subject_name=subject, public_key=public,
+                                          serial_number=x509.random_serial_number(), **when)
+        return builder.add_extension(extension, critical).sign(key, hashes.SHA256())
+
+    root = certificate(name, key.public_key(), x509.BasicConstraints(True, None), True)
+    makers.write_bytes(root.public_bytes(serialization.Encoding.PEM))
+    with running_tpm(state) as run, tempfile.TemporaryDirectory() as tmp:
+        run("tpm2_createek", "-G", "ecc", "-c", f"{tmp}/context", "-u", f"{tmp}/public.pem", "-f", "pem")
+        public = serialization.load_pem_public_key(Path(f"{tmp}/public.pem").read_bytes())
+        usage = x509.ExtendedKeyUsage([x509.ObjectIdentifier("2.23.133.8.1")])
+        der = certificate(x509.Name([]), public, usage, False).public_bytes(serialization.Encoding.DER)
+        Path(f"{tmp}/certificate").write_bytes(der)
+        index = "0x01c0000a"
+        run("tpm2_nvdefine", index, "-C", "o", "-s", str(len(der)), "-a", "ownerwrite|ownerread|authread|no_da")
+        run("tpm2_nvwrite", index, "-C", "o", "-i", f"{tmp}/certificate")
 
 
 class Site:

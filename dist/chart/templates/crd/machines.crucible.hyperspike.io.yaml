@@ -1,0 +1,128 @@
+{{- if .Values.crd.enabled }}
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    {{- if .Values.crd.keep }}
+    "helm.sh/resource-policy": keep
+    {{- end }}
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: machines.crucible.hyperspike.io
+spec:
+  group: crucible.hyperspike.io
+  names:
+    kind: Machine
+    listKind: MachineList
+    plural: machines
+    singular: machine
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.accepted
+      name: Accepted
+      type: boolean
+    - jsonPath: .status.certificate
+      name: TPM
+      type: string
+    - jsonPath: .status.model
+      name: Model
+      type: string
+    - jsonPath: .status.serial
+      name: Serial
+      type: string
+    - jsonPath: .status.lastAttested
+      name: Attested
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          Machine is a bare metal machine at the cluster's site. The boot server makes
+          one for each machine that boots the installer, named after its TPM, and the
+          machine gets nothing until someone accepts it. Deleting a Machine, or no
+          longer accepting it, doesn't remove a node that has already joined.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: spec is what the site decided about the machine
+            properties:
+              acceptWithoutCertificate:
+                description: |-
+                  acceptWithoutCertificate accepts the machine even though its TPM's
+                  certificate isn't Verified. A program can then pretend to be a TPM, and
+                  to have booted whatever it likes, so set it only for a machine whose ID
+                  you got from the machine itself.
+                type: boolean
+              accepted:
+                description: |-
+                  accepted makes the machine one of the site's: once its TPM has proved
+                  what it booted, it gets a token to join this cluster with. Check that
+                  the machine is yours first, by its serial number for example.
+                type: boolean
+            type: object
+          status:
+            description: status is what the machine said of itself
+            properties:
+              certificate:
+                description: certificate says whether a maker vouches for the machine's
+                  TPM.
+                enum:
+                - Verified
+                - Unverified
+                - Missing
+                type: string
+              certificateIssuer:
+                description: certificateIssuer is who issued the TPM's certificate,
+                  if it's Verified.
+                type: string
+              lastAnnounced:
+                description: lastAnnounced is when the machine last booted the installer.
+                format: date-time
+                type: string
+              lastAttested:
+                description: lastAttested is when the machine last got a token to
+                  join with.
+                format: date-time
+                type: string
+              macs:
+                description: macs are the addresses of the machine's network cards.
+                items:
+                  type: string
+                type: array
+                x-kubernetes-list-type: atomic
+              manufacturer:
+                description: manufacturer of the machine, as its firmware has it.
+                type: string
+              model:
+                description: model of the machine, as its firmware has it.
+                type: string
+              serial:
+                description: serial number of the machine, as its firmware has it.
+                type: string
+            type: object
+        type: object
+        x-kubernetes-validations:
+        - message: a Machine's name is its ID, the SHA-256 of its TPM's endorsement
+            key in lower-case hex
+          rule: self.metadata.name.matches('^[0-9a-f]{64}$')
+    served: true
+    storage: true
+    subresources:
+      status: {}
+{{- end }}

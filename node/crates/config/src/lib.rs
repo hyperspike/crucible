@@ -26,6 +26,9 @@ pub struct Machine {
     /// Where the node gets what mustn't be in this document, which anyone
     /// near the boot server can read.
     pub secrets: Option<Secrets>,
+    /// The public half of a key the site keeps offline. It opens /var if the
+    /// TPM is lost (node/README.md).
+    pub recovery_key: Option<String>,
     /// Which disk to install on. Only the installer reads it.
     #[serde(default)]
     pub install_disk: InstallDisk,
@@ -142,8 +145,20 @@ impl Machine {
                 format!("kubeadm's config needs {JOIN_TOKEN} if there's a secrets server, and only then").into()
             );
         }
+        if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
+            return Err("recoveryKey isn't what `crucible recovery keygen` prints".into());
+        }
         Ok(m)
     }
+}
+
+/// Catches a key that was cut short or is of another kind, so that the
+/// installer refuses it. The agent finds out whether it's any good.
+fn is_recovery_key(key: &str) -> bool {
+    // An ML-KEM-768 and an X25519 public key, 1216 bytes, in base64.
+    key.strip_prefix("crucible-recovery-public-1:").is_some_and(|key| {
+        key.len() == 1622 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 /// Stands for the join token in kubeadm's configuration.
@@ -237,6 +252,13 @@ mod tests {
         assert!(with(secrets, JOIN_TOKEN).is_ok());
         assert!(with(secrets, "abcdef.0123456789abcdef").is_err());
         assert!(with("", JOIN_TOKEN).is_err());
+    }
+
+    #[test]
+    fn a_recovery_key_is_whole() {
+        assert!(is_recovery_key(&format!("crucible-recovery-public-1:{}", "A".repeat(1622))));
+        assert!(!is_recovery_key(&format!("crucible-recovery-public-1:{}", "A".repeat(1621))));
+        assert!(!is_recovery_key(&format!("crucible-recovery-private-1:{}", "A".repeat(1622))));
     }
 
     #[test]

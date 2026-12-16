@@ -14,6 +14,12 @@ import (
 	"path/filepath"
 	"slices"
 
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/clientcmd"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/internal/attest"
 	"hyperspike.io/crucible/internal/netboot"
 )
@@ -30,7 +36,14 @@ func runNetboot(ctx context.Context, args []string) error {
 	var a attestFlags
 	fs.StringVar(&a.secrets, "secrets", "",
 		"directory with <machine ID>.json, {\"joinToken\": \"...\"}, for each accepted machine. Nodes get them only after "+
-			"their TPM proves which machine they are and what they booted. Needs the next three")
+			"their TPM proves which machine they are and what they booted. Needs --secrets-key, --site-key and "+
+			"--kernel-certificate")
+	fs.StringVar(&a.namespace, "namespace", "",
+		"instead of --secrets: the namespace of the cluster's Machines. Machines are recorded there when they boot the "+
+			"installer, and each accepted one gets a join token of its own. Uses KUBECONFIG, or the pod's ServiceAccount")
+	fs.StringVar(&a.makers, "tpm-makers", "",
+		"root and intermediate certificates of the TPM makers you trust, in PEM. Optional; without them no machine's "+
+			"TPM is Verified")
 	fs.StringVar(&a.key, "secrets-key", "",
 		"this server's P-256 private key, in PEM. Its public half goes in machine configs")
 	fs.StringVar(&a.site, "site-key", "", "the public key that machine configs are signed with, in PEM")
@@ -60,11 +73,12 @@ func runNetboot(ctx context.Context, args []string) error {
 	return s.Run(ctx)
 }
 
-type attestFlags struct{ secrets, key, site, certificate, previous string }
+type attestFlags struct{ secrets, namespace, makers, key, site, certificate, previous string }
 
 func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, error) {
-	if a.secrets == "" || a.key == "" || a.site == "" || a.certificate == "" {
-		return nil, errors.New("--secrets, --secrets-key, --site-key and --kernel-certificate go together")
+	if (a.secrets == "") == (a.namespace == "") || a.key == "" || a.site == "" || a.certificate == "" {
+		return nil, errors.New("--secrets-key, --site-key and --kernel-certificate go together, " +
+			"with either --secrets or --namespace")
 	}
 	keyDER, err := readPEM(a.key, "PRIVATE KEY", "EC PRIVATE KEY")
 	if err != nil {
@@ -99,7 +113,25 @@ func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, er
 		}
 		policy.Kernels = append(policy.Kernels, digest)
 	}
-	server, err := attest.New(attest.Dir(a.secrets), key, policy, log)
+	var makers *attest.Makers
+	if a.makers != "" {
+		bundle, err := os.ReadFile(a.makers)
+		if err != nil {
+			return nil, err
+		}
+		if makers, err = attest.ParseMakers(bundle); err != nil {
+			return nil, fmt.Errorf("%s: %w", a.makers, err)
+		}
+	}
+	var machines attest.Machines = attest.Dir(a.secrets)
+	if a.namespace != "" {
+		c, err := clusterClient()
+		if err != nil {
+			return nil, err
+		}
+		machines = attest.Cluster{Client: c, Namespace: a.namespace}
+	}
+	server, err := attest.New(machines, key, policy, makers, log)
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +141,19 @@ func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, er
 	}
 	log.Info("giving accepted nodes their secrets", "key", public)
 	return server, nil
+}
+
+func clusterClient() (client.Client, error) {
+	config, err := clientcmd.NewNonInteractiveDeferredLoadingClientConfig(
+		clientcmd.NewDefaultClientConfigLoadingRules(), nil).ClientConfig()
+	if err != nil {
+		return nil, err
+	}
+	scheme := runtime.NewScheme()
+	if err := errors.Join(corev1.AddToScheme(scheme), v1alpha1.AddToScheme(scheme)); err != nil {
+		return nil, err
+	}
+	return client.New(config, client.Options{Scheme: scheme})
 }
 
 func parseECKey(der []byte) (*ecdsa.PrivateKey, error) {

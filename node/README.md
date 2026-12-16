@@ -47,7 +47,8 @@ kernel; after that a change to the Rust code only relinks it.
 - `test/boot.py` — checks that a signed image boots and shuts down cleanly,
   that the firmware refuses an unsigned kernel, and that a root with one
   byte changed panics instead of running.
-- `test/var.py` — checks that nothing on `/var` can be read from the disk,
+- `test/var.py` — checks that the recovery key opens `/var` without the TPM,
+  that nothing on `/var` can be read from the disk otherwise,
   that a node opens it again after a reboot, and that it refuses one that's
   unencrypted, swapped, empty, in another machine, or opened under other
   Secure Boot keys.
@@ -61,9 +62,10 @@ kernel; after that a change to the Rust code only relinks it.
   that's unsigned, altered or signed by someone else, and that a signed one
   ignores an initramfs handed over with it. The crate is PID 1 of a test
   kernel, and never in the image.
-- `test/install.py` — checks that a blank machine becomes a node over the
-  network, that a reinstall keeps `/var` and takes a newer config, and that an
-  altered root, another site's config or a planted one changes nothing.
+- `test/install.py` — checks that a machine nobody knows announces itself, that
+  a blank machine becomes a node over the network, that a reinstall keeps
+  `/var` and takes a newer config, and that an altered root, another site's
+  config or a planted one changes nothing.
 - `test/cluster.py` — checks that three VMs form a cluster, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
   that a pod in another namespace can't have that interface, and that all of
@@ -107,11 +109,44 @@ didn't make decrypts to noise, and the node panics instead of starting.
   an empty disk, and one without a key refuses a disk that's in use. To start
   over on purpose, clear the TPM in the firmware's setup and empty the
   partition.
-- **There's no other way in yet.** Clearing the TPM, replacing the mainboard
-  or changing the firmware's Secure Boot keys loses `/var`. The first 16 MiB
-  are kept free for a LUKS2 header, which will hold a recovery key.
+- **A lost TPM key loses `/var`,** unless the node has a [recovery
+  key](#the-recovery-key). Clearing the TPM, replacing the mainboard and
+  changing the firmware's Secure Boot keys all do that.
 - **It isn't authenticated.** Someone with the disk can't read it or choose
   what it says, but can damage it or put back older blocks.
+
+### The recovery key
+
+A site can keep one key offline that opens the `/var` of all its nodes:
+
+```sh
+crucible recovery keygen --private-key-out recovery.key
+```
+
+It prints the public key. Put that in each machine config as `recoveryKey`,
+and take the private key offline. Each node then seals its disk's key to it at
+the next boot and says `the site's recovery key can open /var` on the console.
+A node that already has a `/var` gets one the same way, from a newer config.
+
+When a TPM or a mainboard is gone, attach the disk to another Linux machine:
+
+```sh
+sudo crucible recovery open --partition /dev/sdb4 --private-key recovery.key \
+  --disk-key-out /dev/shm/disk.key
+```
+
+It says which machine the disk is from, and prints the `cryptsetup` and
+`mount` commands that read it.
+
+- **The private key opens every one of those disks.** Use it on a machine you
+  trust, and not on the nodes' network.
+- **Changing `recoveryKey` doesn't change the disk's key.** Someone with the
+  old private key and an old copy of the record can still open the disk. If
+  the private key leaks, reinstall the nodes with an empty `/var`.
+- **It gets the data back, not the node.** A new TPM makes it another machine,
+  and that can't take over an existing `/var` yet.
+- **A node still unlocks itself at boot.** Requiring an offline key for that
+  isn't built yet.
 
 ## Installing
 
@@ -125,13 +160,23 @@ sudo crucible netboot --interface eth0 --images dist/node --machines machines/
 ```
 
 `machines/` has each machine's signed [config](#the-machine-config), named
-`<machine ID>.json`. A machine you don't know yet asks for one that isn't
-there, and the server logs its ID. `installDisk` in the config says which disk
+`<machine ID>.json`. `installDisk` in the config says which disk
 to use. Every field is optional:
 
 ```json
 {"installDisk": {"minSize": 400000000000, "model": "SAMSUNG*", "serial": "S4EVNX0"}}
 ```
+
+A machine you don't know yet announces itself with its ID, serial number and
+MAC addresses, if the server gives nodes their secrets. That takes a few more
+flags:
+
+| Flag | What it is |
+| --- | --- |
+| `--secrets-key`, `--site-key`, `--kernel-certificate` | What the server signs with, and what it expects of a node |
+| `--namespace` | The namespace of the cluster's [`Machine`s](../docs/resources.md#machine). The machine appears there, and once you accept it, it gets a join token |
+| `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. The server logs the ones that announce themselves |
+| `--tpm-makers` | The TPM makers' certificates, to tell a TPM from a program that pretends to be one |
 
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release
@@ -148,12 +193,10 @@ If it fails, it says why on the console, reboots and tries again.
 
 A machine whose TPM has the key of a `/var` that isn't there is refused.
 
-**Don't serve secrets with it yet.** Configs are signed but not encrypted, and
-anyone who knows a machine's ID can fetch its config, which still holds a
-token. A machine that has no site yet also takes the first config signed by
-anyone. Attestation closes the first
-([design](../docs/self-managed.md#machine-identity)). There is also no
-fallback for firmware without HTTP Boot.
+**Keep secrets out of the configs.** They are signed but not encrypted, and
+anyone who knows a machine's ID can fetch its config. Let nodes
+[attest](../docs/node-attestation.md) for their join token instead. There is no
+fallback yet for firmware without HTTP Boot.
 
 ## The image
 

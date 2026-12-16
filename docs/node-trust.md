@@ -45,28 +45,35 @@ list of things to delete, so something nobody thought of doesn't survive it.
 
 ### Encryption
 
-`/var` is a LUKS2 volume made at install time. Its key is sealed to the TPM
-under **PCR 7**, the firmware's record of its Secure Boot settings and of the
-certificate that verified the kernel. The node opens it with no network and
-no person.
+`/var` is encrypted with a key that's kept in the TPM and nowhere on the
+node's disk in the clear. The node makes it at its first boot. The TPM gives
+it out only under the same **PCR 7**, the firmware's record of its Secure Boot
+settings and of the certificate that verified the kernel. The node opens
+`/var` with no network and no person. [`node/README.md`](../node/README.md#var)
+describes it as built.
 
 PCR 7 rather than PCR 4, which records the exact kernel: PCR 4 changes with
 every release, and after a kexec it still describes the old one. The price is
 that any kernel signed with our key can open `/var`, so keeping bad releases
 from booting matters more (see [Revocation](#revocation)).
 
-- Updating the firmware's keys or revocation list changes PCR 7. The agent
-  adds a key slot for the new value before it makes such a change.
-- A **recovery key** is made at install, encrypted to a public key whose
-  private half the site keeps offline, and stored in the cluster.
+- Updating the firmware's keys or revocation list changes PCR 7, and the TPM
+  then refuses the key. Storing it again for the new value before such a
+  change isn't built yet.
+- A **recovery key** opens `/var` when the TPM is lost. Each node seals its
+  disk's key to a public key whose private half the site keeps offline, and
+  keeps the result at the start of the partition, so the disk and the offline
+  key are enough. Giving that `/var` to a machine with a new TPM isn't built
+  yet.
 
 ### The volume check
 
 Encryption alone doesn't stop a swap. Anyone can make a volume and seal its
 key to a TPM from outside, and `/var` holds static pod manifests, which run
-as root. So the installer records a fingerprint of the volume's key in the
-TPM. At every boot stage 2 refuses to use a `/var` that isn't encrypted or
-whose key doesn't match. This has to happen before anything on it is read.
+as root. So there is no header that says how `/var` is encrypted: the cipher
+and the layout are fixed, and the key comes from the TPM. A `/var` that this
+node didn't make decrypts to noise, and the node panics before it reads
+anything on it.
 
 Encryption also doesn't detect edits: changed sectors decrypt to garbage
 rather than to an error. dm-integrity would catch them, at a cost in write

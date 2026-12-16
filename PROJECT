@@ -66,4 +66,12 @@ resources:
   kind: Seed
   path: hyperspike.io/crucible/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: hyperspike.io
+  group: crucible
+  kind: Machine
+  path: hyperspike.io/crucible/api/v1alpha1
+  version: v1alpha1
 version: "3"

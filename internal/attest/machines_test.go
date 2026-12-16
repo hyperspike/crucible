@@ -1,0 +1,304 @@
+package attest
+
+import (
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/asn1"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+)
+
+const testMAC = "3c:fd:fe:00:00:01"
+
+// maker makes TPMs, with a root and an intermediate certificate.
+type maker struct {
+	root, intermediate *x509.Certificate
+	key                *ecdsa.PrivateKey
+}
+
+func newMaker(g Gomega, name string) *maker {
+	m := &maker{}
+	rootKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	m.key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	g.Expect(err).NotTo(HaveOccurred())
+	ca := func(name string) *x509.Certificate {
+		return &x509.Certificate{
+			SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: name}, IsCA: true, BasicConstraintsValid: true,
+			KeyUsage: x509.KeyUsageCertSign, NotBefore: time.Unix(1e9, 0), NotAfter: time.Unix(4e9, 0),
+		}
+	}
+	sign := func(c, parent *x509.Certificate, public any) *x509.Certificate {
+		der, err := x509.CreateCertificate(rand.Reader, c, parent, public, rootKey)
+		g.Expect(err).NotTo(HaveOccurred())
+		c, err = x509.ParseCertificate(der)
+		g.Expect(err).NotTo(HaveOccurred())
+		return c
+	}
+	m.root = sign(ca(name+" root"), ca(name+" root"), rootKey.Public())
+	m.intermediate = sign(ca(name), m.root, m.key.Public())
+	return m
+}
+
+func (m *maker) bundle(g Gomega) *Makers {
+	block := func(c *x509.Certificate) []byte {
+		return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.Raw})
+	}
+	makers, err := ParseMakers(slices.Concat(block(m.intermediate), block(m.root)))
+	g.Expect(err).NotTo(HaveOccurred())
+	return makers
+}
+
+// certify is what makers do: no subject, a critical name crypto/x509 doesn't
+// know, and here it has run out long ago.
+func (m *maker) certify(g Gomega, tpm *machine, usage asn1.ObjectIdentifier) []byte {
+	name, err := asn1.Marshal([]asn1.RawValue{{
+		Class: asn1.ClassContextSpecific, Tag: 4, IsCompound: true, Bytes: []byte{0x30, 0},
+	}})
+	g.Expect(err).NotTo(HaveOccurred())
+	public, err := ecdsa.ParseUncompressedPublicKey(elliptic.P256(), tpm.ek.PublicKey().Bytes())
+	g.Expect(err).NotTo(HaveOccurred())
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{
+		SerialNumber: big.NewInt(2), NotBefore: time.Unix(1.1e9, 0), NotAfter: time.Unix(1.2e9, 0),
+		UnknownExtKeyUsage: []asn1.ObjectIdentifier{usage},
+		ExtraExtensions:    []pkix.Extension{{Id: subjectAltName, Critical: true, Value: name}},
+	}, m.intermediate, public, m.key)
+	g.Expect(err).NotTo(HaveOccurred())
+	return der
+}
+
+func TestOnlyATrustedMakersCertificateIsVerified(t *testing.T) {
+	g := NewWithT(t)
+	ours, theirs := newMaker(g, "ours"), newMaker(g, "theirs")
+	tpm, other := newMachine(g), newMachine(g)
+	ek := (&world{machine: tpm}).beginBody(g)
+	var req beginRequest
+	g.Expect(json.Unmarshal(ek, &req)).To(Succeed())
+	makers := ours.bundle(g)
+
+	padded := append(ours.certify(g, tpm, ekUsage), 0xff, 0xff)
+	state, issuer, err := makers.check(req.EndorsementKey, padded)
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(state).To(Equal(v1alpha1.TPMVerified))
+	g.Expect(issuer).To(Equal("CN=ours"))
+
+	for why, c := range map[string][]byte{
+		"unknown authority":        theirs.certify(g, tpm, ekUsage),
+		"for another key":          ours.certify(g, other, ekUsage),
+		"isn't for an endorsement": ours.certify(g, tpm, asn1.ObjectIdentifier{1, 2, 3}),
+		"asn1: syntax error":       {1},
+		"asn1: structure error":    []byte("not a certificate, but long enough to be one"),
+		"x509: malformed":          {0x30, 0},
+	} {
+		state, issuer, err := makers.check(req.EndorsementKey, c)
+		g.Expect(state).To(Equal(v1alpha1.TPMUnverified))
+		g.Expect(issuer).To(BeEmpty())
+		if why[:4] != "asn1" {
+			g.Expect(err).To(MatchError(ContainSubstring(why)))
+		}
+	}
+	state, _, _ = makers.check(req.EndorsementKey, nil)
+	g.Expect(state).To(Equal(v1alpha1.TPMMissing))
+	state, _, err = (*Makers)(nil).check(req.EndorsementKey, padded)
+	g.Expect(state).To(Equal(v1alpha1.TPMUnverified))
+	g.Expect(err).To(MatchError(ContainSubstring("no TPM maker is trusted")))
+
+	_, err = ParseMakers(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ours.intermediate.Raw}))
+	g.Expect(err).To(HaveOccurred())
+}
+
+// announce goes through the exchange as an installer does, with changes to its
+// last request, and returns the status of the answer.
+func (w *world) announce(g Gomega, facts any, change func(*announceRequest)) int {
+	begin := w.beginBody(g)
+	code, answer := w.post(AnnounceBeginPath, begin)
+	g.Expect(code).To(Equal(http.StatusOK))
+	var first beginAnswer
+	g.Expect(json.Unmarshal(answer, &first)).To(Succeed())
+	req := announceRequest{Session: first.Session, Facts: must(g, facts)}
+	mac := hmac.New(sha256.New, w.activate(g, first.Credential, first.Secret))
+	mac.Write([]byte("crucible machine v1 announce\n"))
+	mac.Write(transcript(begin, answer, req.Facts))
+	req.Proof = mac.Sum(nil)
+	if change != nil {
+		change(&req)
+	}
+	code, _ = w.post(AnnounceFinishPath, must(g, req))
+	return code
+}
+
+// recorder is the machines that were announced.
+type recorder struct {
+	Dir
+	announced []Identity
+	facts     []Facts
+}
+
+func (r *recorder) Announce(_ context.Context, id Identity, facts Facts) error {
+	r.announced, r.facts = append(r.announced, id), append(r.facts, facts)
+	return nil
+}
+
+func TestAMachineAnnouncesOnlyItself(t *testing.T) {
+	g := NewWithT(t)
+	w := newWorld(t, g)
+	known := &recorder{Dir: w.secrets}
+	w.server.machines = known
+	w.machine = newMachine(g) // nobody accepted this one
+	facts := Facts{Manufacturer: "Supermicro", Serial: "S1", MACs: []string{testMAC}}
+
+	g.Expect(w.announce(g, facts, nil)).To(Equal(http.StatusOK))
+	g.Expect(known.announced).To(Equal([]Identity{{ID: w.id(), Certificate: v1alpha1.TPMMissing}}))
+	g.Expect(known.facts).To(Equal([]Facts{facts}))
+
+	// Someone with another TPM, who has only seen this one's key.
+	real := w.ek
+	w.ek = newMachine(g).ek
+	g.Expect(w.announce(g, facts, nil)).To(Equal(http.StatusForbidden))
+	w.ek = real
+	g.Expect(w.announce(g, facts, func(r *announceRequest) {
+		r.Facts = must(g, Facts{Serial: "another"})
+	})).To(Equal(http.StatusForbidden))
+	for _, bad := range []any{
+		Facts{Serial: "\x1b[2J"}, Facts{Model: string(slices.Repeat([]byte("x"), 129))},
+		Facts{MACs: []string{"not one"}}, Facts{MACs: slices.Repeat([]string{testMAC}, 65)},
+		map[string]string{"accepted": "true"},
+	} {
+		g.Expect(w.announce(g, bad, nil)).To(Equal(http.StatusForbidden), fmt.Sprint(bad))
+	}
+	g.Expect(known.announced).To(HaveLen(1))
+
+	// A session that nobody accepted the machine for is no way to the secrets.
+	_, answer := w.post(AnnounceBeginPath, w.beginBody(g))
+	var first beginAnswer
+	g.Expect(json.Unmarshal(answer, &first)).To(Succeed())
+	code, _ := w.post(FinishPath, must(g, finishRequest{Session: first.Session}))
+	g.Expect(code).To(Equal(http.StatusForbidden))
+	g.Expect(w.server.sessions).NotTo(HaveKey(first.Session))
+}
+
+func TestMachinesInACluster(t *testing.T) {
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS isn't set; run make test")
+	}
+	g := NewWithT(t)
+	env := &envtest.Environment{
+		CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true,
+	}
+	config, err := env.Start()
+	g.Expect(err).NotTo(HaveOccurred())
+	defer func() { g.Expect(env.Stop()).To(Succeed()) }()
+	scheme := runtime.NewScheme()
+	g.Expect(corev1.AddToScheme(scheme)).To(Succeed())
+	g.Expect(v1alpha1.AddToScheme(scheme)).To(Succeed())
+	c, err := client.New(config, client.Options{Scheme: scheme})
+	g.Expect(err).NotTo(HaveOccurred())
+	ctx := t.Context()
+	const namespace = "default"
+
+	w := newWorld(t, g)
+	made := newMaker(g, "a maker")
+	w.server.machines, w.server.makers = Cluster{Client: c, Namespace: namespace}, made.bundle(g)
+	w.certificate = made.certify(g, w.machine, ekUsage)
+	refused := func(why string) {
+		code, _ := w.post(BeginPath, w.beginBody(g))
+		g.ExpectWithOffset(1, code).To(Equal(http.StatusForbidden), why)
+	}
+	get := func() *v1alpha1.Machine {
+		m := &v1alpha1.Machine{}
+		g.ExpectWithOffset(1, c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: w.id()}, m)).To(Succeed())
+		return m
+	}
+	tokens := func() []corev1.Secret {
+		var l corev1.SecretList
+		g.ExpectWithOffset(1, c.List(ctx, &l, client.InNamespace("kube-system"))).To(Succeed())
+		return l.Items
+	}
+
+	refused("it's unknown")
+	g.Expect(w.announce(g, Facts{Serial: "S1", MACs: []string{testMAC}}, nil)).To(Equal(http.StatusOK))
+	m := get()
+	g.Expect(m.Spec).To(Equal(v1alpha1.MachineSpec{}))
+	g.Expect(m.Status.Certificate).To(Equal(v1alpha1.TPMVerified))
+	g.Expect(m.Status.CertificateIssuer).To(Equal("CN=a maker"))
+	g.Expect(m.Status.Serial).To(Equal("S1"))
+	refused("nobody accepted it")
+
+	m.Spec.Accepted = true
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(tokens()).To(BeEmpty())
+	first, second := w.attest(g, nil), w.attest(g, nil)
+	g.Expect(first).NotTo(BeNil())
+	g.Expect(first).NotTo(Equal(second))
+	g.Expect(first.JoinToken).To(MatchRegexp(`^[a-z0-9]{6}\.[a-z0-9]{16}$`))
+	made2 := tokens()
+	g.Expect(made2).To(HaveLen(2))
+	token := made2[slices.IndexFunc(made2, func(s corev1.Secret) bool {
+		return s.Name == "bootstrap-token-"+first.JoinToken[:6]
+	})]
+	g.Expect(token.Type).To(Equal(corev1.SecretTypeBootstrapToken))
+	g.Expect(string(token.Data["token-secret"])).To(Equal(first.JoinToken[7:]))
+	expires, err := time.Parse(time.RFC3339, string(token.Data["expiration"]))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(expires).To(BeTemporally("~", time.Now().Add(time.Hour), time.Minute))
+	g.Expect(get().Status.LastAttested).NotTo(BeNil())
+
+	// What it boots still counts, and no token is made for one that's refused.
+	w.boot([]byte("another site"), w.good())
+	g.Expect(w.attest(g, nil)).To(BeNil())
+	g.Expect(tokens()).To(HaveLen(2))
+	w.boot(w.site, w.good())
+
+	// Announcing again leaves it accepted, and no certificate needs saying so.
+	certificate := w.certificate
+	w.certificate = nil
+	g.Expect(w.announce(g, Facts{Serial: "S1"}, nil)).To(Equal(http.StatusOK))
+	m = get()
+	g.Expect(m.Spec.Accepted).To(BeTrue())
+	g.Expect(m.Status.Certificate).To(Equal(v1alpha1.TPMMissing))
+	refused("its TPM has no certificate")
+	m.Spec.AcceptWithoutCertificate = true
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(w.attest(g, nil)).NotTo(BeNil())
+	w.certificate = certificate
+
+	m = get()
+	m.Spec = v1alpha1.MachineSpec{AcceptWithoutCertificate: true}
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	refused("it's no longer accepted")
+
+	g.Expect(c.Create(ctx, &v1alpha1.Machine{Namespace: namespace, Name: "rack1-u21"})).
+		To(MatchError(ContainSubstring("a Machine's name is its ID")))
+
+	// Strangers can't fill the cluster.
+	for i := range maxWaiting - 1 {
+		g.Expect(c.Create(ctx, &v1alpha1.Machine{
+			Namespace: namespace, Name: fmt.Sprintf("%064x", i),
+		})).To(Succeed())
+	}
+	g.Expect(w.announce(g, Facts{}, nil)).To(Equal(http.StatusOK), "a known machine")
+	w.machine = newMachine(g)
+	g.Expect(w.announce(g, Facts{}, nil)).To(Equal(http.StatusForbidden), "one too many")
+}

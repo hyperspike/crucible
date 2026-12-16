@@ -8,8 +8,8 @@
 //! The disk's key is kept in the TPM (crates/tpm), not on the disk, and nothing
 //! the disk says is believed: the cipher and the layout are fixed here. So a
 //! /var that was swapped, edited or never encrypted decrypts to noise, and
-//! mounting it fails. The start of the partition is left free for a LUKS2
-//! header, which would give people another way to open it.
+//! mounting it fails. The start of the partition has a mark, and the key sealed
+//! to the site's recovery key (crates/recovery), which this never reads.
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -26,11 +26,13 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 /// The two halves of an AES-256 XTS key.
 const KEY: usize = 64;
-/// Space before the encrypted data, the size of a LUKS2 header.
+/// Space before the encrypted data.
 const HEADER: u64 = 16 << 20;
 const SECTOR: u64 = 512;
 /// Written to the header last, so its absence means /var was never finished.
 const MARK: &[u8] = b"crucible-var 1\n";
+/// Where the agent keeps the recovery record, once /var is finished.
+const RECORD: std::ops::Range<usize> = 4096..8192;
 /// Where an installer leaves the machine config, on the EFI system partition,
 /// and where it ends up.
 const SEED: &str = "crucible/machine.json";
@@ -107,6 +109,10 @@ fn is_finished(var: &Path) -> Result<bool> {
     if header.len() as u64 != HEADER {
         return Err("its partition is too small".into());
     }
+    if header.starts_with(MARK) {
+        // Nothing here opens the record, so whatever it holds is fine.
+        header[RECORD].fill(0);
+    }
     let (mark, rest) = header.split_at(MARK.len());
     if rest.iter().any(|b| *b != 0) || (mark != MARK && mark.iter().any(|b| *b != 0)) {
         return Err("its partition holds something a node didn't put there".into());
@@ -127,8 +133,8 @@ fn map(var: &Path, key: &Secret) -> Result<PathBuf> {
     Ok(device?)
 }
 
-/// The same cipher and layout as LUKS2's defaults, so a LUKS2 header over the
-/// same key describes the same data.
+/// The same cipher and layout as LUKS2's defaults. `crucible recovery` tells
+/// people how to open it with cryptsetup, so it has to change too.
 fn table(var: &Path, offset: u64, key: &Secret) -> String {
     // Big enough from the start: growing would leave copies of the key.
     let mut table = String::with_capacity(512);
@@ -262,6 +268,10 @@ mod tests {
         };
         assert_eq!(check("new", b"", HEADER), Ok(false));
         assert_eq!(check("finished", MARK, HEADER), Ok(true));
+        let with_record = |start: &[u8]| [start, &vec![0; RECORD.start - start.len()], &[1; 4096]].concat();
+        assert_eq!(check("record", &with_record(MARK), HEADER), Ok(true));
+        assert!(check("only a record", &with_record(b""), HEADER).is_err());
+        assert!(check("more", &[with_record(MARK), vec![1]].concat(), HEADER).is_err());
         assert!(check("luks", b"LUKS\xba\xbe", HEADER).is_err());
         assert!(check("ext4", &[vec![0; 1080], vec![0x53, 0xef]].concat(), HEADER).is_err());
         assert!(check("small", b"", HEADER - 1).is_err());

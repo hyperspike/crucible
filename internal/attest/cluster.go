@@ -1,0 +1,141 @@
+package attest
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+)
+
+const (
+	// A node tries to join for half an hour with the token it got.
+	tokenLife = time.Hour
+	// Anyone on the network can announce machines that don't exist, so there's
+	// an end to how many wait to be accepted.
+	maxWaiting = 1000
+)
+
+// Cluster has the site's machines as Machines in a cluster, and makes each node
+// a token of its own to join that cluster with.
+type Cluster struct {
+	// Client mustn't cache: whether a machine is accepted has to be true now.
+	Client    client.Client
+	Namespace string
+}
+
+// Announce implements Machines.
+func (c Cluster) Announce(ctx context.Context, id Identity, facts Facts) error {
+	m, err := c.get(ctx, id.ID)
+	if apierrors.IsNotFound(err) {
+		if err := c.room(ctx); err != nil {
+			return err
+		}
+		m = &v1alpha1.Machine{Namespace: c.Namespace, Name: id.ID}
+		err = c.Client.Create(ctx, m)
+	}
+	if err != nil {
+		return err
+	}
+	before := m.DeepCopy()
+	now := metav1.Now()
+	m.Status.Certificate, m.Status.CertificateIssuer = id.Certificate, id.Issuer
+	m.Status.Manufacturer, m.Status.Model, m.Status.Serial = facts.Manufacturer, facts.Model, facts.Serial
+	m.Status.MACs, m.Status.LastAnnounced = facts.MACs, &now
+	return c.Client.Status().Patch(ctx, m, client.MergeFrom(before))
+}
+
+func (c Cluster) room(ctx context.Context) error {
+	var all v1alpha1.MachineList
+	if err := c.Client.List(ctx, &all, client.InNamespace(c.Namespace)); err != nil {
+		return err
+	}
+	waiting := 0
+	for _, m := range all.Items {
+		if !m.Spec.Accepted {
+			waiting++
+		}
+	}
+	if waiting >= maxWaiting {
+		return fmt.Errorf("%d machines already wait to be accepted; delete the ones that aren't yours", waiting)
+	}
+	return nil
+}
+
+// Accepted implements Machines.
+func (c Cluster) Accepted(ctx context.Context, id Identity) error {
+	_, err := c.accepted(ctx, id)
+	return err
+}
+
+func (c Cluster) accepted(ctx context.Context, id Identity) (*v1alpha1.Machine, error) {
+	m, err := c.get(ctx, id.ID)
+	if apierrors.IsNotFound(err) {
+		return nil, ErrNotAccepted
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !m.Spec.Accepted || !m.DeletionTimestamp.IsZero() {
+		return nil, ErrNotAccepted
+	}
+	// By the certificate it sent now, not the one in the status.
+	if id.Certificate != v1alpha1.TPMVerified && !m.Spec.AcceptWithoutCertificate {
+		return nil, fmt.Errorf("%w: its TPM's certificate is %s, and acceptWithoutCertificate isn't set",
+			ErrNotAccepted, id.Certificate)
+	}
+	return m, nil
+}
+
+// Secrets implements Machines.
+func (c Cluster) Secrets(ctx context.Context, id Identity) (*Secrets, error) {
+	m, err := c.accepted(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now()
+	tokenID, secret := random(6), random(16)
+	token := &corev1.Secret{
+		Namespace: metav1.NamespaceSystem, Name: "bootstrap-token-" + tokenID,
+		Type: corev1.SecretTypeBootstrapToken,
+		StringData: map[string]string{
+			"description":                    "crucible made this for machine " + id.ID,
+			"token-id":                       tokenID,
+			"token-secret":                   secret,
+			"expiration":                     now.Add(tokenLife).UTC().Format(time.RFC3339),
+			"usage-bootstrap-authentication": "true",
+			// The node checks the cluster's CA with it.
+			"usage-bootstrap-signing": "true",
+			"auth-extra-groups":       "system:bootstrappers:kubeadm:default-node-token",
+		},
+	}
+	if err := c.Client.Create(ctx, token); err != nil {
+		return nil, fmt.Errorf("make a join token: %w", err)
+	}
+	before := m.DeepCopy()
+	m.Status.LastAttested = &metav1.Time{Time: now}
+	m.Status.Certificate, m.Status.CertificateIssuer = id.Certificate, id.Issuer
+	if err := c.Client.Status().Patch(ctx, m, client.MergeFrom(before)); err != nil {
+		return nil, errors.Join(err, c.Client.Delete(ctx, token))
+	}
+	return &Secrets{JoinToken: tokenID + "." + secret}, nil
+}
+
+func (c Cluster) get(ctx context.Context, id string) (*v1alpha1.Machine, error) {
+	m := &v1alpha1.Machine{}
+	return m, c.Client.Get(ctx, client.ObjectKey{Namespace: c.Namespace, Name: id}, m)
+}
+
+// random returns n characters that a bootstrap token may have, of five random
+// bits each.
+func random(n int) string {
+	return strings.ToLower(rand.Text()[:n])
+}
