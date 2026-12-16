@@ -13,6 +13,10 @@
 # is "# crucible.hyperspike.io/when: <condition>" is applied only when the
 # condition holds.
 #
+# With BAREMETAL=1 it renders only the add-ons of self-managed nodes, straight
+# into OUT. They aren't in the seed image yet, because there's no bare metal
+# provider to apply them; `make node-test-cluster` does.
+#
 # Chart and release versions are pinned here; bump them in a PR of their own.
 set -euo pipefail
 
@@ -27,6 +31,8 @@ CILIUM_VERSION=1.20.5
 COREDNS_CHART_VERSION=1.50.9
 POD_IDENTITY_AGENT_VERSION=v0.3.0
 KARPENTER_VERSION=1.15.4
+MULTUS_VERSION=v4.3.2
+WHEREABOUTS_VERSION=v0.9.4
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 case "$KUSTOMIZE" in /*) ;; *) KUSTOMIZE="$KUSTOMIZE" ;; esac
@@ -50,6 +56,46 @@ check_no_private_keys() {
 	fi
 }
 
+cilium() { # <values directory>
+	"$HELM" template cilium cilium --repo https://helm.cilium.io --version "$CILIUM_VERSION" \
+		--namespace kube-system -f "$1/cilium.values.yaml"
+}
+
+coredns() { # <values directory>
+	"$HELM" template coredns coredns --repo https://coredns.github.io/helm --version "$COREDNS_CHART_VERSION" \
+		--namespace kube-system -f "$1/coredns.values.yaml"
+}
+
+if [ -n "${BAREMETAL:-}" ]; then
+	values="$root/config/addons/baremetal"
+	upstream=https://raw.githubusercontent.com/k8snetworkplumbingwg
+	mkdir -p "$OUT"
+	cp -r "$values/multus" "$values/whereabouts" "$work"
+	sed -i.bak "s/\${MULTUS_VERSION}/$MULTUS_VERSION/" "$work/multus/kustomization.yaml"
+	sed -i.bak "s/\${WHEREABOUTS_VERSION}/$WHEREABOUTS_VERSION/" "$work/whereabouts/kustomization.yaml"
+
+	echo "baremetal: Cilium $CILIUM_VERSION"
+	cilium "$values" >"$OUT/10-cilium.yaml"
+
+	echo "baremetal: Multus $MULTUS_VERSION"
+	curl -sSfL -o "$work/multus/upstream.yaml" \
+		"$upstream/multus-cni/$MULTUS_VERSION/deployments/multus-daemonset-thick.yml"
+	"$KUSTOMIZE" build "$work/multus" >"$OUT/20-multus.yaml"
+
+	echo "baremetal: Whereabouts $WHEREABOUTS_VERSION"
+	crds="$upstream/whereabouts/$WHEREABOUTS_VERSION/doc/crds"
+	curl -sSfL -o "$work/whereabouts/upstream.yaml" "$crds/daemonset-install.yaml"
+	for kind in ippools overlappingrangeipreservations nodeslicepools; do
+		curl -sSfL -o "$work/whereabouts/$kind.yaml" "$crds/whereabouts.cni.cncf.io_$kind.yaml"
+	done
+	"$KUSTOMIZE" build "$work/whereabouts" >"$OUT/30-whereabouts.yaml"
+
+	echo "baremetal: CoreDNS chart $COREDNS_CHART_VERSION"
+	coredns "$values" >"$OUT/40-coredns.yaml"
+	check_no_private_keys
+	echo "wrote $OUT"
+	exit
+fi
 mkdir -p "$OUT/addons/aws"
 
 echo "install.yaml: crucible-operator ($IMG)"
@@ -95,12 +141,10 @@ git -c advice.detachedHead=false clone -q --depth 1 --branch "$POD_IDENTITY_AGEN
 	--namespace kube-system -f "$values/pod-identity-agent.values.yaml" >"$aws/10-pod-identity-agent.yaml"
 
 echo "addons/aws: Cilium $CILIUM_VERSION"
-"$HELM" template cilium cilium --repo https://helm.cilium.io --version "$CILIUM_VERSION" \
-	--namespace kube-system -f "$values/cilium.values.yaml" >"$aws/20-cilium.yaml"
+cilium "$values" >"$aws/20-cilium.yaml"
 
 echo "addons/aws: CoreDNS chart $COREDNS_CHART_VERSION"
-"$HELM" template coredns coredns --repo https://coredns.github.io/helm --version "$COREDNS_CHART_VERSION" \
-	--namespace kube-system -f "$values/coredns.values.yaml" >"$aws/30-coredns.yaml"
+coredns "$values" >"$aws/30-coredns.yaml"
 
 echo "addons/aws: Karpenter $KARPENTER_VERSION"
 {

@@ -1,0 +1,11 @@
+# CoreDNS at the address kubelet hands pods: the tenth address of the
+# cluster's Service range.
+fullnameOverride: coredns
+k8sAppLabelOverride: kube-dns
+replicaCount: 2
+service:
+  name: kube-dns
+  clusterIP: ${CRUCIBLE_DNS_SERVICE_IP}
+image:
+  # The chart leaves the registry out, and CRI-O doesn't guess one.
+  repository: docker.io/coredns/coredns
