@@ -279,20 +279,36 @@ aren't nodes of any cluster:
 | NTP | The clock, which certificates and tokens depend on | Nodes use both |
 
 None of it needs the two to agree on anything while they run, so there's no
-failover to go wrong: either can be off.
+failover to go wrong: either can be off. A node has the address and public key
+of each, and stays with one for a whole [exchange](node-attestation.md),
+because the other doesn't know the session. So they don't share an address or
+a DNS name. The machine config has room for only one server today.
 
 **An installed node still needs none of it to boot,** except its boot key if it
 uses one. Its addresses are in its machine config, not from DHCP, and names
 that the control plane needs to start must not depend on DNS either.
 
 **They can't change a cluster.** They're shared by the clusters at a site, so
-they hold no cluster's credentials. Each cluster pushes what they serve: which
-machines are accepted, the releases they may run, and its DNS records. Join
-tokens still come from the cluster itself, except for the first cluster's,
-before it exists. Someone who takes over a site server can stop machines from
+they hold no cluster's credentials. Each cluster pushes what they serve: its
+machines' signed configs, which machines are accepted, the releases they may
+run, and its DNS records. Join tokens come from a server in the cluster
+itself. Someone who takes over a site server can stop machines from
 booting and send names to the wrong place. They can't run an OS of their own
 on a node or sign a machine config, and the boot keys open nothing without
 the nodes' TPMs.
+
+**New machines** announce themselves to the site server they booted from,
+which keeps the announcements, and every cluster at the site fetches them. A
+person accepts the machine in the cluster that should have it, and a site
+server refuses a second cluster that claims the same one. A site server could
+invent a machine this way, but not get it a token: for that the machine
+attests to the cluster.
+
+**The first cluster** has nothing to join yet, so one of the site servers
+gives out its tokens and records its CA. Only one, or the other wouldn't
+notice a machine that comes back with a different CA. Once the cluster is up,
+its machines' files are removed from that server, or it would go on giving
+out that cluster's token.
 
 **The key server is kept apart from the rest.** DHCP, DNS and TFTP parse
 packets from anyone on the network. Each service is a process of its own with
@@ -302,7 +318,8 @@ a user of its own, and only the key server's can read the boot keys.
 TFTP, and chrony NTP, with configuration that crucible writes. crucible has
 the boot files and the keys (`crucible netboot`). On these machines dnsmasq
 gives out the boot options too, and crucible's proxyDHCP is off, because both
-need port 67. A site that keeps its own DHCP server uses proxyDHCP as before.
+need port 67. The installer takes the boot server's address from option 67, so
+dnsmasq has to send the URL there and not only in the packet's header. A site that keeps its own DHCP server uses proxyDHCP as before.
 
 They run an ordinary Linux distribution at first. They have fixed addresses,
 start without each other, and need no network service themselves. The node's
