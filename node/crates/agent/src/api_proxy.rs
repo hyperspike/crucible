@@ -5,16 +5,20 @@
 //! (docs/self-managed.md, "More control-plane nodes"). It sees only TLS that it
 //! can't read, and the API server's certificate is checked by who connects.
 
+use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream};
-use std::sync::{Arc, Mutex};
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use nix::sys::socket::{setsockopt, sockopt};
+use serde::Deserialize;
+use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig};
 
-use crate::{Result, log};
+use crate::{Result, host, log};
 use crucible_config::Machine;
 
 /// `controlPlaneEndpoint` in kubeadm's configuration, and Cilium's
@@ -28,19 +32,147 @@ const AVOID: Duration = Duration::from_secs(10);
 /// lost power never closes them.
 const DEAD: Duration = Duration::from_secs(15);
 
-struct Servers(Vec<(SocketAddr, Mutex<Option<Instant>>)>);
+/// The API servers the cluster has had lately, for the next boot.
+const LEARNED: &str = "/var/lib/crucible/api-servers.json";
+/// Of those, how many to keep.
+const MAX_LEARNED: usize = 8;
+const LEARN_EVERY: Duration = Duration::from_secs(300);
+/// Until it has worked once.
+const LEARN_RETRY: Duration = Duration::from_secs(10);
+/// Every node may read this one.
+const ENDPOINTS: &str = "/api/v1/namespaces/default/endpoints/kubernetes";
+const CLUSTER_CA: &str = "/etc/kubernetes/pki/ca.crt";
+const KUBELET: &str = "/var/lib/kubelet/pki/kubelet-client-current.pem";
+
+pub struct Servers {
+    configured: Vec<SocketAddr>,
+    own: Vec<IpAddr>,
+    hostname: String,
+    /// In the order to try them, and when each last didn't answer.
+    list: Mutex<Vec<(SocketAddr, Option<Instant>)>>,
+}
 
 /// Serves until the agent exits, if the config names API servers.
-pub fn start(machine: &Machine) -> Result<()> {
+pub fn start(machine: &Machine) -> Result<Option<Arc<Servers>>> {
     if machine.api_servers.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
-    let own: Vec<IpAddr> = machine.network.interfaces.iter().flat_map(|i| &i.addresses).map(|a| a.address).collect();
-    let servers = Servers::new(order(&machine.api_servers, &own, &machine.hostname));
+    let own = machine.network.interfaces.iter().flat_map(|i| &i.addresses).map(|a| a.address).collect();
+    let servers = Arc::new(Servers::new(machine.api_servers.clone(), own, &machine.hostname));
+    servers.update(&read_learned(Path::new(LEARNED)));
     let listener = TcpListener::bind(LISTEN).map_err(|e| format!("listen on {LISTEN}: {e}"))?;
-    thread::Builder::new().name("api-proxy".into()).spawn(move || serve(&listener, &Arc::new(servers)))?;
+    let used = servers.clone();
+    thread::Builder::new().name("api-proxy".into()).spawn(move || serve(&listener, &used))?;
     log(&format!("the API server is at {LISTEN}"));
+    Ok(Some(servers))
+}
+
+/// Keeps up with the cluster's own list of API servers until the agent exits,
+/// once the node is in the cluster. A wrong address in it does no harm, as
+/// whoever connects checks the server's certificate.
+pub fn learn(servers: Arc<Servers>) -> Result<()> {
+    thread::Builder::new().name("api-servers".into()).spawn(move || {
+        let (mut known, mut problem) = (read_learned(Path::new(LEARNED)), String::new());
+        let mut pause = LEARN_RETRY;
+        loop {
+            let learned = ask().and_then(|now| {
+                let merged = merge(&now, &known);
+                if merged != known {
+                    host::write(Path::new(LEARNED), &serde_json::to_string(&merged)?, 0o644)?;
+                    log(&format!("the cluster's API servers: {merged:?}"));
+                    servers.update(&merged);
+                    known = merged;
+                }
+                Ok(())
+            });
+            match learned {
+                Ok(()) => {
+                    pause = LEARN_EVERY;
+                    problem.clear();
+                }
+                Err(e) if e.to_string() != problem => {
+                    problem = e.to_string();
+                    log(&format!("can't read the cluster's list of API servers: {problem}"));
+                }
+                Err(_) => {}
+            }
+            thread::sleep(pause);
+        }
+    })?;
     Ok(())
+}
+
+/// What was learned before the last reboot. The configured servers do without.
+fn read_learned(path: &Path) -> Vec<SocketAddr> {
+    fs::read(path).ok().and_then(|json| serde_json::from_slice(&json).ok()).unwrap_or_default()
+}
+
+/// Those the cluster has now, then those it had. The cluster drops a server
+/// from its list as soon as it's down, and that may be the one that's up next
+/// time.
+fn merge(now: &[SocketAddr], known: &[SocketAddr]) -> Vec<SocketAddr> {
+    let mut merged = now.to_vec();
+    merged.sort();
+    merged.extend(known.iter().filter(|s| !now.contains(s)));
+    merged.truncate(MAX_LEARNED);
+    merged
+}
+
+/// Asks the cluster, through the proxy, as this node's kubelet.
+fn ask() -> Result<Vec<SocketAddr>> {
+    let read = |path: &str| fs::read(path).map_err(|e| format!("{path}: {e}"));
+    let kubelet = read(KUBELET)?;
+    let client = ClientCert::new_with_certs(&[Certificate::from_pem(&kubelet)?], PrivateKey::from_pem(&kubelet)?);
+    let tls = TlsConfig::builder()
+        .root_certs(RootCerts::new_with_certs(&[Certificate::from_pem(&read(CLUSTER_CA)?)?]))
+        .client_cert(Some(client))
+        .build();
+    // Made anew each time, because kubelet renews its certificate.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(15)))
+        .max_redirects(0)
+        .proxy(None)
+        .tls_config(tls)
+        .build()
+        .into();
+    let mut answer = agent.get(format!("https://{LISTEN}{ENDPOINTS}")).call()?;
+    parse(&answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)
+}
+
+#[derive(Deserialize)]
+struct Endpoints {
+    #[serde(default)]
+    subsets: Vec<Subset>,
+}
+
+#[derive(Deserialize)]
+struct Subset {
+    #[serde(default)]
+    addresses: Vec<Address>,
+    #[serde(default)]
+    ports: Vec<Port>,
+}
+
+#[derive(Deserialize)]
+struct Address {
+    ip: IpAddr,
+}
+
+#[derive(Deserialize)]
+struct Port {
+    port: u16,
+}
+
+fn parse(json: &[u8]) -> Result<Vec<SocketAddr>> {
+    let endpoints: Endpoints = serde_json::from_slice(json)?;
+    let servers: Vec<_> = endpoints
+        .subsets
+        .iter()
+        .flat_map(|s| s.addresses.iter().flat_map(|a| s.ports.iter().map(|p| SocketAddr::new(a.ip, p.port))))
+        // The proxy would connect to itself.
+        .filter(|s| !s.ip().is_loopback() && !s.ip().is_unspecified())
+        .collect();
+    if servers.is_empty() { Err("it's empty".into()) } else { Ok(servers) }
 }
 
 /// A control-plane node's own server first. Other nodes each start somewhere
@@ -74,17 +206,33 @@ fn serve(listener: &TcpListener, servers: &Arc<Servers>) {
 }
 
 impl Servers {
-    fn new(servers: Vec<SocketAddr>) -> Self {
-        Self(servers.into_iter().map(|s| (s, Mutex::new(None))).collect())
+    fn new(configured: Vec<SocketAddr>, own: Vec<IpAddr>, hostname: &str) -> Self {
+        let servers = Self { configured, own, hostname: hostname.into(), list: Mutex::default() };
+        servers.update(&[]);
+        servers
+    }
+
+    /// Uses these beside the configured ones.
+    fn update(&self, learned: &[SocketAddr]) {
+        let mut all = self.configured.clone();
+        all.extend(learned.iter().filter(|s| !self.configured.contains(s)));
+        let mut list = self.lock();
+        let failed = |server| list.iter().find(|(s, _)| *s == server).and_then(|(_, at)| *at);
+        let new = order(&all, &self.own, &self.hostname).into_iter().map(|s| (s, failed(s))).collect();
+        *list = new;
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Vec<(SocketAddr, Option<Instant>)>> {
+        // It's whole even if a thread died with it.
+        self.list.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn connect(&self) -> Option<TcpStream> {
-        let failed = |at: &Mutex<Option<Instant>>| at.lock().is_ok_and(|at| at.is_some_and(|at| at.elapsed() < AVOID));
-        let mut servers: Vec<_> = self.0.iter().map(|s| (failed(&s.1), s)).collect();
-        servers.sort_by_key(|(failed, _)| *failed);
-        for (_, (address, at)) in servers {
-            let connected = TcpStream::connect_timeout(address, CONNECT).ok();
-            if let Ok(mut at) = at.lock() {
+        let mut servers = self.lock().clone();
+        servers.sort_by_key(|(_, at)| at.is_some_and(|at| at.elapsed() < AVOID));
+        for (address, _) in servers {
+            let connected = TcpStream::connect_timeout(&address, CONNECT).ok();
+            if let Some((_, at)) = self.lock().iter_mut().find(|(s, _)| *s == address) {
                 *at = if connected.is_some() { None } else { Some(Instant::now()) };
             }
             if connected.is_some() {
@@ -149,7 +297,7 @@ mod tests {
         (listener, address)
     }
 
-    fn ask(proxy: SocketAddr) -> String {
+    fn say_hello(proxy: SocketAddr) -> String {
         let mut stream = TcpStream::connect(proxy).unwrap();
         stream.write_all(b"hello").unwrap();
         stream.shutdown(Shutdown::Write).unwrap();
@@ -175,15 +323,42 @@ mod tests {
         // Nothing listens on a port that was just given back.
         let lost = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let (_one, address) = server("one");
-        let servers = Arc::new(Servers::new(vec![lost, address]));
+        let servers = Arc::new(Servers::new(vec![lost], vec![], "n1"));
+        servers.update(&[address]);
+        // Whichever the name picks first.
+        servers.lock().sort_by_key(|(s, _)| *s != lost);
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = proxy.local_addr().unwrap();
         let used = servers.clone();
         thread::spawn(move || serve(&proxy, &used));
-        assert_eq!(ask(listen), "one: hello");
-        assert!(servers.0[0].1.lock().unwrap().is_some(), "it would be tried first again");
-        assert!(servers.0[1].1.lock().unwrap().is_none());
-        assert_eq!(ask(listen), "one: hello");
+        assert_eq!(say_hello(listen), "one: hello");
+        let failed = |address| servers.lock().iter().find(|(s, _)| *s == address).unwrap().1.is_some();
+        assert!(failed(lost), "it would be tried first again");
+        assert!(!failed(address));
+        servers.update(&[address, at("10.0.0.13:6443")]);
+        assert!(failed(lost), "a new list forgets nothing");
+        assert_eq!(say_hello(listen), "one: hello");
+    }
+
+    #[test]
+    fn learns_the_clusters_servers_and_keeps_the_ones_it_had() {
+        let json = br#"{"kind": "Endpoints", "subsets": [{"addresses": [{"ip": "10.0.0.12"}, {"ip": "10.0.0.11"}],
+            "ports": [{"name": "https", "port": 6443, "protocol": "TCP"}]}]}"#;
+        let now = parse(json).unwrap();
+        let (one, two, three) = (at("10.0.0.11:6443"), at("10.0.0.12:6443"), at("10.0.0.13:6443"));
+        assert_eq!(merge(&now, &[]), [one, two]);
+        assert_eq!(merge(&now, &[three, two]), [one, two, three], "one that's down");
+        let many: Vec<_> = (1..=20).map(|port| SocketAddr::new(three.ip(), port)).collect();
+        let merged = merge(&now, &many);
+        assert_eq!((merged.len(), &merged[..2]), (MAX_LEARNED, &[one, two][..]));
+        assert!(parse(br#"{"kind": "Endpoints"}"#).is_err());
+        assert!(parse(br#"{"subsets": [{"addresses": [{"ip": "127.0.0.1"}], "ports": [{"port": 7443}]}]}"#).is_err());
+
+        let servers = Servers::new(vec![one], vec![three.ip()], "cp3");
+        servers.update(&[two, three, one]);
+        let list: Vec<_> = servers.lock().iter().map(|(s, _)| *s).collect();
+        assert_eq!((list.len(), list[0]), (3, three));
+        assert!(read_learned(Path::new("/nonexistent")).is_empty());
     }
 
     #[test]
@@ -191,7 +366,7 @@ mod tests {
         let lost = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
         let listen = proxy.local_addr().unwrap();
-        thread::spawn(move || serve(&proxy, &Arc::new(Servers::new(vec![lost]))));
+        thread::spawn(move || serve(&proxy, &Arc::new(Servers::new(vec![lost], vec![], "n1"))));
         let mut stream = TcpStream::connect(listen).unwrap();
         assert!(matches!(stream.read(&mut [0; 1]), Ok(0) | Err(_)));
     }

@@ -130,7 +130,8 @@ node's clock has to be right, or the server refuses it.
 
 Their configs have `"action": "Join"` and `"controlPlane": true`, and their
 kubeadm configuration has `controlPlane` and `caCertHashes`. Install them one at
-a time. Every node's config lists the control-plane nodes' API servers:
+a time. Every node's config lists some of the control-plane nodes' API servers,
+and the node learns of the others from the cluster:
 
 ```json
 "apiServers": ["10.0.0.11:6443", "10.0.0.12:6443", "10.0.0.13:6443"]

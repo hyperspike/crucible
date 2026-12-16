@@ -484,12 +484,14 @@ later, because every kubeconfig has it.
 The proxy only checks that a server accepts connections, not that it works.
 
 **Learning of new ones.** `apiServers` is only where a node starts. Once it has
-reached one, the agent reads the cluster's own list, the endpoints of the
-`kubernetes` Service, and keeps it on `/var` for the next boot. So adding a
+joined, the agent reads the cluster's own list every five minutes, the endpoints
+of the `kubernetes` Service, and keeps it on `/var` for the next boot. So adding a
 control-plane node doesn't mean signing a new config for every other node. The
 list needs no protection: a wrong address can't pass for the API server,
 because whoever connects checks its certificate. The configured ones stay in
-use beside it. Not built yet.
+use beside it, and so do the last few it knew: the cluster drops a server from
+its list while it's down. The agent reads the list with kubelet's certificate, as
+every node may.
 
 **Why not gossip.** Nodes could tell each other which control-plane nodes there
 are. They'd still need some addresses to start from, and it adds a port, a

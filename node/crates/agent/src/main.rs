@@ -85,7 +85,11 @@ fn main() {
         log(&format!("{} is configured", machine.hostname));
     }
     // kubelet and kubeadm may need it, and it ends with the agent.
-    retry("listen for the API server's clients", || api_proxy::start(&machine));
+    let mut servers = None;
+    retry("listen for the API server's clients", || {
+        servers = api_proxy::start(&machine)?;
+        Ok(())
+    });
     // Its socket outlives a CRI-O that crashed, so only a connection counts.
     wait("CRI-O", || UnixStream::connect(CRIO).is_ok());
     if !kubeadm::is_done() {
@@ -95,6 +99,9 @@ fn main() {
         }
     }
     retry("listen for new control-plane nodes", handover::start);
+    if let Some(servers) = servers {
+        retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
+    }
     watch();
 }
 
