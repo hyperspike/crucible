@@ -84,7 +84,8 @@ kernel; after that a change to the Rust code only relinks it.
   three control-plane nodes in turn, and breaks kubelet on two nodes and then
   one, which is the only case that gets a node rebooted. A worker with spoiled
   state is reinstalled and joins again with its volume, and a control-plane node
-  is reinstalled without leaving etcd.
+  is reinstalled without leaving etcd. Last, an emulated BMC (`test/bmc.py`)
+  turns on a worker that's off, and restarts one that hangs into the installer.
 
 ## The machine config
 

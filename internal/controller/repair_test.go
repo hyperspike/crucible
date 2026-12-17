@@ -20,6 +20,9 @@ import (
 
 var repairNow = time.Unix(1_800_000_000, 0)
 
+// IDs of boots.
+const thisBoot, nextBoot = "boot-1", "boot-2"
+
 // site is a cluster of bare metal nodes, n1 and so on, each on a machine.
 type site struct {
 	nodes    []corev1.Node
@@ -31,7 +34,7 @@ func newSite(controlPlanes, workers int) *site {
 	for i := range controlPlanes + workers {
 		id := fmt.Sprintf("m%d", i+1)
 		n := corev1.Node{Name: fmt.Sprintf("n%d", i+1), Labels: map[string]string{}, Annotations: map[string]string{
-			v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: "boot-1",
+			v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: thisBoot,
 		}}
 		if i < controlPlanes {
 			n.Labels[controlPlaneLabel] = ""
@@ -215,6 +218,67 @@ func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 	}
 }
 
+func TestWhenPowerIsUsed(t *testing.T) {
+	const down = time.Hour
+	for name, c := range map[string]struct {
+		change func(*v1alpha1.Machine, *corev1.Node)
+		mode   RepairMode
+		want   powerUse
+	}{
+		"the order is new": {want: powerIfOff},
+		"it has no BMC":    {change: func(m *v1alpha1.Machine, _ *corev1.Node) { m.Spec.BMC = nil }, want: powerNever},
+		"it only observes": {mode: RepairObserve, want: powerNever},
+		"it's rebooting": {change: func(m *v1alpha1.Machine, _ *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReboot, 4*time.Minute, 0)
+		}, want: powerIfOff},
+		"it didn't reboot": {change: func(m *v1alpha1.Machine, _ *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReboot, 5*time.Minute, 0)
+		}, want: powerAnyway},
+		"it did reboot": {change: func(m *v1alpha1.Machine, n *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReboot, 5*time.Minute, 0)
+			n.Annotations[v1alpha1.AnnotationBoot] = nextBoot
+		}, want: powerIfOff},
+		"its power was used": {change: func(m *v1alpha1.Machine, _ *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReboot, 19*time.Minute, 14*time.Minute)
+		}, want: powerNever},
+		"that didn't help, so it's reinstalled at once": {change: func(m *v1alpha1.Machine, _ *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReboot, 20*time.Minute, 15*time.Minute)
+		}, want: powerAnyway},
+		"it came back, and broke again": {change: func(m *v1alpha1.Machine, n *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReboot, 20*time.Minute, 15*time.Minute)
+			n.Annotations[v1alpha1.AnnotationBoot] = nextBoot
+		}, want: powerIfOff},
+		"it's set aside": {change: func(m *v1alpha1.Machine, _ *corev1.Node) {
+			m.Status.Repair = repairStep(v1alpha1.RepairReinstall, 20*time.Minute, 15*time.Minute)
+		}, want: powerNever},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newSite(3, 2)
+			s.ready(5, false, down)
+			m, n := &s.machines[4], &s.nodes[4]
+			m.Spec.BMC = &v1alpha1.BMC{Address: "https://bmc"}
+			n.Annotations[v1alpha1.AnnotationReboot] = thisBoot
+			if c.change != nil {
+				c.change(m, n)
+			}
+			if c.mode == "" {
+				c.mode = RepairAutomatic
+			}
+			verdicts := RepairOptions{Mode: c.mode}.decide(repairNow, repairNow.Add(-time.Hour), s.nodes, s.machines)
+			NewWithT(t).Expect(verdicts[4].power).To(Equal(c.want), verdicts[4].reason)
+		})
+	}
+}
+
+// repairStep is a step taken some time ago, with the BMC if power isn't 0.
+func repairStep(step v1alpha1.RepairStep, ago, power time.Duration) *v1alpha1.MachineRepair {
+	r := &v1alpha1.MachineRepair{Step: step, Since: metav1.NewTime(repairNow.Add(-ago))}
+	if power != 0 {
+		r.Power = &metav1.Time{Time: repairNow.Add(-power)}
+	}
+	return r
+}
+
 func TestARepairIsForgottenAfterADay(t *testing.T) {
 	g := NewWithT(t)
 	s := newSite(1, 1)
@@ -248,7 +312,7 @@ var _ = Describe("repair", func() {
 		}
 		node("up", corev1.ConditionTrue, nil)
 		down := node("down", corev1.ConditionUnknown,
-			map[string]string{v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: "boot-1"})
+			map[string]string{v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: thisBoot})
 
 		r := &RepairReconciler{
 			Client: k8sClient, Reader: k8sClient, Options: RepairOptions{Mode: RepairAutomatic},
@@ -268,7 +332,7 @@ var _ = Describe("repair", func() {
 
 		clock = clock.Add(DefaultRepairPatience)
 		Expect(look()).To(Equal(reasonRebooting))
-		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, "boot-1"))
+		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, thisBoot))
 		before := strconv.FormatInt(clock.Add(DefaultRepairWait).Unix(), 10)
 		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootBefore, before))
 
@@ -280,12 +344,12 @@ var _ = Describe("repair", func() {
 		Expect(down.ResourceVersion).To(Equal(version), "no second order")
 
 		// It rebooted, and that didn't help.
-		down.Annotations[v1alpha1.AnnotationBoot] = "boot-2"
+		down.Annotations[v1alpha1.AnnotationBoot] = nextBoot
 		Expect(k8sClient.Update(ctx, down)).To(Succeed())
 		clock = clock.Add(DefaultRepairWait)
 		Expect(look()).To(Equal(reasonReinstalling))
 		Expect(m.Status.Repair.Step).To(Equal(v1alpha1.RepairReinstall))
-		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, "boot-2"))
+		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, nextBoot))
 		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootTo, v1alpha1.RebootToInstaller))
 
 		version = down.ResourceVersion
