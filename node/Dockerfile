@@ -17,12 +17,18 @@ RUN apk add --no-cache musl-dev && rustup target add x86_64-unknown-linux-musl &
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates crates
+# Docker reuses a layer for what's in its files, whatever their dates are. Cargo
+# goes by the dates, and would take what it last built in the shared target
+# directory, from another branch perhaps, for this source. So each build below
+# touches the source first.
+RUN printf '#!/bin/sh\nexec find /src/crates -type f -exec touch {} +\n' > /usr/local/bin/touch-source \
+    && chmod +x /usr/local/bin/touch-source
 
 FROM rust AS check
 RUN apk add --no-cache swtpm
 ENV CRUCIBLE_NEED_SWTPM=1
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
-    cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+    touch-source && cargo fmt --all --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
 
 FROM rust AS binaries
 # On a machine that isn't x86_64, clang compiles the C in the TLS library
@@ -47,7 +53,7 @@ RUN if [ "$(uname -m)" != x86_64 ]; then \
     fi; chmod +x /usr/local/bin/crucible-*
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target \
     if [ "$(uname -m)" != x86_64 ]; then export CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld; fi; \
-    cargo build --release --locked --target x86_64-unknown-linux-musl \
+    touch-source && cargo build --release --locked --target x86_64-unknown-linux-musl \
     && mkdir /out && cp target/x86_64-unknown-linux-musl/release/crucible-init \
                        target/x86_64-unknown-linux-musl/release/crucible-agent \
                        target/x86_64-unknown-linux-musl/release/crucible-var /out/ \
