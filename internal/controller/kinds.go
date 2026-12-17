@@ -166,6 +166,9 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 		if err := r.SetupWithManager(mgr); err != nil {
 			return err
 		}
+		if err := (&BMCReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
 	}
 	return (&SeedReconciler{
 		Client: c, Providers: p, PollInterval: poll, AgentCA: agentCA,

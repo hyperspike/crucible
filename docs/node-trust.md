@@ -362,8 +362,9 @@ Nothing on a node listens for them:
   installer leaves a note for the node, which resets `/var` at its next boot,
   before it reads anything on it. Whoever could forge that note could erase the
   disk.
-- **A node that does neither** needs its power cut. With a BMC, the operator does
-  that over Redfish, and sets a one-time network boot for step 2.
+- **A node that does neither** needs its power cut. With a
+  [BMC](resources.md#power), the operator does that over Redfish, and sets a
+  one-time network boot for step 2. Built.
 
 **Without a BMC** the operator can't help a node that's off or out of reach. The
 watchdog still resets one that hangs, and the operator sets aside one that stays
@@ -402,7 +403,8 @@ port, a server and a certificate authority for now.
 
 BMC passwords are kept in the cluster that the machines belong to, and no other.
 Few BMCs have a certificate that can be checked, so the operator remembers the
-one it saw first.
+one it saw first, before it sends the password. It touches only a machine with
+the right serial number, so a wrong address doesn't turn off another one.
 
 ### Why not gossip
 

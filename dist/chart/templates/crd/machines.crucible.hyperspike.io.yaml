@@ -81,6 +81,45 @@ spec:
                   what it booted, it gets a token to join this cluster with. Check that
                   the machine is yours first, by its serial number for example.
                 type: boolean
+              bmc:
+                description: |-
+                  bmc is the machine's management controller. With it the operator can
+                  repair a node that's off, or that doesn't follow orders.
+                properties:
+                  address:
+                    description: address of the BMC, such as https://10.0.0.21.
+                    maxLength: 255
+                    pattern: ^https://[^/?#@\s]+/?$
+                    type: string
+                  certificateSHA256:
+                    description: |-
+                      certificateSHA256 is the SHA-256 of the BMC's certificate, in hex. Without
+                      it the operator keeps to the certificate that it saw first. Set it if the
+                      BMC got another one.
+                    pattern: ^[0-9a-fA-F]{64}$
+                    type: string
+                  credentialsSecretRef:
+                    description: |-
+                      credentialsSecretRef names a Secret of the type kubernetes.io/basic-auth
+                      in the Machine's namespace, with the username and password.
+                    properties:
+                      name:
+                        description: name of the Secret.
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  serial:
+                    description: |-
+                      serial is the machine's serial number as the BMC has it, if that isn't
+                      the one in the status. The operator touches no machine with another.
+                    maxLength: 128
+                    type: string
+                required:
+                - address
+                - credentialsSecretRef
+                type: object
               paused:
                 description: |-
                   paused keeps the operator from repairing the machine's node, for
@@ -115,6 +154,21 @@ spec:
                 description: attestationKey is the key the TPM attests with, a TPMT_PUBLIC.
                 format: byte
                 type: string
+              bmc:
+                description: bmc is what's remembered of the machine's BMC.
+                properties:
+                  address:
+                    description: address that the rest is about.
+                    type: string
+                  certificateSHA256:
+                    description: |-
+                      certificateSHA256 is the certificate that it had when the operator first
+                      saw it.
+                    type: string
+                required:
+                - address
+                - certificateSHA256
+                type: object
               certificate:
                 description: certificate says whether a maker vouches for the machine's
                   TPM.
@@ -130,7 +184,7 @@ spec:
               conditions:
                 description: |-
                   conditions has Healthy, which says what's done about a node that isn't
-                  Ready.
+                  Ready, and PowerControl, which says whether the BMC can be used.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -238,6 +292,12 @@ spec:
                   repair is the last thing the operator did to bring the node back. It's
                   forgotten once the node has been Ready for a day.
                 properties:
+                  power:
+                    description: |-
+                      power is when the BMC turned the machine on or restarted it for this
+                      step, if it did. The step has its time from then on.
+                    format: date-time
+                    type: string
                   since:
                     description: |-
                       since is when it was taken. The boot server gives each reinstall once,
