@@ -1,0 +1,45 @@
+name: Set up Go
+description: Installs the Go that go.mod asks for, with a cache of modules and compiled packages.
+
+# What's worth caching is the dependencies, and go.mod is what changes them and
+# Go itself. Our own code isn't in the key: Go goes by the contents of files, so
+# an older cache is never wrong, and only what changed is compiled again.
+#
+# A cache never changes once it's saved, so it's saved by one job that compiles
+# everything its name is for, and only on main, whose caches every pull request
+# can read. setup-go's own cache can do neither, nor start from an older one.
+
+inputs:
+  name:
+    description: Whose cache to use. Jobs that compile different things need different ones.
+    required: true
+  save:
+    description: Whether this job saves the cache, if it's on main and go.mod changed.
+    default: "true"
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+      with:
+        go-version-file: go.mod
+        cache: false
+
+    # Restores it now, and saves it when the job has passed.
+    - if: github.ref == 'refs/heads/main' && inputs.save == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: go-${{ inputs.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod') }}
+        restore-keys: go-${{ inputs.name }}-${{ runner.os }}-${{ runner.arch }}-
+
+    - if: github.ref != 'refs/heads/main' || inputs.save != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cache/go-build
+          ~/go/pkg/mod
+        key: go-${{ inputs.name }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod') }}
+        restore-keys: go-${{ inputs.name }}-${{ runner.os }}-${{ runner.arch }}-

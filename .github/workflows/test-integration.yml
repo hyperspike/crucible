@@ -25,14 +25,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
-          # With this file in the key, the cache is this workflow's own: the
-          # others' don't have what it compiles.
-          cache-dependency-path: |
-            go.mod
-            .github/workflows/test-integration.yml
+          name: test-integration
 
       - name: Integration tests
         run: |

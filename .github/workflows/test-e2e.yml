@@ -25,9 +25,9 @@ jobs:
           persist-credentials: false
 
       - name: Setup Go
-        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
+          name: test-e2e
 
       # KIND_IMAGE in the Makefile is the node image of this version.
       - name: Install kind

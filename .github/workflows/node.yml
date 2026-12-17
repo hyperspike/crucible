@@ -3,9 +3,9 @@ name: Node image
 on:
   push:
     branches: [main]
-    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
   pull_request:
-    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml]
+    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
 
 permissions: {}
 
@@ -95,10 +95,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The lint job compiles no Go.
       - name: Set up Go
-        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        if: matrix.target != 'node-lint'
+        uses: ./.github/actions/setup-go
         with:
-          go-version-file: go.mod
+          name: node
+          # The cluster jobs compile all of it, and this one is the quickest.
+          save: ${{ matrix.target == 'node-test-cluster CLUSTER_TESTS=outages' }}
 
       - name: Let the VM use KVM
         run: sudo chmod 0666 /dev/kvm
