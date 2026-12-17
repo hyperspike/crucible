@@ -154,4 +154,7 @@ reason.
 - **A node needs `apiServers`** in its machine config, or it gets no orders.
 
 `--node-repair-after`, `--node-repair-wait` and `--node-repair-patience` change
-the 5, 15 and 10 minutes.
+the 5, 15 and 10 minutes. A reinstalled node gets every image again, so allow
+more than 15 minutes if the site's link or its servers' firmware is slow. One
+that's set aside and comes back after all is `Ready` again, but if it breaks
+within a day, it isn't repaired.

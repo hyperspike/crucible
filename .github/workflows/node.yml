@@ -20,7 +20,7 @@ jobs:
       contents: read
     name: Build and boot
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     env:
       NODE_CACHE: ${{ github.workspace }}/.node-cache
     steps:

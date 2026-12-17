@@ -276,12 +276,12 @@ def eventually(what, check, nodes):
 class Operator:
     """crucible-operator, outside the cluster and in more of a hurry."""
 
-    def __init__(self, program, cluster, mode):
+    def __init__(self, program, cluster, mode, wait="5m"):
         self.log = cluster.work / f"operator-{mode}"
         self.process = subprocess.Popen(
-            [program, f"--node-repair={mode}", "--node-repair-after=20s", "--node-repair-patience=5s", "--node-repair-wait=5m",
+            [program, f"--node-repair={mode}", "--node-repair-after=20s", "--node-repair-patience=5s", f"--node-repair-wait={wait}",
              "--health-probe-bind-address=127.0.0.1:18081"],
-            stderr=open(self.log, "wb"), env={**os.environ, "KUBECONFIG": str(cluster.kubeconfig)})
+            stderr=open(self.log, "ab"), env={**os.environ, "KUBECONFIG": str(cluster.kubeconfig)})
 
     def stop(self):
         self.process.terminate()
@@ -323,6 +323,11 @@ def repairs(program, cluster, checks, nodes, step):
     def ordered(node):
         return "crucible.hyperspike.io/reboot" in cluster.get(f"/api/v1/nodes/{node.name}")["metadata"]["annotations"]
 
+    def broken(node):
+        conditions = cluster.get(f"/api/v1/nodes/{node.name}")["status"]["conditions"]
+        ready = next(c["status"] for c in conditions if c["type"] == "Ready")
+        assert ready != "True", f"{node.name} is still Ready"
+
     cluster.ask(nodes[0].name)
     operator = Operator(program, cluster, "Observe")
     try:
@@ -336,6 +341,8 @@ def repairs(program, cluster, checks, nodes, step):
 
         if len(nodes) > 3:
             freeze_kubelet(cluster, "freeze-other", other.name)
+            # Before that only one is broken, and rebooting it would be right.
+            eventually("the API server knows that it's broken", lambda: broken(other), nodes)
             operator = Operator(program, cluster, "Automatic")
             eventually("both are noticed", lambda: [health(n, "TooManyBroken") for n in (other, worker)], nodes)
             time.sleep(60)
@@ -367,6 +374,9 @@ def repairs(program, cluster, checks, nodes, step):
             echo nonsense >/host/var/lib/kubelet/config.yaml""")
         eventually("the node is told to start the installer", lambda: worker.vm.wait(
             r"crucible-agent: rebooting: the operator ordered it, into the installer", timeout=1), rest)
+        # It gets every image again, which takes a while without KVM.
+        operator.stop()
+        operator = Operator(program, cluster, "Automatic", wait="40m")
         worker.vm.wait_down()
         worker.vm.stop()
         # From its disk: the agent told the firmware what to start.
@@ -374,8 +384,10 @@ def repairs(program, cluster, checks, nodes, step):
         worker.installed()
         eventually("it joined again", lambda: health(worker, "Ready"), nodes)
         output = worker.vm.output()
-        assert "reset /var, so the node joins again" in output and "kubeadm join is done" in output
-        assert checks.machine(worker.name)["status"]["repair"]["step"] == "Reinstall"
+        for line in ("reset /var, so the node joins again", "kubeadm join is done"):
+            assert line in output, f"{worker.name} never said {line!r}"
+        repair = checks.machine(worker.name)["status"]["repair"]
+        assert repair["step"] == "Reinstall", repair
         on_host(cluster, "read", worker.name, "grep -x precious /host/var/local/volume/data")
 
         def read():
@@ -396,7 +408,8 @@ def repairs(program, cluster, checks, nodes, step):
             eventually("it's Ready", lambda: health(other, "Ready"), nodes)
             eventually("etcd is healthy everywhere", checks.members, nodes)
             output = other.vm.output()
-            assert "kept what makes it a control-plane node" in output and "running kubeadm" not in output
+            assert "kept what makes it a control-plane node" in output, f"{other.name} didn't reset its /var"
+            assert "running kubeadm" not in output, f"{other.name} joined again"
             step("a control-plane node was reinstalled, and is still a member of etcd")
     except AssertionError:
         print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
