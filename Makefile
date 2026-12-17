@@ -108,15 +108,15 @@ cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER)
 
 .PHONY: lint
-lint: golangci-lint ## Run golangci-lint linter
-	"$(GOLANGCI_LINT)" run
+lint: golangci-lint ## Run golangci-lint linter, without gosec
+	"$(GOLANGCI_LINT)" run --disable gosec
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	"$(GOLANGCI_LINT)" run --fix
 
 .PHONY: gosec
-gosec: golangci-lint ## Run only gosec, the security linter, which lint runs too.
+gosec: golangci-lint ## Run gosec, the security linter, in golangci-lint.
 	"$(GOLANGCI_LINT)" run --enable-only gosec
 
 .PHONY: lint-config

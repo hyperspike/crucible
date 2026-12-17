@@ -14,15 +14,77 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  NODE_CACHE: ${{ github.workspace }}/.node-cache
+
 jobs:
-  boot:
+  # Compiling the kernel takes half an hour, and changes only with the files in
+  # the key. This makes sure it's cached, so the jobs below don't each do it.
+  kernel:
     permissions:
       contents: read
-    name: Build and boot
+    name: Kernel
     runs-on: ubuntu-latest
-    timeout-minutes: 120
-    env:
-      NODE_CACHE: ${{ github.workspace }}/.node-cache
+    timeout-minutes: 90
+    outputs:
+      key: ${{ steps.cache.outputs.cache-primary-key }}
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Look for the kernel and udev of an earlier run
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .node-cache
+          key: node-${{ hashFiles('node/Dockerfile', 'node/image/kernel.config', 'node/image/check-config.sh', 'node/image/collect.sh') }}
+          lookup-only: true
+
+      # Any older cache still has the layers that didn't change.
+      - name: Get an older one
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .node-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+          restore-keys: node-
+
+      - name: Build the kernel and udev
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make node-cache
+
+      - name: Keep them for the tests and later runs
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .node-cache
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+  # Each builds the rest of the image itself, which takes six minutes: as long
+  # as waiting for another job to do it.
+  test:
+    needs: kernel
+    permissions:
+      contents: read
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      # The others' results are worth having when one fails.
+      fail-fast: false
+      matrix:
+        include:
+          - name: Lint and unit tests
+            target: node-lint
+          - name: Boot
+            target: node-test
+          - name: Install over the network
+            target: node-test-install
+          # Four blank machines, which it reboots and breaks.
+          - name: Cluster
+            target: node-test-cluster
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -37,36 +99,12 @@ jobs:
       - name: Let the VM use KVM
         run: sudo chmod 0666 /dev/kvm
 
-      # Compiling the kernel takes half an hour, and changes only with these
-      # files. Any older cache still has the layers that didn't change.
-      - name: Get the kernel and udev from an earlier run
-        id: cache
+      - name: Get the kernel and udev
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .node-cache
-          key: node-${{ hashFiles('node/Dockerfile', 'node/image/kernel.config', 'node/image/check-config.sh', 'node/image/collect.sh') }}
-          restore-keys: node-
+          key: ${{ needs.kernel.outputs.key }}
+          fail-on-cache-miss: true
 
-      - name: Build the kernel and udev
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: make node-cache
-
-      # Before the tests, so that a run that fails them keeps it too.
-      - name: Keep them for later runs
-        if: steps.cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: .node-cache
-          key: ${{ steps.cache.outputs.cache-primary-key }}
-
-      - name: Lint and unit tests
-        run: make node-lint
-
-      - name: Build the image and boot it
-        run: make node-test
-
-      - name: Install a blank machine over the network
-        run: make node-test-install
-
-      - name: Make a cluster of four blank machines, reboot it and lose some
-        run: make node-test-cluster
+      - name: Run make ${{ matrix.target }}
+        run: make ${{ matrix.target }}
