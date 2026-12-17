@@ -94,6 +94,52 @@ spec:
                   Container Apps job's name or resource ID on Azure. A name alone is
                   in the ProviderConfig's region, or on Azure its resource group.
                 type: string
+              git:
+                description: |-
+                  git is the repo the workload cluster's Argo CD pulls its resources
+                  from, and the credentials to read it. The seed registers the repo
+                  with the new cluster's Argo CD. When the credentials change, the hub
+                  launches the seed again to deliver them. Without git, the workload's
+                  Argo CD knows no repo until one is added there.
+                properties:
+                  ca:
+                    description: |-
+                      ca names a ConfigMap, in the Seed's namespace, whose key ca.crt has
+                      the PEM CA certificates of the repo's server, when they aren't
+                      publicly trusted.
+                    properties:
+                      name:
+                        description: name of the object.
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  credentials:
+                    description: |-
+                      credentials names a Secret, in the Seed's namespace, with the keys
+                      username and token, as forge-operator writes a User's token. Make it
+                      a credential for this cluster alone that can only read its repo: the
+                      workload's administrators can read it.
+                    properties:
+                      name:
+                        description: name of the object.
+                        minLength: 1
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  url:
+                    description: |-
+                      url of the repo, as the workload cluster reaches it: https, and
+                      without credentials.
+                    maxLength: 2048
+                    pattern: ^https://[^\s/@]+/[^\s@]+$
+                    type: string
+                required:
+                - credentials
+                - url
+                type: object
               image:
                 description: |-
                   image is the seed VM image, for method Instance: an AMI ID on AWS, or
@@ -262,6 +308,22 @@ spec:
                 x-kubernetes-list-map-keys:
                 - type
                 x-kubernetes-list-type: map
+              git:
+                description: git is the git access the workload's Argo CD was given.
+                properties:
+                  pendingSource:
+                    description: |-
+                      pendingSource is the source in the running launch. It becomes source
+                      once that launch succeeds.
+                    type: string
+                  source:
+                    description: |-
+                      source identifies the spec.git a seed last delivered: its url, and
+                      the versions of the Secret and ConfigMap it names. It holds nothing
+                      derived from the token. The hub launches the seed again once it
+                      differs.
+                    type: string
+                type: object
               launchID:
                 description: |-
                   launchID identifies the running seed: the seed function's ARN on

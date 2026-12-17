@@ -124,6 +124,11 @@ type Plan struct {
 	// with. Run fills it in from the payload. Like Credentials, it is
 	// never rendered for git.
 	Agent *AgentCredentials
+
+	// Git is what a Workload cluster's Argo CD reads its repo with, if the
+	// hub's Seed has spec.git. Run fills it in from the payload. It is
+	// never rendered for git either.
+	Git *GitAccess
 }
 
 // Plan picks out the cluster called name and what it depends on. All of

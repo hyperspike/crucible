@@ -45,7 +45,8 @@ const FieldOwner = "crucible-seed"
 //     the plan's Credentials, in the namespace the manifests just made.
 //  3. Agent: for a Workload cluster, the argocd-agent manifests for the
 //     cluster's agent mode, pointed at the hub's principal, and the
-//     plan's AgentCredentials. Hubs get Argo CD from pivot.
+//     plan's AgentCredentials. Then the plan's Git, if it has one, for
+//     its Argo CD. Hubs get Argo CD from pivot.
 //  4. The plan's own objects, so crucible-operator adopts the resources
 //     the seed just made. Status is not copied: the operator finds the
 //     cloud resources by their crucible tags.
@@ -95,8 +96,9 @@ func (k *KubeInstaller) RenewAgent(ctx context.Context, kubeconfig []byte, plan 
 // reads its new certificate; its value is the certificate's expiry.
 const renewedAtAnnotation = "crucible.hyperspike.io/agent-certificate-not-after"
 
-// renew writes the agent's new credentials and restarts the agent, which
-// reads its certificate only when it starts. A renewal is otherwise
+// renew writes the agent's new credentials, and the plan's Git if it has
+// one, and restarts the agent, which reads its certificate only when it
+// starts. Argo CD reads its repository Secrets without a restart. A renewal is otherwise
 // invisible: nothing else in the cluster is applied.
 func (k *KubeInstaller) renew(ctx context.Context, c client.Client, plan *Plan) error {
 	if plan.Agent == nil {
@@ -122,6 +124,9 @@ func (k *KubeInstaller) renew(ctx context.Context, c client.Client, plan *Plan) 
 		if err := a.typed(ctx, s); err != nil {
 			return fmt.Errorf("argocd-agent credentials: %w", err)
 		}
+	}
+	if err := applyGit(ctx, c, plan); err != nil {
+		return err
 	}
 	stamp := notAfter.UTC().Format(time.RFC3339)
 	var keys []client.ObjectKey
@@ -293,7 +298,8 @@ func (k *KubeInstaller) agent(ctx context.Context, a *applier, plan *Plan) error
 			return fmt.Errorf("argocd-agent: %w", err)
 		}
 	}
-	return nil
+	// After the manifests, which have the ConfigMap the CA goes in.
+	return applyGit(ctx, a.c, plan)
 }
 
 // waitAvailable waits for each Deployment to report Available.
@@ -428,12 +434,17 @@ func (a *applier) object(ctx context.Context, u *unstructured.Unstructured) erro
 // applyObject server-side applies one typed object, which must have its
 // apiVersion and kind set.
 func applyObject(ctx context.Context, c client.Client, obj client.Object) error {
+	return applyObjectAs(ctx, c, obj, FieldOwner)
+}
+
+// applyObjectAs is applyObject with another field manager.
+func applyObjectAs(ctx context.Context, c client.Client, obj client.Object, owner string) error {
 	m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(obj)
 	if err != nil {
 		return err
 	}
 	u := &unstructured.Unstructured{Object: m}
-	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(FieldOwner), client.ForceOwnership); err != nil {
+	if err := c.Apply(ctx, client.ApplyConfigurationFromUnstructured(u), client.FieldOwner(owner), client.ForceOwnership); err != nil {
 		return fmt.Errorf("apply %s %s/%s: %w", u.GetKind(), u.GetNamespace(), u.GetName(), err)
 	}
 	return nil

@@ -234,7 +234,11 @@ func kubelet(ctx context.Context, c client.Client) {
 // launchSeed puts a workload cluster called name on the hub, as Argo CD
 // would from git: its seed ProviderConfig, the manifests ConfigMap and the
 // Seed.
-func launchSeed(t *testing.T, name string, mode v1alpha1.AgentMode, karpenter bool) *v1alpha1.Seed {
+//
+// opts change the Seed before it's created, in a namespace that exists.
+func launchSeed(
+	t *testing.T, name string, mode v1alpha1.AgentMode, karpenter bool, opts ...func(*v1alpha1.Seed),
+) *v1alpha1.Seed {
 	t.Helper()
 	ctx := t.Context()
 	b, err := os.ReadFile(filepath.Join("..", "..", "examples", "fake", "hub.yaml"))
@@ -279,6 +283,9 @@ func launchSeed(t *testing.T, name string, mode v1alpha1.AgentMode, karpenter bo
 			Manifests:         v1alpha1.LocalReference{Name: name + "-manifests"},
 			Cluster:           name,
 		},
+	}
+	for _, opt := range opts {
+		opt(s)
 	}
 	if err := hub.Create(ctx, s); err != nil {
 		t.Fatal(err)
@@ -515,5 +522,118 @@ func checkAgent(t *testing.T, cluster, mode string) {
 		if strings.Contains(string(v), "PRIVATE KEY") {
 			t.Errorf("the agent's CA Secret holds a private key in %s", k)
 		}
+	}
+}
+
+// TestGitAccess: the workload's Argo CD gets the repo the Seed names, and
+// its new token when it changes on the hub.
+func TestGitAccess(t *testing.T) {
+	ctx := t.Context()
+	const url = "https://workloads.example.com/workloads/prod-d.git"
+	var token *corev1.Secret
+	s := launchSeed(t, "prod-d", v1alpha1.AgentAutonomous, false, func(s *v1alpha1.Seed) {
+		token = &corev1.Secret{
+			Namespace: s.Namespace, Name: "prod-d-git",
+			Data: map[string][]byte{"username": []byte("workload-prod-d"), "token": []byte("first")},
+		}
+		ca := &corev1.ConfigMap{Namespace: s.Namespace, Name: "git-ca", Data: map[string]string{"ca.crt": "CA"}}
+		for _, o := range []client.Object{token, ca} {
+			if err := hub.Create(ctx, o); err != nil {
+				t.Fatal(err)
+			}
+		}
+		s.Spec.Git = &v1alpha1.SeedGit{
+			URL:         url,
+			Credentials: v1alpha1.LocalReference{Name: token.Name},
+			CA:          &v1alpha1.LocalReference{Name: ca.Name},
+		}
+	})
+	waitComplete(t, s)
+
+	password := func() string {
+		t.Helper()
+		repo := &corev1.Secret{}
+		key := client.ObjectKey{Namespace: seed.AgentNamespace, Name: seed.GitRepoSecret}
+		if err := workload.Get(ctx, key, repo); err != nil {
+			t.Fatal(err)
+		}
+		if string(repo.Data["url"]) != url || string(repo.Data["username"]) != "workload-prod-d" ||
+			repo.Labels["argocd.argoproj.io/secret-type"] != "repository" {
+			t.Errorf("repository Secret: labels %v, url %s", repo.Labels, repo.Data["url"])
+		}
+		return string(repo.Data["password"])
+	}
+	checkCA := func() {
+		t.Helper()
+		cm := &corev1.ConfigMap{}
+		key := client.ObjectKey{Namespace: seed.AgentNamespace, Name: "argocd-tls-certs-cm"}
+		if err := workload.Get(ctx, key, cm); err != nil {
+			t.Fatal(err)
+		}
+		if cm.Data["workloads.example.com"] != "CA" || cm.Labels["app.kubernetes.io/part-of"] != "argocd" {
+			t.Errorf("argocd-tls-certs-cm: labels %v, data %v", cm.Labels, cm.Data)
+		}
+	}
+	if got := password(); got != "first" {
+		t.Errorf("token %q", got)
+	}
+	checkCA()
+	if s.Status.Git == nil || s.Status.Git.Source == "" || strings.Contains(s.Status.Git.Source, "first") {
+		t.Errorf("status.git = %+v", s.Status.Git)
+	}
+	source := s.Status.Git.Source
+
+	// forge-operator replaces the token.
+	token.Data["token"] = []byte("second")
+	if err := hub.Update(ctx, token); err != nil {
+		t.Fatal(err)
+	}
+	// Stands in for the hub's next look, which is minutes away.
+	patch := client.MergeFrom(s.DeepCopy())
+	s.Labels = map[string]string{"poked": "true"}
+	if err := hub.Patch(ctx, s, patch); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(timeout)
+	for s.Status.Phase != v1alpha1.SeedComplete || s.Status.Git.Source == source {
+		if time.Now().After(deadline) {
+			t.Fatalf("the new token wasn't delivered: %s, %+v", s.Status.Phase, s.Status.Conditions)
+		}
+		time.Sleep(100 * time.Millisecond)
+		if err := hub.Get(ctx, client.ObjectKeyFromObject(s), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := password(); got != "second" {
+		t.Errorf("token %q after it was replaced", got)
+	}
+	checkCA()
+	if n := s.Status.AgentCertificate.Renewals; n != 1 {
+		t.Errorf("%d renewals, want 1", n)
+	}
+}
+
+// TestGitAccessMissing: a Seed waits for its git credentials rather than
+// bootstrapping a cluster that can't reach git.
+func TestGitAccessMissing(t *testing.T) {
+	s := launchSeed(t, "prod-e", v1alpha1.AgentAutonomous, false, func(s *v1alpha1.Seed) {
+		s.Spec.Git = &v1alpha1.SeedGit{
+			URL: "https://workloads.example.com/workloads/prod-e.git", Credentials: v1alpha1.LocalReference{Name: "not-yet"}}
+	})
+	deadline := time.Now().Add(timeout)
+	for {
+		if err := hub.Get(t.Context(), client.ObjectKeyFromObject(s), s); err != nil {
+			t.Fatal(err)
+		}
+		if c := meta.FindStatusCondition(s.Status.Conditions, v1alpha1.ConditionReady); c != nil {
+			if c.Reason != "GitCredentials" || s.Status.Phase != v1alpha1.SeedPending {
+				t.Errorf("%s, %s: %s", s.Status.Phase, c.Reason, c.Message)
+			}
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("no Ready condition")
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 }
