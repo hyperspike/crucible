@@ -185,7 +185,8 @@ class Node:
             "kubeadm": {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
                         "admin": self.cluster.admin if self.name == "cp1" else None,
                         "controlPlane": self.name in CONTROL_PLANES[1:]},
-            "apiServers": [f"{NODES[name]}:6443" for name in CONTROL_PLANES],
+            # They learn of the others from the cluster.
+            "apiServers": [f"{NODES['cp1']}:6443"],
             "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
         }
 
@@ -501,6 +502,14 @@ def main():
                 eventually("the other nodes still report",
                            lambda since=off, up=[n.name for n in rest]: checks.renewed(since, up), rest)
                 step(f"the API server and the other nodes work without {lost.name}")
+                if lost is cp1:
+                    # The only one in its config.
+                    worker = nodes[-1]
+                    worker.vm.stop()
+                    off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+                    worker.start()
+                    eventually("the worker returns", lambda since=off: checks.renewed(since, [worker.name]), rest)
+                    step("a node starts without the one API server it was told of")
                 back = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
                 lost.start()
                 eventually(f"{lost.name} returns", lambda since=back: checks.renewed(since), nodes)

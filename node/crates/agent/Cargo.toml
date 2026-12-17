@@ -21,6 +21,7 @@ serde_json = "1"
 nix = { version = "0.32", features = ["fs", "hostname", "mount", "net", "socket"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
 sha2 = "0.11"
+ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
 x509-cert = { version = "0.3.1", features = ["builder"] }
 
 [lints]
