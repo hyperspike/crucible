@@ -17,6 +17,9 @@ bpf:
 # The agent names interfaces by role, so this is the same on every node. It
 # keeps Cilium's BPF programs off the storage NIC.
 devices: node0
+# For api-address.yaml. It does nothing without it.
+bgpControlPlane:
+  enabled: true
 cni:
   # Only Multus reads this directory. CRI-O reads /etc/cni/net.d, so no pod
   # starts before Multus is there to give it all of its interfaces.

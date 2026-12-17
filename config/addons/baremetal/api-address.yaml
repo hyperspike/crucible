@@ -1,0 +1,96 @@
+# One address for the API server, for people and programs outside the cluster
+# (docs/self-managed.md, "More control-plane nodes"). Cilium announces it over
+# BGP from each control-plane node whose API server is ready. Nodes don't use
+# it: they have a proxy of their own.
+#
+# The address has to be in certSANs, and not in the nodes' own network.
+apiVersion: v1
+kind: Service
+metadata:
+  name: api-address
+  namespace: kube-system
+  labels:
+    crucible.hyperspike.io/api-address: "true"
+  annotations:
+    lbipam.cilium.io/ips: ${CRUCIBLE_API_ADDRESS}
+spec:
+  type: LoadBalancer
+  # Nothing but Cilium's BGP announces it.
+  loadBalancerClass: io.cilium/bgp-control-plane
+  allocateLoadBalancerNodePorts: false
+  # A node without an API server of its own that's ready announces nothing. The
+  # API server also sees who connects.
+  externalTrafficPolicy: Local
+  selector:
+    component: kube-apiserver
+    tier: control-plane
+  ports:
+    - name: https
+      port: 6443
+      targetPort: 6443
+---
+apiVersion: cilium.io/v2
+kind: CiliumLoadBalancerIPPool
+metadata:
+  name: api-address
+spec:
+  blocks:
+    - cidr: ${CRUCIBLE_API_ADDRESS}/32
+  # No other Service gets it.
+  serviceSelector:
+    matchLabels:
+      crucible.hyperspike.io/api-address: "true"
+      io.kubernetes.service.namespace: kube-system
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPAdvertisement
+metadata:
+  name: api-address
+  labels:
+    crucible.hyperspike.io/announce: api-address
+spec:
+  advertisements:
+    - advertisementType: Service
+      service:
+        addresses:
+          - LoadBalancerIP
+      selector:
+        matchLabels:
+          crucible.hyperspike.io/api-address: "true"
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPPeerConfig
+metadata:
+  name: site-router
+spec:
+  # A node that lost power never says goodbye. The router sends nothing more to
+  # it after the hold time, so there's no graceful restart either, which would
+  # keep its route for longer.
+  timers:
+    holdTimeSeconds: 9
+    keepAliveTimeSeconds: 3
+    connectRetryTimeSeconds: 10
+  families:
+    - afi: ipv4
+      safi: unicast
+      advertisements:
+        matchLabels:
+          crucible.hyperspike.io/announce: api-address
+---
+apiVersion: cilium.io/v2
+kind: CiliumBGPClusterConfig
+metadata:
+  name: control-plane
+spec:
+  nodeSelector:
+    matchLabels:
+      node-role.kubernetes.io/control-plane: ""
+  bgpInstances:
+    - name: site
+      localASN: ${CRUCIBLE_BGP_ASN}
+      peers:
+        - name: router
+          peerAddress: ${CRUCIBLE_BGP_ROUTER}
+          peerASN: ${CRUCIBLE_BGP_ROUTER_ASN}
+          peerConfigRef:
+            name: site-router
