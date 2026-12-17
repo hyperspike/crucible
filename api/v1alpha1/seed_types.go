@@ -106,11 +106,42 @@ type SeedSpec struct {
 	// +required
 	Manifests LocalReference `json:"manifests"`
 
+	// git is the repo the workload cluster's Argo CD pulls its resources
+	// from, and the credentials to read it. The seed registers the repo
+	// with the new cluster's Argo CD. When the credentials change, the hub
+	// launches the seed again to deliver them. Without git, the workload's
+	// Argo CD knows no repo until one is added there.
+	// +optional
+	Git *SeedGit `json:"git,omitempty"`
+
 	// cluster is the name of the Cluster in manifests that the seed
 	// bootstraps.
 	// +kubebuilder:validation:MinLength=1
 	// +required
 	Cluster string `json:"cluster"`
+}
+
+// SeedGit is a git repo and how to read it.
+type SeedGit struct {
+	// url of the repo, as the workload cluster reaches it: https, and
+	// without credentials.
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https://[^\s/@]+/[^\s@]+$`
+	// +required
+	URL string `json:"url"`
+
+	// credentials names a Secret, in the Seed's namespace, with the keys
+	// username and token, as forge-operator writes a User's token. Make it
+	// a credential for this cluster alone that can only read its repo: the
+	// workload's administrators can read it.
+	// +required
+	Credentials LocalReference `json:"credentials"`
+
+	// ca names a ConfigMap, in the Seed's namespace, whose key ca.crt has
+	// the PEM CA certificates of the repo's server, when they aren't
+	// publicly trusted.
+	// +optional
+	CA *LocalReference `json:"ca,omitempty"`
 }
 
 // SeedStatus defines the observed state of Seed.
@@ -135,6 +166,10 @@ type SeedStatus struct {
 	// +optional
 	AgentCertificate *SeedAgentCertificate `json:"agentCertificate,omitempty"`
 
+	// git is the git access the workload's Argo CD was given.
+	// +optional
+	Git *SeedGitStatus `json:"git,omitempty"`
+
 	// conditions: Ready is True once the phase is Complete, and stays True
 	// while the agent's certificate is renewed. AgentCertificateReady is
 	// False while a renewal is failing.
@@ -148,6 +183,21 @@ type SeedStatus struct {
 // workload agent's certificate now, rather than when it's due: set it to
 // a new value, such as the time, each time.
 const AnnotationRenewAgent = "crucible.hyperspike.io/renew-agent"
+
+// SeedGitStatus says which git access a seed delivered.
+type SeedGitStatus struct {
+	// source identifies the spec.git a seed last delivered: its url, and
+	// the versions of the Secret and ConfigMap it names. It holds nothing
+	// derived from the token. The hub launches the seed again once it
+	// differs.
+	// +optional
+	Source string `json:"source,omitempty"`
+
+	// pendingSource is the source in the running launch. It becomes source
+	// once that launch succeeds.
+	// +optional
+	PendingSource string `json:"pendingSource,omitempty"`
+}
 
 // SeedAgentCertificate is the workload argocd-agent's client certificate.
 type SeedAgentCertificate struct {

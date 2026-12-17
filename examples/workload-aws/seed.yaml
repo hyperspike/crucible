@@ -28,3 +28,11 @@ spec:
   manifests:
     name: prod-use1-manifests
   cluster: prod-use1
+  # The repo the workload's Argo CD pulls from. The Secret and ConfigMap
+  # have to be in this Seed's namespace: on a pivot hub, that's workloads.
+  # git:
+  #   url: https://workloads.example.com/workloads/prod-use1.git
+  #   credentials:
+  #     name: prod-use1-git
+  #   ca:
+  #     name: workload-git-ca

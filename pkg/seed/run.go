@@ -44,6 +44,9 @@ type Options struct {
 	// Agent is the payload's argocd-agent credentials, for a Workload
 	// cluster. Payload.RunOptions opens them.
 	Agent *AgentCredentials
+	// Git is the payload's git access, for a Workload cluster.
+	// Payload.RunOptions opens it.
+	Git *GitAccess
 	// RenewAgent runs the seed in renewal mode: see Payload.RenewAgent.
 	RenewAgent bool
 	Log        logr.Logger
@@ -80,7 +83,7 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 	if plan.Cluster.Spec.Role == v1alpha1.RoleWorkload && opts.Installer != nil && opts.Agent == nil {
 		return nil, fmt.Errorf("cluster %s is a Workload cluster, but the seed has no credentials for its argocd-agent", name)
 	}
-	plan.Agent = opts.Agent
+	plan.Agent, plan.Git = opts.Agent, opts.Git
 	if opts.PollInterval == 0 {
 		opts.PollInterval = 15 * time.Second
 	}
@@ -143,7 +146,7 @@ func renewAgent(ctx context.Context, plan *Plan, opts Options) (*Result, error) 
 	if !ok {
 		return nil, errors.New("this seed's installer can't renew agent credentials")
 	}
-	plan.Agent = opts.Agent
+	plan.Agent, plan.Git = opts.Agent, opts.Git
 	prov, err := newProvider(ctx, plan, opts)
 	if err != nil {
 		return nil, err

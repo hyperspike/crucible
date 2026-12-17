@@ -26,9 +26,12 @@ type Payload struct {
 	// from its argocd-agent CA, with the key sealed to the Seed's
 	// spec.publicKey.
 	Agent *AgentPayload `json:"agent,omitempty"`
+	// Git is what the workload's Argo CD reads its repo with, from the
+	// Seed's spec.git, with the token sealed to the Seed's spec.publicKey.
+	Git *GitPayload `json:"git,omitempty"`
 	// RenewAgent asks the seed only to renew the agent's credentials in a
-	// cluster it bootstrapped earlier: find the cluster, write Agent to
-	// it, and restart the agent. It creates and changes nothing else; by
+	// cluster it bootstrapped earlier: find the cluster, write Agent and
+	// Git to it, and restart the agent. It creates and changes nothing else; by
 	// then git owns the rest.
 	RenewAgent bool `json:"renewAgent,omitempty"`
 }
@@ -44,8 +47,8 @@ func LaunchKey(s *v1alpha1.Seed) types.UID {
 	return s.UID
 }
 
-// RunOptions is opts with the payload's cluster token and agent
-// credentials, the latter opened with opts.SeedKey. A token given both
+// RunOptions is opts with the payload's cluster token, agent credentials
+// and git access, the last two opened with opts.SeedKey. A token given both
 // ways must be the same token.
 func (p Payload) RunOptions(opts Options) (Options, error) {
 	switch {
@@ -62,6 +65,13 @@ func (p Payload) RunOptions(opts Options) (Options, error) {
 			return opts, err
 		}
 		opts.Agent = creds
+	}
+	if p.Git != nil {
+		git, err := p.Git.Open(p.Cluster, opts.SeedKey)
+		if err != nil {
+			return opts, err
+		}
+		opts.Git = git
 	}
 	return opts, nil
 }
