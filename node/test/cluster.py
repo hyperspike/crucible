@@ -310,6 +310,14 @@ def freeze_kubelet(cluster, name, node, first=""):
     done""")
 
 
+def forget(cluster, nodes, *names):
+    """Deletes pods of a node that's down. Its kubelet was stopped before it could
+    say that they finished, so the next one may run them again: after a reinstall
+    it surely does, as it has no record of their containers."""
+    eventually("the pods that broke the node are gone", lambda: cluster.kubectl(
+        "delete", "pod", "-n", "default", "--force", "--grace-period=0", "--ignore-not-found", *names), nodes)
+
+
 def repairs(program, cluster, checks, nodes, step):
     """A node with a broken kubelet is rebooted, but not while too many are
     broken, or if the operator only observes. If that doesn't help for long, it's
@@ -353,6 +361,7 @@ def repairs(program, cluster, checks, nodes, step):
                 n.check()
             step("with two of four nodes broken, none is rebooted")
             other.vm.stop()
+            forget(cluster, [n for n in nodes if n is not other], "freeze-other")
             other.start()
         else:
             operator = Operator(program, cluster, "Automatic")
@@ -360,6 +369,7 @@ def repairs(program, cluster, checks, nodes, step):
                    lambda: worker.vm.wait(r"crucible-agent: rebooting: the operator ordered it", timeout=1), rest)
         worker.vm.wait_down()
         worker.vm.stop()
+        forget(cluster, rest, "freeze-worker")
         worker.start()
         eventually("it's Ready again", lambda: health(worker, "Ready"), nodes)
         assert checks.machine(worker.name)["status"]["repair"]["step"] == "Reboot"
@@ -380,6 +390,8 @@ def repairs(program, cluster, checks, nodes, step):
         operator = Operator(program, cluster, "Automatic", wait="40m")
         worker.vm.wait_down()
         worker.vm.stop()
+        # It would also write the volume again, and hide that it was lost.
+        forget(cluster, rest, "spoil")
         # From its disk: the agent told the firmware what to start.
         worker.start(installer=True)
         worker.installed()
