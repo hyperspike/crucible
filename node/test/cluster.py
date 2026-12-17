@@ -214,6 +214,7 @@ class Node:
                         "controlPlane": self.name in CONTROL_PLANES[1:]},
             # They learn of the others from the cluster.
             "apiServers": [f"{NODES['cp1']}:6443"],
+            "wipe": self.name not in CONTROL_PLANES,
             "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
         }
 
@@ -392,7 +393,8 @@ def outages(program, cluster, checks, nodes, step):
 def repairs(program, cluster, checks, nodes, step):
     """A node with a broken kubelet is rebooted, but not while too many are
     broken, or if the operator only observes. If that doesn't help for long, it's
-    reinstalled, and keeps what's on the keep list."""
+    reinstalled, and keeps what's on the keep list. A worker whose config allows it
+    is wiped if that doesn't help either."""
     *_, other, worker = nodes
     rest = [n for n in nodes if n is not worker]
 
@@ -472,13 +474,36 @@ def repairs(program, cluster, checks, nodes, step):
             assert line in output, f"{worker.name} never said {line!r}"
         repair = checks.machine(worker.name)["status"]["repair"]
         assert repair["step"] == "Reinstall", repair
-        on_host(cluster, "read", worker.name, "grep -x precious /host/var/local/volume/data")
 
-        def read():
-            phase = cluster.get("/api/v1/namespaces/default/pods/read")["status"]["phase"]
-            assert phase == "Succeeded", f"the pod that reads the volume is {phase}"
-        eventually("its volume is still there", read, nodes)
+        def succeeds(pod):
+            phase = cluster.get(f"/api/v1/namespaces/default/pods/{pod}")["status"]["phase"]
+            assert phase == "Succeeded", f"the pod {pod} is {phase}"
+        on_host(cluster, "read", worker.name, "grep -x precious /host/var/local/volume/data")
+        eventually("its volume is still there", lambda: succeeds("read"), nodes)
         step("a node with spoiled state was reinstalled, joined again, and kept its volume")
+
+        # It breaks again within a day.
+        operator.stop()
+        operator = Operator(program, cluster, "Automatic", wait="2m")
+        freeze_kubelet(cluster, "freeze-again", worker.name)
+        eventually("the node is told to start the installer again", lambda: worker.vm.wait(
+            r"crucible-agent: rebooting: the operator ordered it, into the installer", timeout=1), rest)
+        operator.stop()
+        operator = Operator(program, cluster, "Automatic", wait="40m")
+        worker.vm.wait_down()
+        worker.vm.stop()
+        forget(cluster, rest, "freeze-again")
+        worker.start(installer=True)
+        worker.installed()
+        eventually("it joined once more", lambda: health(worker, "Ready"), nodes)
+        output = worker.vm.output()
+        for line in ("made /var, encrypted with a new key in the TPM", "kubeadm join is done"):
+            assert line in output, f"{worker.name} never said {line!r}"
+        repair = checks.machine(worker.name)["status"]["repair"]
+        assert repair["step"] == "Wipe", repair
+        on_host(cluster, "gone", worker.name, "test ! -e /host/var/local/volume")
+        eventually("its volume is gone", lambda: succeeds("gone"), nodes)
+        step("a worker that reinstalling didn't help was wiped, and joined again")
 
         if len(nodes) > 3:
             machine = checks.machine(other.name)["metadata"]["name"]

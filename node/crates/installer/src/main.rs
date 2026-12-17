@@ -29,7 +29,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crucible_attest::{Facts, Orders};
-use crucible_boot_key::{Held, held};
+use crucible_boot_key::{Held, forget, held};
 use crucible_config::{Cidr, Interface, Machine, Network};
 use crucible_tpm::Tpm;
 use dhcp::Lease;
@@ -93,6 +93,7 @@ fn run() -> Result<()> {
 
     let asked = ask(&server, &mut tpm, &id, &facts);
     let (mut followed, mut resets) = (Followed::default(), false);
+    let known = node.is_some();
     if let Some(node) = node {
         let reason = match &asked {
             Ok(site) => node.reason(&site.orders),
@@ -112,9 +113,22 @@ fn run() -> Result<()> {
         resets = asked.as_ref().is_ok_and(|site| node.resets(&site.orders));
     }
     let site = asked?;
+    let var = Var { held, known, wipe: followed.new_wipe(&site.orders).is_some() };
     let order = followed.and(&site.orders).note();
-    let notes = Notes { config: &site.config, order: order.as_bytes(), reset: if resets { b"1" } else { b"" } };
-    install(&release, &server, &site.machine, notes, &held)
+    // A new /var has nothing to reset.
+    let reset: &[u8] = if resets && !var.wipe { b"1" } else { b"" };
+    let notes = Notes { config: &site.config, order: order.as_bytes(), reset };
+    install(&release, &server, &mut tpm, &site.machine, notes, &var)
+}
+
+/// What's known of this machine's /var, and what is to happen to it.
+struct Var {
+    /// What the TPM has of its key.
+    held: Held,
+    /// Its node was found, and what it had followed was read.
+    known: bool,
+    /// The site ordered a new one, and signed that it may.
+    wipe: bool,
 }
 
 /// What the site says about this machine.
@@ -141,18 +155,30 @@ fn ask(server: &Server, tpm: &mut Tpm, id: &str, facts: &Facts) -> Result<Site> 
     let machine = Machine::parse(&json).map_err(|e| format!("the machine config isn't valid: {e}"))?;
     // The config says whose orders count. Whoever answers on this network may
     // not be the site's server.
-    let orders = match (announced, &machine.secrets) {
+    let mut orders = match (announced, &machine.secrets) {
         (Ok(announced), Some(secrets)) => announced.orders(&secrets.key).unwrap_or_else(|e| {
             log(&format!("not following the server's orders: {e}"));
             Orders::default()
         }),
         _ => Orders::default(),
     };
+    // The site key has the last word. Whoever took over the server, or the
+    // cluster behind it, doesn't have that.
+    if !machine.wipe && orders.wipe.take().is_some() {
+        log("not making a new /var: the machine config doesn't allow it");
+    }
     Ok(Site { config, machine, orders })
 }
 
-fn install(release: &Release, server: &Server, machine: &Machine, notes: Notes, held: &Held) -> Result<()> {
-    if matches!(held, Held::Wrapped(_)) && machine.boot_key.is_none() {
+fn install(
+    release: &Release,
+    server: &Server,
+    tpm: &mut Tpm,
+    machine: &Machine,
+    notes: Notes,
+    var: &Var,
+) -> Result<()> {
+    if matches!(var.held, Held::Wrapped(_)) && machine.boot_key.is_none() && !var.wipe {
         return Err(
             "this node needs a key server to open its /var, and the machine config names none in bootKey".into()
         );
@@ -169,20 +195,43 @@ fn install(release: &Release, server: &Server, machine: &Machine, notes: Notes, 
     let disk = disk::pick(&disks, &machine.install_disk)?;
     // The node never makes a second /var, so don't give it a disk that has
     // none.
-    if disk.holds == Holds::Nothing && !matches!(held, Held::Nothing) {
+    let has_key = !matches!(var.held, Held::Nothing);
+    if disk.holds == Holds::Nothing && has_key && !var.wipe {
         return Err("this machine's TPM has the key of a node's /var, but no disk has that node; to start over, \
                     clear the TPM in the firmware's setup"
             .into());
     }
     let mut target = open(disk)?;
+    let has_var = target.has_var()?;
+    if has_var && has_key && !var.known {
+        // So nobody asked whether to install over it, or read what it had
+        // followed. It may have been wiped by this same order already.
+        return Err("the disk with this machine's node appeared late".into());
+    }
+    // A /var that isn't finished was never used, or a wipe was cut off. The site
+    // may have taken that order back since, but the old /var is no use any more.
+    let wipe = var.wipe || machine.wipe && has_key && !has_var;
     log(&format!(
         "installing {} on {} ({} {}){}",
         machine.hostname,
         disk.path.display(),
         disk.model,
         disk.serial,
-        if target.has_var()? { ", keeping its /var" } else { "" }
+        if wipe {
+            ", to make a new /var"
+        } else if has_var {
+            ", keeping its /var"
+        } else {
+            ""
+        }
     ));
+    if wipe {
+        // In this order: without the key, a /var that's still marked as finished
+        // would be taken for another machine's.
+        target.clear_var()?;
+        forget(tpm)?;
+        log("forgot the key of /var");
+    }
     let contents = Contents { root: &mut BufReader::new(File::open(ROOT)?), tree: &tree, kernel: &kernel, notes };
     let esp = target.install(release, contents)?;
     boot::set(&esp)?;

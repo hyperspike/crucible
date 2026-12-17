@@ -99,9 +99,11 @@ const (
 	reasonQueued         = "Queued"
 	reasonWouldReboot    = "WouldReboot"
 	reasonWouldReinstall = "WouldReinstall"
+	reasonWouldWipe      = "WouldWipe"
 	reasonWouldSetAside  = "WouldSetAside"
 	reasonRebooting      = "Rebooting"
 	reasonReinstalling   = "Reinstalling"
+	reasonWiping         = "Wiping"
 	reasonSetAside       = "SetAside"
 )
 
@@ -189,14 +191,14 @@ func (r *RepairReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 
 func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdict) error {
 	// The order first: if recording it fails, it's given again, and a node
-	// follows it only once. One that asks for a reinstall before it's recorded
-	// is told to start itself, and is repaired again later.
+	// follows it only once. One whose installer asks before it's recorded is told
+	// to start itself, and is repaired again later.
 	if v.reboot != nil {
 		before := v.reboot.DeepCopy()
 		v.reboot.Annotations[v1alpha1.AnnotationReboot] = v.reboot.Annotations[v1alpha1.AnnotationBoot]
 		v.reboot.Annotations[v1alpha1.AnnotationRebootBefore] = fmt.Sprint(now.Add(r.Options.wait()).Unix())
 		delete(v.reboot.Annotations, v1alpha1.AnnotationRebootTo)
-		if v.repair.Step == v1alpha1.RepairReinstall {
+		if toInstaller(v.repair.Step) {
 			v.reboot.Annotations[v1alpha1.AnnotationRebootTo] = v1alpha1.RebootToInstaller
 		}
 		if err := r.Client.Patch(ctx, v.reboot, client.MergeFrom(before)); err != nil {
@@ -264,7 +266,7 @@ func (r *RepairReconciler) usePower(ctx context.Context, now time.Time, v verdic
 		v.repair.Power = nil
 		return false, fmt.Errorf("record that it's used: %w", err)
 	}
-	if err := system.Start(ctx, v.repair.Step == v1alpha1.RepairReinstall); err != nil {
+	if err := system.Start(ctx, toInstaller(v.repair.Step)); err != nil {
 		v.repair.Power = nil
 		return false, err
 	}
@@ -342,7 +344,7 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 		case isControlPlane(node) && !hasMajority(nodes):
 			say(reasonNoMajority, "etcd has no majority without this node")
 		default:
-			step := nextStep(v.repair)
+			step := nextStep(v.repair, mayWipe(node))
 			switch {
 			case step != v1alpha1.RepairSetAside && busy:
 				say(reasonQueued, "another node is being repaired")
@@ -378,7 +380,19 @@ func (o RepairOptions) power(now time.Time, node *corev1.Node, v verdict, dead b
 }
 
 // isStep says whether a repair is under way.
-func isStep(reason string) bool { return reason == reasonRebooting || reason == reasonReinstalling }
+func isStep(reason string) bool {
+	return reason == reasonRebooting || reason == reasonReinstalling || reason == reasonWiping
+}
+
+// toInstaller says whether a step takes the installer.
+func toInstaller(step v1alpha1.RepairStep) bool {
+	return step == v1alpha1.RepairReinstall || step == v1alpha1.RepairWipe
+}
+
+// mayWipe says whether it's worth ordering a wipe. The installer decides.
+func mayWipe(n *corev1.Node) bool {
+	return n.Annotations[v1alpha1.AnnotationMayWipe] == "true" && !isControlPlane(n)
+}
 
 // unanswered says whether the node is still in the boot that it was ordered to
 // end, as far as it has said.
@@ -388,12 +402,14 @@ func unanswered(n *corev1.Node) bool {
 }
 
 // nextStep is what to try after the last step, which didn't help for long.
-func nextStep(last *v1alpha1.MachineRepair) v1alpha1.RepairStep {
+func nextStep(last *v1alpha1.MachineRepair, mayWipe bool) v1alpha1.RepairStep {
 	switch {
 	case last == nil:
 		return v1alpha1.RepairReboot
 	case last.Step == v1alpha1.RepairReboot:
 		return v1alpha1.RepairReinstall
+	case last.Step == v1alpha1.RepairReinstall && mayWipe:
+		return v1alpha1.RepairWipe
 	default:
 		return v1alpha1.RepairSetAside
 	}
@@ -405,6 +421,8 @@ func underWay(step v1alpha1.RepairStep) (reason, message string) {
 		return reasonRebooting, "the node was told to reboot"
 	case v1alpha1.RepairReinstall:
 		return reasonReinstalling, "a reboot didn't help for long, so the node was told to start the installer"
+	case v1alpha1.RepairWipe:
+		return reasonWiping, "reinstalling didn't help for long, so the node was told to start the installer, and gets a new /var"
 	default:
 		return reasonSetAside, "repairing it didn't help; someone has to look at it"
 	}
@@ -416,6 +434,8 @@ func would(step v1alpha1.RepairStep) (reason, message string) {
 		return reasonWouldReboot, "it would be rebooted, but the operator only observes"
 	case v1alpha1.RepairReinstall:
 		return reasonWouldReinstall, "it would be reinstalled, but the operator only observes"
+	case v1alpha1.RepairWipe:
+		return reasonWouldWipe, "it would be wiped, but the operator only observes"
 	default:
 		return reasonWouldSetAside, "it would be set aside: repairing it didn't help for long"
 	}

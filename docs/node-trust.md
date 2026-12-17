@@ -316,9 +316,7 @@ doesn't try to tell them apart:
 
 ### By the cluster
 
-All but wiping is built, and so are the
-[limits](#what-keeps-repair-from-doing-harm). Until wiping is, a node that
-reinstalling doesn't help is set aside.
+Built, and so are the [limits](#what-keeps-repair-from-doing-harm).
 [How to use it](resources.md#repair).
 
 crucible-operator takes a broken node up these steps. After each it waits 15
@@ -334,7 +332,14 @@ minutes for the node to be Ready.
 - **Reset and reinstall used to be two steps.** Both need a reboot and a new
   join, so a reset alone saves only the minute it takes to write the OS.
 - **Wiping is off unless the signed config says `"wipe": true`.** That's for
-  workers that keep nothing.
+  workers that keep nothing, and a control-plane node's config can't say it. The
+  installer decides by the config. The agent repeats it on its `Node`, so that the
+  operator doesn't order what would be refused.
+- **A wipe makes the old `/var` unreadable.** The installer clears its header, and
+  then deletes its key from the TPM. Only the site's offline recovery key could
+  open it after that, and only with an older copy of the header. The next boot
+  makes a new `/var` with a new key. A wipe that's cut off goes on at the next try,
+  and at no point is there half a node.
 - **Control-plane nodes** are repaired only while etcd has a majority without
   them, and never wiped without a person, at least until
   [backups](https://github.com/hyperspike/crucible/issues/53) work. To replace
@@ -359,9 +364,9 @@ Nothing on a node listens for them:
   server's key from the machine config, which it fetches and checks against the
   site that its TPM remembers. Built. The server has the node reinstalled while
   the last repair in the `Machine`'s status is a reinstall, and once for each. The
-  installer leaves a note for the node, which resets `/var` at its next boot,
-  before it reads anything on it. Whoever could forge that note could erase the
-  disk.
+  same goes for a wipe. For a reinstall, the installer leaves a note for the
+  node, which resets `/var` at its next boot, before it reads anything on it.
+  Whoever could forge that note could erase the disk.
 - **A node that does neither** needs its power cut. With a
   [BMC](resources.md#power), the operator does that over Redfish, and sets a
   one-time network boot for step 2. Built.

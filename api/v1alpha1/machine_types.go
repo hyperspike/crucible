@@ -118,6 +118,10 @@ const (
 	AnnotationMachine = "crucible.hyperspike.io/machine"
 	// AnnotationBoot is the kernel's ID of the node's current boot.
 	AnnotationBoot = "crucible.hyperspike.io/boot"
+	// AnnotationMayWipe is "true" if the node's machine config lets it be wiped.
+	// The installer looks in the config itself, so this only says whether it's
+	// worth trying.
+	AnnotationMayWipe = "crucible.hyperspike.io/may-wipe"
 	// AnnotationReboot orders the node to reboot, if it's the ID of its current
 	// boot. So an order is good once.
 	AnnotationReboot = "crucible.hyperspike.io/reboot"
@@ -138,7 +142,7 @@ const ConditionHealthy = "Healthy"
 const ConditionPowerControl = "PowerControl"
 
 // RepairStep is something done to a broken node.
-// +kubebuilder:validation:Enum=Reboot;Reinstall;SetAside
+// +kubebuilder:validation:Enum=Reboot;Reinstall;Wipe;SetAside
 type RepairStep string
 
 const (
@@ -147,6 +151,9 @@ const (
 	// RepairReinstall has the node start the installer, which writes the OS
 	// again. /var is reset: only what's on the keep list stays.
 	RepairReinstall RepairStep = "Reinstall"
+	// RepairWipe does so too, and the node makes a new /var. Only for a worker
+	// whose signed machine config allows it.
+	RepairWipe RepairStep = "Wipe"
 	// RepairSetAside leaves the node to a person.
 	RepairSetAside RepairStep = "SetAside"
 )
@@ -156,8 +163,8 @@ type MachineRepair struct {
 	// step that was taken.
 	Step RepairStep `json:"step"`
 
-	// since is when it was taken. The boot server gives each reinstall once,
-	// and tells them apart by this.
+	// since is when it was taken. The boot server gives each reinstall and wipe
+	// once, and tells them apart by this.
 	Since metav1.Time `json:"since"`
 
 	// power is when the BMC turned the machine on or restarted it for this

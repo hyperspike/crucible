@@ -35,6 +35,10 @@ pub struct Machine {
     /// connections to 127.0.0.1:7443 on to one that answers.
     #[serde(default)]
     pub api_servers: Vec<SocketAddr>,
+    /// Whether the site's server may order a new /var, which loses everything on
+    /// this one. For workers that keep nothing.
+    #[serde(default)]
+    pub wipe: bool,
     /// Which disk to install on. Only the installer reads it.
     #[serde(default)]
     pub install_disk: InstallDisk,
@@ -157,6 +161,9 @@ impl Machine {
             if !m.kubeadm.config.contains("sha256:") {
                 return Err("a control-plane node's kubeadm config needs caCertHashes".into());
             }
+        }
+        if m.wipe && (m.kubeadm.control_plane || m.kubeadm.action == Action::Init) {
+            return Err("wipe is for workers: a control-plane node has the cluster's state".into());
         }
         if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
             return Err("recoveryKey isn't what `crucible recovery keygen` prints".into());
@@ -305,6 +312,22 @@ mod tests {
         assert!(with(secrets, JOIN_TOKEN).is_ok());
         assert!(with(secrets, "abcdef.0123456789abcdef").is_err());
         assert!(with("", JOIN_TOKEN).is_err());
+    }
+
+    #[test]
+    fn only_a_worker_may_be_wiped() {
+        let parse = |kubeadm: &str| {
+            Machine::parse(&format!(
+                r#"{{"hostname": "n1", "network": {{"interfaces": []}}, "wipe": true, "apiServers": ["10.0.0.11:6443"],
+                    "secrets": {{"url": "http://10.0.0.5", "key": ""}},
+                    "kubeadm": {{"config": "{JOIN_TOKEN} sha256:", {kubeadm}}}}}"#
+            ))
+        };
+        assert!(parse(r#""action": "Join""#).unwrap().wipe);
+        for control_plane in [r#""action": "Join", "controlPlane": true"#, r#""action": "Init", "admin": "MFkw""#] {
+            assert!(parse(control_plane).unwrap_err().to_string().starts_with("wipe is for workers"));
+        }
+        assert!(!Machine::parse(&json("n1", NODE0)).unwrap().wipe);
     }
 
     #[test]

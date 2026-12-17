@@ -102,7 +102,7 @@ fn main() {
     retry("listen for new control-plane nodes", handover::start);
     if let Some(servers) = servers {
         retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
-        retry("listen for orders", || orders::start(&machine.hostname));
+        retry("listen for orders", || orders::start(&machine.hostname, machine.wipe));
     }
     watch();
 }

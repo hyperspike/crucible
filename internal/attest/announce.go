@@ -49,6 +49,9 @@ type Orders struct {
 	// Reset does so too, once for each value, and then deletes all of /var that
 	// isn't on its keep list.
 	Reset string `json:"reset,omitempty"`
+	// Wipe does so too, once for each value, and has the node make a new /var. The
+	// installer follows it only if the machine's signed config allows it.
+	Wipe string `json:"wipe,omitempty"`
 	// Repair writes the OS again because it's damaged.
 	Repair bool `json:"repair,omitempty"`
 }
@@ -155,7 +158,7 @@ func (s *Server) orders(ctx context.Context, session *session, finish []byte, fa
 	}
 	if orders != (Orders{}) {
 		s.log.Info("a machine has orders", "machine", session.machine.ID,
-			"reinstall", orders.Reinstall, "reset", orders.Reset, "repair", orders.Repair)
+			"reinstall", orders.Reinstall, "reset", orders.Reset, "wipe", orders.Wipe, "repair", orders.Repair)
 	}
 	plain, err := json.Marshal(orders)
 	if err != nil {

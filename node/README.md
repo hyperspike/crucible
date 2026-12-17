@@ -73,9 +73,11 @@ kernel; after that a change to the Rust code only relinks it.
 - `test/install.py` — checks that a machine nobody knows announces itself, that
   a blank machine becomes a node over the network, that a reinstall by order
   keeps `/var` and takes a newer config, that one to reset `/var` does so once,
-  and also when the install was cut off, that a node with a damaged root is
-  repaired after three failed boots, and that without an order, or with an
-  altered root, another site's config or a planted one, nothing changes.
+  and also when the install was cut off, that a machine is wiped only if its
+  config allows it, once, and also when that was cut off, that a node with a
+  damaged root is repaired after three failed boots, and that without an order,
+  or with an altered root, another site's config or a planted one, nothing
+  changes.
 - `test/cluster.py` — checks that four blank VMs become a cluster, the last three
   through its own `Machine`s, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
@@ -84,9 +86,10 @@ kernel; after that a change to the Rust code only relinks it.
   it comes back after every node reboots at once. Then it powers off each of the
   three control-plane nodes in turn, and breaks kubelet on two nodes and then
   one, which is the only case that gets a node rebooted. A worker with spoiled
-  state is reinstalled and joins again with its volume, and a control-plane node
-  is reinstalled without leaving etcd. Last, an emulated BMC (`test/bmc.py`)
-  turns on a worker that's off, and restarts one that hangs into the installer.
+  state is reinstalled and joins again with its volume. When it breaks again it's
+  wiped, and joins without the volume. A control-plane node is reinstalled
+  without leaving etcd. Last, an emulated BMC (`test/bmc.py`) turns on a worker
+  that's off, and restarts one that hangs into the installer.
 
 ## The machine config
 
@@ -215,7 +218,7 @@ didn't make decrypts to noise, and the node panics instead of starting.
 - **A disk is never formatted twice.** A machine whose TPM has a key refuses
   an empty disk, and one without a key refuses a disk that's in use. To start
   over on purpose, clear the TPM in the firmware's setup and empty the
-  partition.
+  partition. A worker can be [wiped](#wiping) by order instead.
 - **A lost TPM key loses `/var`,** unless the node has a [recovery
   key](#the-recovery-key). Clearing the TPM, replacing the mainboard and
   changing the firmware's Secure Boot keys all do that.
@@ -363,7 +366,8 @@ or nothing. It refuses a machine config the node would refuse. Only then does it
 
 If it fails, it says why on the console, reboots and tries again.
 
-A machine whose TPM has the key of a `/var` that isn't there is refused.
+A machine whose TPM has the key of a `/var` that isn't there is refused, unless
+it's ordered to be [wiped](#wiping).
 
 ### Reinstalling
 
@@ -393,6 +397,31 @@ list](../docs/node-trust.md#whats-on-var), and a worker joins again. With
   answer, and the installer takes its key from the signed config. A config
   without a `secrets` server leaves the node as it is, whatever happens to it.
 - **No answer means no change.** The node starts again from its disk.
+
+### Wiping
+
+A worker that keeps nothing of its own can be allowed to start over with an empty
+`/var`. In its signed machine config:
+
+```json
+"wipe": true
+```
+
+crucible-operator then [wipes it](../docs/resources.md#repair) when reinstalling
+didn't help. With `--secrets`, `"wipe"` in `<machine ID>.json` orders it, once for
+each value.
+
+- **Everything on `/var` is lost,** `/var/local` and `/var/lib/rook` included. The
+  installer deletes its key from the TPM.
+- **Without `"wipe": true` nothing is wiped,** whoever orders it. A control-plane
+  node's config that has it is refused.
+- **The installer goes by the config that the server has now,** and the operator by
+  the one the node runs with. So a node that got `"wipe": true` while it was
+  broken is wiped only after it has started with it once.
+- **A disk that was replaced** by an empty one is taken too, by the same order.
+- **A wipe makes a new [boot key](#needing-a-key-server).** A key server keeps four
+  for each machine and refuses more, so after three wipes remove the old ones
+  from its keys. Until then the node opens `/var` without a server.
 
 ### After failed boots
 

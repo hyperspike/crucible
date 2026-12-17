@@ -189,6 +189,20 @@ impl Target {
         Ok(record.starts_with(crucible_recovery::MAGIC).then_some(record))
     }
 
+    /// Has the node make a new /var, whatever is there, once its key is gone too.
+    /// First the firmware is kept from starting the old node, as it is during an
+    /// install. Then the mark goes last: without it, but with something after it, the
+    /// node and the installer would both refuse the partition.
+    pub fn clear_var(&mut self) -> Result<()> {
+        let Some(Table { places: [esp, .., var], .. }) = self.existing else { return Ok(()) };
+        let mark = self.block.as_u64();
+        for (start, size) in [(esp.start, mark), (var.start + mark, VAR_HEADER - mark), (var.start, mark)] {
+            self.put(Place { start, size }, &mut io::repeat(0).take(size))?;
+            self.file.sync_all()?;
+        }
+        Ok(())
+    }
+
     /// Writes a node to the disk. The first sector of the EFI system partition
     /// is wiped first and written last: without it the firmware finds nothing
     /// to boot and goes on to the network, so an install that's cut off starts
@@ -386,6 +400,14 @@ mod tests {
             assert_eq!(on_esp(&image, "crucible/machine.json"), b"newer");
             assert_eq!(image.read(var, VAR_MARK.len()), VAR_MARK);
             assert_eq!(image.read(var + VAR_HEADER, 4), b"data");
+
+            image.open(block).clear_var().unwrap();
+            let mut t = image.open(block);
+            assert!(!t.has_var().unwrap());
+            assert_eq!(image.read(MIB, 512), [0; 512], "the firmware could still start the old node");
+            assert!(image.read(var, VAR_HEADER as usize).iter().all(|b| *b == 0));
+            install(&mut t, 3, b"newest");
+            assert_eq!(on_esp(&image, "crucible/machine.json"), b"newest");
 
             image.write(var, b"LUKS");
             assert!(image.open(block).has_var().is_err());
