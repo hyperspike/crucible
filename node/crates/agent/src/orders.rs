@@ -18,6 +18,7 @@ use crate::{Result, api_proxy, log, reboot};
 /// internal/controller/repair.go writes and reads them.
 const MACHINE: &str = "crucible.hyperspike.io/machine";
 const BOOT: &str = "crucible.hyperspike.io/boot";
+const MAY_WIPE: &str = "crucible.hyperspike.io/may-wipe";
 const REBOOT: &str = "crucible.hyperspike.io/reboot";
 const REBOOT_BEFORE: &str = "crucible.hyperspike.io/reboot-before";
 const REBOOT_TO: &str = "crucible.hyperspike.io/reboot-to";
@@ -35,15 +36,18 @@ struct Metadata {
     annotations: BTreeMap<String, String>,
 }
 
-/// Looks for orders until the agent exits.
-pub fn start(node: &str) -> Result<()> {
+/// Looks for orders until the agent exits. `wipe` is what the machine config
+/// says. The operator only needs it to know what's worth trying: the installer
+/// looks in the config itself.
+pub fn start(node: &str, wipe: bool) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_string();
+    let facts = [(MACHINE, Some(machine)), (BOOT, Some(boot.clone())), (MAY_WIPE, wipe.then(|| "true".into()))];
     thread::Builder::new().name("orders".into()).spawn(move || {
         let mut problem = String::new();
         loop {
-            match look(&path, &machine, &boot) {
+            match look(&path, &facts, &boot) {
                 Ok(Some(Start::Node)) => reboot("the operator ordered it"),
                 Ok(Some(Start::Installer)) => {
                     // The installer asks the site's server what to do, and
@@ -79,9 +83,9 @@ fn installer_next() -> Result<()> {
     crucible_efi::boot_next(installer.ok_or("the firmware has no entry for it")?.number)
 }
 
-/// Says which machine and boot this is, if the Node doesn't yet, and returns
-/// the order to reboot, if there's one.
-fn look(path: &str, machine: &str, boot: &str) -> Result<Option<Start>> {
+/// Puts the facts on the Node, if they aren't there yet, and returns the order to
+/// reboot, if there's one. A fact that's None is taken off.
+fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Option<Start>> {
     let client = api_proxy::client()?;
     let mut answer = client.get(api_proxy::url(path)).call()?;
     // The API server's clock, which the order was made by or near to. This
@@ -90,8 +94,9 @@ fn look(path: &str, machine: &str, boot: &str) -> Result<Option<Start>> {
     let now = httpdate::parse_http_date(date.to_str()?)?.duration_since(UNIX_EPOCH)?.as_secs();
     let node: Node = serde_json::from_slice(&answer.body_mut().with_config().limit(4 << 20).read_to_vec()?)?;
     let found = node.metadata.annotations;
-    if found.get(MACHINE).map(String::as_str) != Some(machine) || found.get(BOOT).map(String::as_str) != Some(boot) {
-        let patch = serde_json::json!({"metadata": {"annotations": {MACHINE: machine, BOOT: boot}}});
+    if facts.iter().any(|(name, value)| found.get(*name) != value.as_ref()) {
+        let facts: BTreeMap<_, _> = facts.iter().cloned().collect();
+        let patch = serde_json::json!({"metadata": {"annotations": facts}});
         client
             .patch(api_proxy::url(path))
             .header("Content-Type", "application/merge-patch+json")

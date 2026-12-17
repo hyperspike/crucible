@@ -125,6 +125,13 @@ pub fn release(tpm: &mut Tpm, disk: &Secret) -> Result<()> {
     tpm.delete(WRAPPED_VAR_KEY)
 }
 
+/// Forgets the key of /var, which nobody without the site's recovery key can
+/// read from then on. The node makes another /var at its next boot.
+pub fn forget(tpm: &mut Tpm) -> Result<()> {
+    tpm.delete(WRAPPED_VAR_KEY)?;
+    tpm.delete(VAR_KEY)
+}
+
 fn random(bytes: &mut [u8]) -> Result<()> {
     Ok(File::open("/dev/urandom")?.read_exact(bytes)?)
 }

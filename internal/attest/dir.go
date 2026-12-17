@@ -15,8 +15,8 @@ import (
 
 var (
 	machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
-	// What a Machine's spec.reinstall may be.
-	reinstall = regexp.MustCompile(`^[A-Za-z0-9.:_-]{0,64}$`)
+	// What a Machine's spec.reinstall may be, and the other orders too.
+	order = regexp.MustCompile(`^[A-Za-z0-9.:_-]{0,64}$`)
 )
 
 // Dir is a directory with the secrets of each accepted machine, in
@@ -33,6 +33,8 @@ type dirFile struct {
 	Reinstall string `json:"reinstall,omitempty"`
 	// Reset is like it, and keeps only what's on /var's keep list.
 	Reset string `json:"reset,omitempty"`
+	// Wipe is like it, and keeps nothing, if the machine's config allows that.
+	Wipe string `json:"wipe,omitempty"`
 }
 
 // What Made adds to the machine's ID.
@@ -88,7 +90,7 @@ func (d Dir) Orders(_ context.Context, machine Identity) (Orders, error) {
 	if err != nil {
 		return Orders{}, err
 	}
-	return Orders{Reinstall: has.Reinstall, Reset: has.Reset}, nil
+	return Orders{Reinstall: has.Reinstall, Reset: has.Reset, Wipe: has.Wipe}, nil
 }
 
 // Secrets implements Machines.
@@ -176,8 +178,8 @@ func (d Dir) read(machine string) (*dirFile, error) {
 	if s.JoinToken == "" && len(s.VarKey) == 0 {
 		return nil, fmt.Errorf("%s.json has neither joinToken nor varKey", machine)
 	}
-	if !reinstall.MatchString(s.Reinstall) || !reinstall.MatchString(s.Reset) {
-		return nil, fmt.Errorf("%s.json: reinstall or reset isn't up to 64 letters, digits or any of .:_-", machine)
+	if !order.MatchString(s.Reinstall) || !order.MatchString(s.Reset) || !order.MatchString(s.Wipe) {
+		return nil, fmt.Errorf("%s.json: reinstall, reset or wipe isn't up to 64 letters, digits or any of .:_-", machine)
 	}
 	return &s, nil
 }

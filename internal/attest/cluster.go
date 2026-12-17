@@ -81,8 +81,14 @@ func (c Cluster) Orders(ctx context.Context, id Identity) (Orders, error) {
 		return Orders{}, err
 	}
 	orders := Orders{Reinstall: m.Spec.Reinstall}
-	if r := m.Status.Repair; r != nil && r.Step == v1alpha1.RepairReinstall {
-		orders.Reset = r.Since.UTC().Format(time.RFC3339)
+	if r := m.Status.Repair; r != nil {
+		since := r.Since.UTC().Format(time.RFC3339)
+		switch r.Step {
+		case v1alpha1.RepairReinstall:
+			orders.Reset = since
+		case v1alpha1.RepairWipe:
+			orders.Wipe = since
+		}
 	}
 	return orders, nil
 }

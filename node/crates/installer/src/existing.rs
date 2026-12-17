@@ -36,21 +36,32 @@ pub struct Node {
 pub struct Followed {
     reinstall: Option<String>,
     reset: Option<String>,
+    wipe: Option<String>,
 }
 
 impl Followed {
     fn parse(text: &str) -> Self {
         let mut lines = text.lines().map(|l| Some(l.to_string()).filter(|l| !l.is_empty()));
-        Self { reinstall: lines.next().flatten(), reset: lines.next().flatten() }
+        let mut next = || lines.next().flatten();
+        Self { reinstall: next(), reset: next(), wipe: next() }
     }
 
     /// These and the new ones.
     pub fn and(self, orders: &Orders) -> Self {
-        Self { reinstall: orders.reinstall.clone().or(self.reinstall), reset: orders.reset.clone().or(self.reset) }
+        Self {
+            reinstall: orders.reinstall.clone().or(self.reinstall),
+            reset: orders.reset.clone().or(self.reset),
+            wipe: orders.wipe.clone().or(self.wipe),
+        }
     }
 
     pub fn note(&self) -> String {
-        format!("{}\n{}\n", self.reinstall.as_deref().unwrap_or_default(), self.reset.as_deref().unwrap_or_default())
+        [&self.reinstall, &self.reset, &self.wipe].map(|o| format!("{}\n", o.as_deref().unwrap_or_default())).concat()
+    }
+
+    /// The order to wipe the machine, if it's a new one.
+    pub fn new_wipe<'a>(&self, orders: &'a Orders) -> Option<&'a String> {
+        orders.wipe.as_ref().filter(|order| self.wipe.as_ref() != Some(order))
     }
 }
 
@@ -91,6 +102,9 @@ impl Node {
 
     /// Why to install over this node, if the orders say to.
     pub fn reason(&self, orders: &Orders) -> Option<String> {
+        if let Some(order) = self.followed.new_wipe(orders) {
+            return Some(format!("it's ordered to, and to make a new /var, by {order:?}"));
+        }
         if let Some(order) = &orders.reinstall
             && self.followed.reinstall.as_ref() != Some(order)
         {
@@ -159,11 +173,14 @@ mod tests {
         let node = |damage: Option<&str>, followed: Option<&str>| Node {
             esp: Esp { number: 1, first_block: 0, blocks: 0, id: [0; 16] },
             damage: damage.map(Into::into),
-            followed: Followed { reinstall: followed.map(Into::into), reset: None },
+            followed: Followed { reinstall: followed.map(Into::into), ..Followed::default() },
             resets: false,
         };
-        let orders =
-            |reinstall: Option<&str>, repair| Orders { reinstall: reinstall.map(Into::into), reset: None, repair };
+        let orders = |reinstall: Option<&str>, repair| Orders {
+            reinstall: reinstall.map(Into::into),
+            repair,
+            ..Orders::default()
+        };
         let damaged = Some("the root is damaged");
         for (node, orders, installs) in [
             (node(None, None), orders(None, false), false),
@@ -190,14 +207,17 @@ mod tests {
             followed: Followed::parse("1"),
             resets: false,
         };
-        let orders =
-            |reset: Option<&str>| Orders { reinstall: Some("1".into()), reset: reset.map(Into::into), repair: false };
+        let orders = |reset: Option<&str>| Orders {
+            reinstall: Some("1".into()),
+            reset: reset.map(Into::into),
+            ..Orders::default()
+        };
         let installs = |node: &Node, orders: &Orders| (node.reason(orders).is_some(), node.resets(orders));
         assert_eq!(installs(&node, &orders(None)), (false, false));
         assert_eq!(installs(&node, &orders(Some("a"))), (true, true));
 
         node.followed = Followed::parse(&node.followed().and(&orders(Some("a"))).note());
-        assert_eq!(node.followed, Followed { reinstall: Some("1".into()), reset: Some("a".into()) });
+        assert_eq!(node.followed, Followed { reinstall: Some("1".into()), reset: Some("a".into()), wipe: None });
         assert_eq!(installs(&node, &orders(Some("a"))), (false, false));
         assert_eq!(installs(&node, &orders(Some("b"))), (true, true));
         // An install that has no such order forgets none.
@@ -205,5 +225,23 @@ mod tests {
         // Installed again before it started.
         node.resets = true;
         assert!(node.resets(&orders(None)));
+    }
+    #[test]
+    fn a_machine_is_wiped_once_for_each_order() {
+        let orders = |wipe: Option<&str>| Orders { wipe: wipe.map(Into::into), ..Orders::default() };
+        // As it was noted before there was wiping.
+        let mut node = Node {
+            esp: Esp { number: 1, first_block: 0, blocks: 0, id: [0; 16] },
+            damage: None,
+            followed: Followed::parse("1\n2\n"),
+            resets: false,
+        };
+        assert!(node.reason(&orders(None)).is_none());
+        assert!(node.reason(&orders(Some("a"))).is_some());
+        assert!(!node.resets(&orders(Some("a"))), "there's nothing left to reset");
+        node.followed = Followed::parse(&node.followed().and(&orders(Some("a"))).note());
+        assert_eq!(node.followed.note(), "1\n2\na\n");
+        assert!(node.reason(&orders(Some("a"))).is_none());
+        assert!(node.reason(&orders(Some("b"))).is_some());
     }
 }

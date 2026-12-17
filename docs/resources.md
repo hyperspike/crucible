@@ -121,9 +121,11 @@ what it does about a broken one:
 A node that isn't Ready for 5 minutes is told to reboot. If that doesn't bring it
 back within 15 minutes, or it breaks again before it has been Ready for a day,
 it's reinstalled: its OS is written again, and only what's on the [keep
-list](node-trust.md#whats-on-var) stays on `/var`. If that doesn't help either,
-it's set aside for a person. `kubectl get machines` shows the state, and the
-`Healthy` condition says more:
+list](node-trust.md#whats-on-var) stays on `/var`. If that doesn't help either, a
+worker whose machine config has [`"wipe": true`](../node/README.md#wiping) is
+reinstalled with an empty `/var`. After that, or without it, it's set aside for a
+person. `kubectl get machines` shows the state, and the `Healthy` condition says
+more:
 
 | Reason | Meaning |
 | --- | --- |
@@ -132,9 +134,10 @@ it's set aside for a person. `kubectl get machines` shows the state, and the
 | `TooManyBroken` | Two or more nodes, and over a third of all, aren't Ready. That's more likely the network or the power, so nothing is repaired |
 | `NoMajority` | It's a control-plane node, and half or more of those aren't Ready |
 | `Queued` | Another node is being repaired |
-| `WouldReboot`, `WouldReinstall`, `WouldSetAside` | What `Automatic` would do |
+| `WouldReboot`, `WouldReinstall`, `WouldWipe`, `WouldSetAside` | What `Automatic` would do |
 | `Rebooting` | It was told to reboot |
 | `Reinstalling` | It was told to start the installer |
+| `Wiping` | It was told to start the installer, and to make a new `/var` |
 | `SetAside` | Repair didn't help. Look at the machine, then set `spec.paused` to true and back to false to have it repaired again |
 | `Paused` | It's broken, and `spec.paused` is set |
 | `NoNode`, `TwoNodes` | No node, or more than one, says that it runs on this machine |
@@ -144,7 +147,8 @@ reason.
 
 - **Keep a site's own data under `/var/local`.** A reinstall by the operator
   deletes other `hostPath` volumes on `/var`, such as `/var/data`. The one you
-  order with `spec.reinstall` keeps all of `/var`.
+  order with `spec.reinstall` keeps all of `/var`. A wipe keeps nothing, not even
+  `/var/local`.
 - **A node that was installed before this, or not from the network,** may have
   no boot entry for the installer. It just reboots, and is then set aside.
 - **A node that's off or can't reach the API server** never gets the order.

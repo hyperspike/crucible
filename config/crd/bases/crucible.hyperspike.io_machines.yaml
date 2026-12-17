@@ -297,8 +297,8 @@ spec:
                     type: string
                   since:
                     description: |-
-                      since is when it was taken. The boot server gives each reinstall once,
-                      and tells them apart by this.
+                      since is when it was taken. The boot server gives each reinstall and wipe
+                      once, and tells them apart by this.
                     format: date-time
                     type: string
                   step:
@@ -306,6 +306,7 @@ spec:
                     enum:
                     - Reboot
                     - Reinstall
+                    - Wipe
                     - SetAside
                     type: string
                 required:

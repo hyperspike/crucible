@@ -28,6 +28,8 @@ from boot import tamper
 from vm import PANIC, VM, Site, certify_tpm, firmware_variables, machine_id
 
 MIB = 1 << 20
+# Where /var starts, after the other partitions (crates/installer/src/layout.rs).
+VAR = (1 + 256 + 1024 + 16) * MIB
 MAC = "52:54:00:09:00:01"
 SITE, BOOT, NODE = "10.9.0.1", "10.9.0.2", "10.9.0.50"
 INSTALLED = r"crucible-installer: installed"
@@ -316,16 +318,41 @@ def main():
         machine.run("starts in spite of a planted config", False,
                     starts("second", "refusing the newer machine config"))
         machine.run("and again", False, starts("second"))
+
+        order(server, reinstall="1", reset="1", wipe="1")
+        left("makes no new /var that the config doesn't allow", "second", "the machine config doesn't allow it")
+        third = ours.sign(machine.id, 3, config("third", server) | {"wipe": True})
+        server.serve(machine.id, third)
+        machine.run("installs by order, to make a new /var", True, installs)
+        makes = "made /var, encrypted with a new key in the TPM"
+        machine.run("makes a new /var", False, starts("third", makes, never="resetting /var"))
+        machine.run("makes it once", False, starts("third", "opened /var with the TPM's key", never=makes))
+
+        # The disk is cleared before the TPM forgets its key. The power goes in
+        # between, and when it's back there's no such order any more.
+        order(server, reinstall="1", reset="1")
+        with open(machine.disk, "r+b") as f:
+            for start, size in ((MIB, 512), (VAR, 16 * MIB)):
+                f.seek(start)
+                f.write(bytes(size))
+        machine.run("goes on with a wipe that was cut off", False, installs)
+        machine.run("and makes a new /var", False, starts("third", makes))
+
+        machine.replace_disk()
+        order(server, reinstall="1", reset="1", wipe="2")
+        machine.run("takes an empty disk by order", True, installs)
+        machine.run("and makes a new /var there", False, starts("third", makes))
+
         # After this the firmware keeps the network first, so it comes after the
         # tests of a node that starts from its disk.
-        left("follows an order once", "second")
+        left("follows an order once", "third")
         server.stop()
 
         # Anyone on the network can answer the machine first.
         server = CrucibleServer(program, image, keys, ours, "br0", BOOT, 80)
-        server.serve(machine.id, second)
-        order(server, reinstall="2")
-        left("follows no other server's orders", "second", "not following the server's orders")
+        server.serve(machine.id, third)
+        order(server, reinstall="2", wipe="3")
+        left("follows no other server's orders", "third", "not following the server's orders")
 
         machine.replace_disk()
         before = digest(machine.disk)

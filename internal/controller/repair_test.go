@@ -60,6 +60,13 @@ func (s *site) repaired(n int, step v1alpha1.RepairStep, ago time.Duration) {
 	s.machines[n-1].Status.Repair = &v1alpha1.MachineRepair{Step: step, Since: metav1.NewTime(repairNow.Add(-ago))}
 }
 
+// n5Reinstalled is the fifth node told to start the installer.
+const n5Reinstalled = "n5 into the installer"
+
+func (s *site) mayWipe(n int) {
+	s.nodes[n-1].Annotations[v1alpha1.AnnotationMayWipe] = "true"
+}
+
 func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 	const down = 10 * time.Minute
 	for name, c := range map[string]struct {
@@ -117,14 +124,14 @@ func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 				s.ready(5, false, time.Hour)
 				s.repaired(5, v1alpha1.RepairReboot, 16*time.Minute)
 			},
-			want: map[string]string{"m5": reasonReinstalling}, reboots: "n5 into the installer",
+			want: map[string]string{"m5": reasonReinstalling}, reboots: n5Reinstalled,
 		},
 		"a reboot only helped for an hour": {
 			site: newSite(3, 2), change: func(s *site) {
 				s.ready(5, false, down)
 				s.repaired(5, v1alpha1.RepairReboot, time.Hour)
 			},
-			want: map[string]string{"m5": reasonReinstalling}, reboots: "n5 into the installer",
+			want: map[string]string{"m5": reasonReinstalling}, reboots: n5Reinstalled,
 		},
 		"a reboot didn't help, and it only observes": {
 			site: newSite(3, 2), change: func(s *site) {
@@ -148,6 +155,46 @@ func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 				s.repaired(5, v1alpha1.RepairReinstall, 16*time.Minute)
 			},
 			want: map[string]string{"m5": reasonSetAside},
+		},
+		"reinstalling didn't help, and it may be wiped": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.mayWipe(5)
+				s.repaired(5, v1alpha1.RepairReinstall, 16*time.Minute)
+			},
+			want: map[string]string{"m5": reasonWiping}, reboots: "n5 to be wiped",
+		},
+		"reinstalling didn't help, it may be wiped, and it only observes": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.mayWipe(5)
+				s.repaired(5, v1alpha1.RepairReinstall, 16*time.Minute)
+			}, mode: RepairObserve,
+			want: map[string]string{"m5": reasonWouldWipe},
+		},
+		"a reboot didn't help, and it may be wiped": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.mayWipe(5)
+				s.repaired(5, v1alpha1.RepairReboot, 16*time.Minute)
+			},
+			want: map[string]string{"m5": reasonReinstalling}, reboots: n5Reinstalled,
+		},
+		"wiping didn't help": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.mayWipe(5)
+				s.repaired(5, v1alpha1.RepairWipe, 16*time.Minute)
+			},
+			want: map[string]string{"m5": reasonSetAside},
+		},
+		"a control-plane node that says it may be wiped": {
+			site: newSite(3, 1), change: func(s *site) {
+				s.ready(1, false, time.Hour)
+				s.mayWipe(1)
+				s.repaired(1, v1alpha1.RepairReinstall, 16*time.Minute)
+			},
+			want: map[string]string{"m1": reasonSetAside},
 		},
 		"it's paused": {
 			site: newSite(3, 2), change: func(s *site) {
@@ -199,9 +246,11 @@ func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 				}
 				if v.reboot != nil {
 					name := v.reboot.Name
-					if v.repair.Step != v1alpha1.RepairReboot {
-						g.Expect(v.repair.Step).To(Equal(v1alpha1.RepairReinstall))
+					switch v.repair.Step {
+					case v1alpha1.RepairReinstall:
 						name += " into the installer"
+					case v1alpha1.RepairWipe:
+						name += " to be wiped"
 					}
 					reboots = append(reboots, name)
 				}
