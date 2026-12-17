@@ -670,6 +670,39 @@ the Cluster, NodePools and Machines that need them.
   serves the etcd API, so kubeadm treats it as external etcd. Control-plane
   nodes become stateless, which makes replacing them cheap.
 
+### A separate store for events
+
+A large cluster, a hub above all, writes events constantly, and by default
+they share etcd with everything else. `datastore.events` moves them, and only
+them, to a store of their own. It's optional and separate from
+`datastore.type`; unset, events stay in the main datastore. It will have two
+types:
+
+- **Etcd**: a second etcd on the control-plane nodes, only for events.
+- **KineNATS**: kine on each control-plane node, in front of a NATS JetStream
+  bucket with three replicas.
+
+Either way, crucible sets one kube-apiserver flag,
+`--etcd-servers-overrides=/events#<servers>`. What follows from that:
+
+- **Only events move.** The flag covers only resources compiled into
+  kube-apiserver, so custom resources (Argo CD's `Application`s, crucible's own
+  kinds) stay in the main datastore, however often they change.
+- **Self-managed clusters only.** Managed control planes (EKS, GKE, AKS,
+  DOKS) don't let crucible set the flag.
+- **The store can't depend on the cluster it serves.** It runs as static pods,
+  or outside the cluster; NATS can't be an ordinary workload on the same hub.
+- **TLS is shared with the main etcd.** The API server has one etcd CA and one
+  client certificate for every store, so the events store has to accept the
+  same ones.
+- **No backups.** Events are kept for an hour by default, and losing them
+  loses no cluster state.
+
+`Etcd` comes first, because it adds no new software. `KineNATS` follows if it
+does better under a hub's load. Both have to be tested for events expiring on
+time, the API server running and starting while the events store is down, and
+losing a control-plane node.
+
 ## Networking
 
 The CNI is **Cilium, without kube-proxy**, on every self-managed cluster.
@@ -771,7 +804,8 @@ operator must, or the cluster fails in a way nothing above prevents.
   design needs a restore: from losing one member (replace it), and from
   losing every control-plane node (a new control plane restored from the
   latest snapshot, driven from outside the dead cluster). Kine moves this
-  to the SQL database's own backups.
+  to the SQL database's own backups. A
+  [separate events store](#a-separate-store-for-events) isn't backed up.
 - **Certificate expiry.** kubeadm's certificates last a year and are
   renewed on upgrade, so a cluster that isn't upgraded for a year stops.
   The operator renews them ahead of expiry (`kubeadm certs renew`, then a
@@ -1118,9 +1152,11 @@ spec:
       instanceType: cx32
       replicas: 3
     datastore:
-      type: Kine            # Etcd | ExternalEtcd | Kine
-      kine:
-        endpointSecretRef: {name: kine-dsn}
+      type: Etcd            # Etcd | ExternalEtcd | Kine
+      # kine:               # with type: Kine
+      #   endpointSecretRef: {name: kine-dsn}
+      events:               # optional; unset, events stay in the main datastore
+        type: Etcd          # Etcd | KineNATS
 ---
 kind: NodePool
 spec:
@@ -1251,7 +1287,9 @@ network add to each milestone is in the
 
 After those, in no fixed order:
 
-- Kine.
+- A [separate events store](#a-separate-store-for-events): a second etcd,
+  then kine with NATS, compared under a hub's load.
+- Kine as the main datastore.
 - Firmware updates.
 - Network devices: MikroTik in Render mode, then Apply, then UniFi once its
   API is checked.
