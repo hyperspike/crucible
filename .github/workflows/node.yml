@@ -82,9 +82,13 @@ jobs:
             target: node-test
           - name: Install over the network
             target: node-test-install
-          # Four blank machines, which it reboots and breaks.
-          - name: Cluster
-            target: node-test-cluster
+          # Each makes a cluster of four blank machines first, in eight minutes.
+          - name: Cluster, outages
+            target: node-test-cluster CLUSTER_TESTS=outages
+          - name: Cluster, repairs
+            target: node-test-cluster CLUSTER_TESTS=repairs
+          - name: Cluster, BMC power
+            target: node-test-cluster CLUSTER_TESTS=powers
     steps:
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
