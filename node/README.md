@@ -71,7 +71,8 @@ kernel; after that a change to the Rust code only relinks it.
   kernel, and never in the image.
 - `test/install.py` — checks that a machine nobody knows announces itself, that
   a blank machine becomes a node over the network, that a reinstall by order
-  keeps `/var` and takes a newer config, that a node with a damaged root is
+  keeps `/var` and takes a newer config, that one to reset `/var` does so once,
+  and also when the install was cut off, that a node with a damaged root is
   repaired after three failed boots, and that without an order, or with an
   altered root, another site's config or a planted one, nothing changes.
 - `test/cluster.py` — checks that four blank VMs become a cluster, the last three
@@ -81,7 +82,9 @@ kernel; after that a change to the Rust code only relinks it.
   that a pod in another namespace can't have that interface, and that all of
   it comes back after every node reboots at once. Then it powers off each of the
   three control-plane nodes in turn, and breaks kubelet on two nodes and then
-  one, which is the only case that gets a node rebooted.
+  one, which is the only case that gets a node rebooted. A worker with spoiled
+  state is reinstalled and joins again with its volume, and a control-plane node
+  is reinstalled without leaving etcd.
 
 ## The machine config
 
@@ -378,6 +381,11 @@ the server has now, after checking it again.
 The installer also reads the whole kernel and root on the disk. If they're
 damaged, the server has an accepted machine's OS written again without anyone
 ordering it. That loses nothing: the node couldn't start, and `/var` is kept.
+
+crucible-operator can have a broken node [reinstalled](../docs/resources.md#repair)
+too. That also resets `/var` to its [keep
+list](../docs/node-trust.md#whats-on-var), and a worker joins again. With
+`--secrets`, `"reset"` in `<machine ID>.json` does the same, once for each value.
 
 - **Only the `secrets` server in the machine config can order it.** It signs its
   answer, and the installer takes its key from the signed config. A config

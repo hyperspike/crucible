@@ -74,6 +74,10 @@ const (
 	// AnnotationRebootBefore is when that order runs out, in Unix time. A node
 	// that was cut off and is back doesn't follow an old one.
 	AnnotationRebootBefore = "crucible.hyperspike.io/reboot-before"
+	// AnnotationRebootTo is RebootToInstaller if the node is to start the
+	// installer, and not itself.
+	AnnotationRebootTo = "crucible.hyperspike.io/reboot-to"
+	RebootToInstaller  = "installer"
 )
 
 // ConditionHealthy says whether the machine's node is Ready, and if not, what
@@ -81,12 +85,15 @@ const (
 const ConditionHealthy = "Healthy"
 
 // RepairStep is something done to a broken node.
-// +kubebuilder:validation:Enum=Reboot;SetAside
+// +kubebuilder:validation:Enum=Reboot;Reinstall;SetAside
 type RepairStep string
 
 const (
 	// RepairReboot tells the node to reboot.
 	RepairReboot RepairStep = "Reboot"
+	// RepairReinstall has the node start the installer, which writes the OS
+	// again. /var is reset: only what's on the keep list stays.
+	RepairReinstall RepairStep = "Reinstall"
 	// RepairSetAside leaves the node to a person.
 	RepairSetAside RepairStep = "SetAside"
 )
@@ -96,7 +103,8 @@ type MachineRepair struct {
 	// step that was taken.
 	Step RepairStep `json:"step"`
 
-	// since is when it was taken.
+	// since is when it was taken. The boot server gives each reinstall once,
+	// and tells them apart by this.
 	Since metav1.Time `json:"since"`
 }
 

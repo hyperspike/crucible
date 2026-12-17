@@ -253,7 +253,7 @@ The answer has the machine's orders, for a machine that already has a node:
 
 | Field | What it is |
 | --- | --- |
-| `orders` | JSON, in base64. `reinstall` is the `Machine`'s `spec.reinstall`, and `repair` is true if the facts said `damaged`. It's `{}` for a machine that isn't accepted |
+| `orders` | JSON, in base64. `reinstall` is the `Machine`'s `spec.reinstall`, `reset` is when the operator ordered a [repair](node-trust.md#by-the-cluster) by reinstalling, and `repair` is true if the facts said `damaged`. It's `{}` for a machine that isn't accepted |
 | `signature` | The server's, over `"crucible machine v1 orders\n" \|\| T' \|\| orders`, where `T'` covers the first request's body, its answer's body, and the second request's body |
 
 The installer checks the signature with the key of the `secrets` server in the

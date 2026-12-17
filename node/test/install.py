@@ -174,12 +174,13 @@ def asks_for_the_installer(vm):
     vm.process.wait(60)
 
 
-def starts(hostname, *says):
+def starts(hostname, *says, never=None):
     def check(vm):
         configured = rf"crucible-agent: {hostname} is configured"
         assert vm.wait(configured, r"crucible-agent: \S+ is configured", PANIC) == configured, "it isn't " + hostname
         for line in says:
             assert line in vm.output(), f"it never said {line!r}"
+        assert never is None or never not in vm.output(), f"it said {never!r}"
         # From the installer's boot entry, not the firmware's fallback path.
         assert re.search(r'BdsDxe: starting Boot\w+ "crucible"', vm.output()), "not from the crucible boot entry"
         vm.ctrl_alt_delete()
@@ -288,6 +289,19 @@ def main():
         machine.run("reinstalls by order", True, installs)
         machine.run("keeps /var and takes the newer config", False,
                     starts("second", "opened /var with the TPM's key", "took a newer machine config"))
+
+        order(server, reinstall="1", reset="1")
+        resets = ("resetting /var", "reset /var, so the node joins again")
+        machine.run("reinstalls by order, to reset /var", True, installs)
+        machine.run("resets /var, and is still itself", False,
+                    starts("second", "opened /var with the TPM's key", *resets))
+        machine.run("resets it once", False, starts("second", never="resetting /var"))
+
+        with open(machine.disk, "r+b") as f:
+            f.seek(MIB)
+            f.write(bytes(512))
+        machine.run("starts an install again that was cut off", False, installs)
+        machine.run("and then resets /var too", False, starts("second", *resets))
 
         tamper(machine.disk)
         for n in (1, 2, 3):

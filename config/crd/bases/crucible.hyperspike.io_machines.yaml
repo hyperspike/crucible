@@ -236,13 +236,16 @@ spec:
                   forgotten once the node has been Ready for a day.
                 properties:
                   since:
-                    description: since is when it was taken.
+                    description: |-
+                      since is when it was taken. The boot server gives each reinstall once,
+                      and tells them apart by this.
                     format: date-time
                     type: string
                   step:
                     description: step that was taken.
                     enum:
                     - Reboot
+                    - Reinstall
                     - SetAside
                     type: string
                 required:

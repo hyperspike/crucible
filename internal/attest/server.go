@@ -108,9 +108,9 @@ type Machines interface {
 	Announce(ctx context.Context, machine Identity, facts Facts) error
 	// Accepted returns nil for an accepted machine, or ErrNotAccepted.
 	Accepted(ctx context.Context, machine Identity) error
-	// Reinstall returns the order to reinstall an accepted machine, "" if it
+	// Orders returns what an accepted machine is to do, which is nothing if it
 	// has none, or ErrNotAccepted.
-	Reinstall(ctx context.Context, machine Identity) (string, error)
+	Orders(ctx context.Context, machine Identity) (Orders, error)
 	// Secrets returns all that an accepted machine wants, or an error, which
 	// is ErrNotAccepted if it isn't accepted. It's asked only once the machine
 	// has attested.

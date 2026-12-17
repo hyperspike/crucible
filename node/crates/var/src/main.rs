@@ -15,6 +15,7 @@
 //! to the site's recovery key (crates/recovery), which this never reads.
 
 mod online;
+mod reset;
 
 use std::ffi::OsStr;
 use std::fmt::Write as _;
@@ -43,6 +44,8 @@ const RECORD: std::ops::Range<usize> = 4096..8192;
 /// and where it ends up.
 const SEED: &str = "crucible/machine.json";
 const CONFIG: &str = "lib/crucible/machine.json";
+/// Where it says that /var is to be reset, if this has anything in it.
+const RESET: &str = "crucible/reset";
 /// Where it goes if /var has one already, for the agent to check first.
 const NEWER: &str = "lib/crucible/machine.json.new";
 
@@ -54,6 +57,11 @@ fn main() -> ExitCode {
     };
     match open(Path::new(var), Path::new(esp)) {
         Ok(device) => {
+            // It's tried again at the next boot. Until then the node may as
+            // well try with what it has.
+            if let Err(e) = reset(&device, Path::new(esp)) {
+                log(&format!("couldn't reset /var: {e}"));
+            }
             println!("{}", device.display());
             ExitCode::SUCCESS
         }
@@ -206,6 +214,28 @@ fn take_newer(device: &Path, esp: &Path) -> Result<()> {
     with_mounted(device, "ext4", MsFlags::empty(), |var| write_config(&var.join(NEWER), &config))?;
     wipe_seed(esp)?;
     log("moved a reinstall's machine config to /var");
+    Ok(())
+}
+
+/// Resets /var if the installer says so. Who can write that on the disk could
+/// as well erase it.
+fn reset(device: &Path, esp: &Path) -> Result<()> {
+    let wanted = with_mounted(esp, "vfat", MsFlags::MS_RDONLY, |esp| match fs::metadata(esp.join(RESET)) {
+        Ok(file) => Ok(file.len() > 0),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{RESET}: {e}").into()),
+    })?;
+    if !wanted {
+        return Ok(());
+    }
+    log("resetting /var, as the installer was ordered to");
+    let control_plane = with_mounted(device, "ext4", MsFlags::empty(), reset::reset)?;
+    with_mounted(esp, "vfat", MsFlags::empty(), |esp| Ok(fs::remove_file(esp.join(RESET))?))?;
+    log(if control_plane {
+        "reset /var, and kept what makes it a control-plane node"
+    } else {
+        "reset /var, so the node joins again"
+    });
     Ok(())
 }
 

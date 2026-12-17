@@ -20,6 +20,7 @@ const MACHINE: &str = "crucible.hyperspike.io/machine";
 const BOOT: &str = "crucible.hyperspike.io/boot";
 const REBOOT: &str = "crucible.hyperspike.io/reboot";
 const REBOOT_BEFORE: &str = "crucible.hyperspike.io/reboot-before";
+const REBOOT_TO: &str = "crucible.hyperspike.io/reboot-to";
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 
@@ -43,8 +44,17 @@ pub fn start(node: &str) -> Result<()> {
         let mut problem = String::new();
         loop {
             match look(&path, &machine, &boot) {
-                Ok(true) => reboot("the operator ordered it"),
-                Ok(false) => problem.clear(),
+                Ok(Some(Start::Node)) => reboot("the operator ordered it"),
+                Ok(Some(Start::Installer)) => {
+                    // The installer asks the site's server what to do, and
+                    // changes nothing unless that says so. Without it, a
+                    // reboot may still help.
+                    if let Err(e) = installer_next() {
+                        log(&format!("can't start the installer next: {e}"));
+                    }
+                    reboot("the operator ordered it, into the installer");
+                }
+                Ok(None) => problem.clear(),
                 Err(e) if e.to_string() != problem => {
                     problem = e.to_string();
                     log(&format!("can't look for orders: {problem}"));
@@ -57,9 +67,21 @@ pub fn start(node: &str) -> Result<()> {
     Ok(())
 }
 
+/// What to start with a reboot.
+#[derive(Debug, PartialEq)]
+enum Start {
+    Node,
+    Installer,
+}
+
+fn installer_next() -> Result<()> {
+    let installer = crucible_efi::entries()?.into_iter().find(|e| e.is_named(crucible_efi::INSTALLER));
+    crucible_efi::boot_next(installer.ok_or("the firmware has no entry for it")?.number)
+}
+
 /// Says which machine and boot this is, if the Node doesn't yet, and returns
-/// whether to reboot.
-fn look(path: &str, machine: &str, boot: &str) -> Result<bool> {
+/// the order to reboot, if there's one.
+fn look(path: &str, machine: &str, boot: &str) -> Result<Option<Start>> {
     let client = api_proxy::client()?;
     let mut answer = client.get(api_proxy::url(path)).call()?;
     // The API server's clock, which the order was made by or near to. This
@@ -75,14 +97,18 @@ fn look(path: &str, machine: &str, boot: &str) -> Result<bool> {
             .header("Content-Type", "application/merge-patch+json")
             .send(serde_json::to_vec(&patch)?)?;
     }
-    Ok(has_to_reboot(&found, boot, now))
+    Ok(order(&found, boot, now))
 }
 
 /// An order is for one boot and runs out, so it's followed once, and not by a
 /// node that was cut off and is back.
-fn has_to_reboot(annotations: &BTreeMap<String, String>, boot: &str, now: u64) -> bool {
+fn order(annotations: &BTreeMap<String, String>, boot: &str, now: u64) -> Option<Start> {
     let before = annotations.get(REBOOT_BEFORE).and_then(|b| b.parse::<u64>().ok());
-    annotations.get(REBOOT).is_some_and(|b| b == boot) && before.is_some_and(|before| now < before)
+    if annotations.get(REBOOT).is_none_or(|b| b != boot) || before.is_none_or(|before| now >= before) {
+        return None;
+    }
+    let installer = annotations.get(REBOOT_TO).is_some_and(|to| to == "installer");
+    Some(if installer { Start::Installer } else { Start::Node })
 }
 
 #[cfg(test)]
@@ -91,15 +117,18 @@ mod tests {
 
     #[test]
     fn an_order_is_good_once_and_not_for_long() {
-        let reboots = |order: &[(&str, &str)]| {
-            let annotations = order.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
-            has_to_reboot(&annotations, "this", 1000)
+        let given = |annotations: &[(&str, &str)]| {
+            let annotations = annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            order(&annotations, "this", 1000)
         };
-        assert!(reboots(&[(REBOOT, "this"), (REBOOT_BEFORE, "1001")]));
-        assert!(!reboots(&[(REBOOT, "last"), (REBOOT_BEFORE, "1001")]), "it has rebooted since");
-        assert!(!reboots(&[(REBOOT, "this"), (REBOOT_BEFORE, "1000")]), "it ran out");
-        assert!(!reboots(&[(REBOOT, "this")]));
-        assert!(!reboots(&[(REBOOT, "this"), (REBOOT_BEFORE, "soon")]));
-        assert!(!reboots(&[]));
+        assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "1001")]), Some(Start::Node));
+        let installer = [(REBOOT, "this"), (REBOOT_BEFORE, "1001"), (REBOOT_TO, "installer")];
+        assert_eq!(given(&installer), Some(Start::Installer));
+        assert_eq!(given(&installer[1..]), None);
+        assert_eq!(given(&[(REBOOT, "last"), (REBOOT_BEFORE, "1001")]), None, "it has rebooted since");
+        assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "1000")]), None, "it ran out");
+        assert_eq!(given(&[(REBOOT, "this")]), None);
+        assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "soon")]), None);
+        assert_eq!(given(&[]), None);
     }
 }

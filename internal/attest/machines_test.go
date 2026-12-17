@@ -23,6 +23,7 @@ import (
 	"github.com/google/go-tpm/tpm2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -174,9 +175,9 @@ func TestOnlyAnAcceptedMachineHasOrders(t *testing.T) {
 	g.Expect(given(Facts{})).To(Equal(Orders{}))
 	g.Expect(given(Facts{Damaged: true})).To(Equal(Orders{Repair: true}))
 
-	order := []byte(`{"joinToken":"abcdef.0123456789abcdef","reinstall":"2026-12-17T10:00"}`)
+	order := []byte(`{"joinToken":"abcdef.0123456789abcdef","reinstall":"2026-12-17T10:00","reset":"2"}`)
 	g.Expect(os.WriteFile(w.file(), order, 0o600)).To(Succeed())
-	g.Expect(given(Facts{})).To(Equal(Orders{Reinstall: "2026-12-17T10:00"}))
+	g.Expect(given(Facts{})).To(Equal(Orders{Reinstall: "2026-12-17T10:00", Reset: "2"}))
 	g.Expect(w.attest(g, nil)).To(Equal(&Secrets{JoinToken: "abcdef.0123456789abcdef"}), "it's no secret")
 
 	bad := []byte(`{"joinToken":"abcdef.0123456789abcdef","reinstall":"a\nb"}`)
@@ -349,6 +350,16 @@ func TestMachinesInACluster(t *testing.T) {
 	m.Spec.Accepted = true
 	g.Expect(c.Update(ctx, m)).To(Succeed())
 	g.Expect(orders()).To(Equal(Orders{Reinstall: "1"}))
+	m = get()
+	since := metav1.NewTime(time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC))
+	for step, reset := range map[v1alpha1.RepairStep]string{
+		v1alpha1.RepairReboot: "", v1alpha1.RepairReinstall: "2026-12-17T10:00:00Z", v1alpha1.RepairSetAside: "",
+	} {
+		m.Status.Repair = &v1alpha1.MachineRepair{Step: step, Since: since}
+		g.Expect(c.Status().Update(ctx, m)).To(Succeed())
+		g.Expect(orders()).To(Equal(Orders{Reinstall: "1", Reset: reset}), string(step))
+		m = get()
+	}
 	g.Expect(tokens()).To(BeEmpty())
 	first, second := w.attest(g, nil), w.attest(g, nil)
 	g.Expect(first).NotTo(BeNil())
