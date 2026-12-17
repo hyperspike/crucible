@@ -84,19 +84,21 @@ const (
 
 // Reasons of a Machine's Healthy condition.
 const (
-	reasonReady         = "Ready"
-	reasonNoNode        = "NoNode"
-	reasonTwoNodes      = "TwoNodes"
-	reasonPaused        = "Paused"
-	reasonNotReady      = "NotReady"
-	reasonPatience      = "JustStarted"
-	reasonTooMany       = "TooManyBroken"
-	reasonNoMajority    = "NoMajority"
-	reasonQueued        = "Queued"
-	reasonWouldReboot   = "WouldReboot"
-	reasonWouldSetAside = "WouldSetAside"
-	reasonRebooting     = "Rebooting"
-	reasonSetAside      = "SetAside"
+	reasonReady          = "Ready"
+	reasonNoNode         = "NoNode"
+	reasonTwoNodes       = "TwoNodes"
+	reasonPaused         = "Paused"
+	reasonNotReady       = "NotReady"
+	reasonPatience       = "JustStarted"
+	reasonTooMany        = "TooManyBroken"
+	reasonNoMajority     = "NoMajority"
+	reasonQueued         = "Queued"
+	reasonWouldReboot    = "WouldReboot"
+	reasonWouldReinstall = "WouldReinstall"
+	reasonWouldSetAside  = "WouldSetAside"
+	reasonRebooting      = "Rebooting"
+	reasonReinstalling   = "Reinstalling"
+	reasonSetAside       = "SetAside"
 )
 
 var brokenMachines = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -128,7 +130,7 @@ type verdict struct {
 	repair  *v1alpha1.MachineRepair
 	reason  string
 	message string
-	// reboot is the node to order a reboot of.
+	// reboot is the node to order a reboot of, for the step in repair.
 	reboot *corev1.Node
 }
 
@@ -164,11 +166,16 @@ func (r *RepairReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 
 func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdict) error {
 	// The order first: if recording it fails, it's given again, and a node
-	// follows it only once.
+	// follows it only once. One that asks for a reinstall before it's recorded
+	// is told to start itself, and is repaired again later.
 	if v.reboot != nil {
 		before := v.reboot.DeepCopy()
 		v.reboot.Annotations[v1alpha1.AnnotationReboot] = v.reboot.Annotations[v1alpha1.AnnotationBoot]
 		v.reboot.Annotations[v1alpha1.AnnotationRebootBefore] = fmt.Sprint(now.Add(r.Options.wait()).Unix())
+		delete(v.reboot.Annotations, v1alpha1.AnnotationRebootTo)
+		if v.repair.Step == v1alpha1.RepairReinstall {
+			v.reboot.Annotations[v1alpha1.AnnotationRebootTo] = v1alpha1.RebootToInstaller
+		}
 		if err := r.Client.Patch(ctx, v.reboot, client.MergeFrom(before)); err != nil {
 			return fmt.Errorf("order a reboot of %s: %w", v.reboot.Name, err)
 		}
@@ -216,7 +223,7 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 	// One node at a time, the one being repaired already included.
 	busy := false
 	for _, m := range machines {
-		if n := claims[m.Name]; len(n) == 1 && o.isRebooting(now, &m) {
+		if n := claims[m.Name]; len(n) == 1 && o.isUnderWay(now, &m) {
 			ready, _ := readiness(n[0])
 			busy = busy || !ready
 		}
@@ -253,9 +260,9 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 		case v.machine.Spec.Paused:
 			say(reasonPaused, "the node isn't Ready, and repairs are paused")
 		case v.repair != nil && v.repair.Step == v1alpha1.RepairSetAside:
-			say(reasonSetAside, "repairing it didn't help; someone has to look at it")
-		case o.isRebooting(now, v.machine):
-			say(reasonRebooting, "the node was told to reboot")
+			say(underWay(v.repair.Step))
+		case o.isUnderWay(now, v.machine):
+			say(underWay(v.repair.Step))
 		case now.Sub(changed) < cmp.Or(o.NotReadyFor, DefaultRepairNotReadyFor):
 			say(reasonNotReady, "the node isn't Ready, and may still come back")
 		case now.Sub(since) < cmp.Or(o.Patience, DefaultRepairPatience):
@@ -264,29 +271,65 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 			say(reasonTooMany, "too many nodes aren't Ready at once; it's more likely the network or the power")
 		case isControlPlane(node) && !hasMajority(nodes):
 			say(reasonNoMajority, "etcd has no majority without this node")
-		case v.repair != nil && o.Mode != RepairAutomatic:
-			say(reasonWouldSetAside, "it would be set aside: a reboot didn't help for long")
-		case v.repair != nil:
-			v.repair = &v1alpha1.MachineRepair{Step: v1alpha1.RepairSetAside, Since: metav1.NewTime(now)}
-			say(reasonSetAside, "repairing it didn't help; someone has to look at it")
-		case busy:
-			say(reasonQueued, "another node is being repaired")
-		case o.Mode != RepairAutomatic:
-			say(reasonWouldReboot, "it would be rebooted, but the operator only observes")
 		default:
-			busy = true
-			v.reboot = node
-			v.repair = &v1alpha1.MachineRepair{Step: v1alpha1.RepairReboot, Since: metav1.NewTime(now)}
-			say(reasonRebooting, "the node was told to reboot")
+			step := nextStep(v.repair)
+			switch {
+			case step != v1alpha1.RepairSetAside && busy:
+				say(reasonQueued, "another node is being repaired")
+			case o.Mode != RepairAutomatic:
+				say(would(step))
+			default:
+				v.repair = &v1alpha1.MachineRepair{Step: step, Since: metav1.NewTime(now)}
+				say(underWay(step))
+				if step != v1alpha1.RepairSetAside {
+					busy = true
+					v.reboot = node
+				}
+			}
 		}
 		verdicts = append(verdicts, v)
 	}
 	return verdicts
 }
 
-func (o RepairOptions) isRebooting(now time.Time, m *v1alpha1.Machine) bool {
+// nextStep is what to try after the last step, which didn't help for long.
+func nextStep(last *v1alpha1.MachineRepair) v1alpha1.RepairStep {
+	switch {
+	case last == nil:
+		return v1alpha1.RepairReboot
+	case last.Step == v1alpha1.RepairReboot:
+		return v1alpha1.RepairReinstall
+	default:
+		return v1alpha1.RepairSetAside
+	}
+}
+
+func underWay(step v1alpha1.RepairStep) (reason, message string) {
+	switch step {
+	case v1alpha1.RepairReboot:
+		return reasonRebooting, "the node was told to reboot"
+	case v1alpha1.RepairReinstall:
+		return reasonReinstalling, "a reboot didn't help for long, so the node was told to start the installer"
+	default:
+		return reasonSetAside, "repairing it didn't help; someone has to look at it"
+	}
+}
+
+func would(step v1alpha1.RepairStep) (reason, message string) {
+	switch step {
+	case v1alpha1.RepairReboot:
+		return reasonWouldReboot, "it would be rebooted, but the operator only observes"
+	case v1alpha1.RepairReinstall:
+		return reasonWouldReinstall, "it would be reinstalled, but the operator only observes"
+	default:
+		return reasonWouldSetAside, "it would be set aside: repairing it didn't help for long"
+	}
+}
+
+// isUnderWay says whether the last step still has time to help.
+func (o RepairOptions) isUnderWay(now time.Time, m *v1alpha1.Machine) bool {
 	r := m.Status.Repair
-	return r != nil && r.Step == v1alpha1.RepairReboot && now.Sub(r.Since.Time) < o.wait()
+	return r != nil && r.Step != v1alpha1.RepairSetAside && now.Sub(r.Since.Time) < o.wait()
 }
 
 func tooManyBroken(nodes []corev1.Node) bool {

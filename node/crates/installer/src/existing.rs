@@ -18,13 +18,40 @@ use crate::{Result, kernel, log};
 const APPEAR: Duration = Duration::from_secs(15);
 const MOUNT: &str = "/run/esp";
 const ORDER: &str = "crucible/order";
+const RESET: &str = "crucible/reset";
 
 pub struct Node {
     pub esp: Esp,
     /// Why its OS can't start, if it can't.
     pub damage: Option<String>,
-    /// The order it was last installed by.
-    followed: Option<String>,
+    /// What it was installed by before.
+    followed: Followed,
+    /// It was to reset its /var, and hasn't started since.
+    resets: bool,
+}
+
+/// The last orders that were followed, each once. An install notes them on the
+/// disk, a line for each.
+#[derive(Clone, Default, Debug, PartialEq)]
+pub struct Followed {
+    reinstall: Option<String>,
+    reset: Option<String>,
+}
+
+impl Followed {
+    fn parse(text: &str) -> Self {
+        let mut lines = text.lines().map(|l| Some(l.to_string()).filter(|l| !l.is_empty()));
+        Self { reinstall: lines.next().flatten(), reset: lines.next().flatten() }
+    }
+
+    /// These and the new ones.
+    pub fn and(self, orders: &Orders) -> Self {
+        Self { reinstall: orders.reinstall.clone().or(self.reinstall), reset: orders.reset.clone().or(self.reset) }
+    }
+
+    pub fn note(&self) -> String {
+        format!("{}\n{}\n", self.reinstall.as_deref().unwrap_or_default(), self.reset.as_deref().unwrap_or_default())
+    }
 }
 
 /// The disk with a node on it, if there is one.
@@ -43,32 +70,52 @@ pub fn find() -> Result<Option<Disk>> {
 impl Node {
     pub fn read(disk: &Disk, target: &mut Target) -> Result<Self> {
         let esp = target.esp().ok_or("the disk has no node")?;
-        let (files, order) = match with_esp(disk, |at| {
-            let order = match fs::read_to_string(at.join(ORDER)) {
-                Ok(order) => Some(order).filter(|o| !o.is_empty()),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => return Err(format!("{ORDER}: {e}").into()),
+        let (files, followed, resets) = match with_esp(disk, |at| {
+            let note = |name: &str| match fs::read_to_string(at.join(name)) {
+                Ok(note) => Ok(note),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(String::new()),
+                Err(e) => Err(format!("{name}: {e}")),
             };
+            let (followed, resets) = (Followed::parse(&note(ORDER)?), !note(RESET)?.is_empty());
             let kernel = fs::read(at.join(KERNEL)).map_err(|e| format!("{KERNEL}: {e}"))?;
-            Ok((if kernel::is_whole(&kernel) { Ok(()) } else { Err("the kernel is damaged".into()) }, order))
+            let files = if kernel::is_whole(&kernel) { Ok(()) } else { Err("the kernel is damaged".into()) };
+            Ok((files, followed, resets))
         }) {
             Ok(read) => read,
             // An install that was cut off leaves no file system either.
-            Err(e) => (Err(e), None),
+            Err(e) => (Err(e), Followed::default(), false),
         };
         let damage = files.and_then(|()| target.check_root()).err().map(|e| e.to_string());
-        Ok(Self { esp, damage, followed: order })
+        Ok(Self { esp, damage, followed, resets })
     }
 
     /// Why to install over this node, if the orders say to.
     pub fn reason(&self, orders: &Orders) -> Option<String> {
         if let Some(order) = &orders.reinstall
-            && self.followed.as_ref() != Some(order)
+            && self.followed.reinstall.as_ref() != Some(order)
         {
             return Some(format!("it's ordered to, by {order:?}"));
         }
+        if let Some(order) = self.new_reset(orders) {
+            return Some(format!("it's ordered to, and to reset /var, by {order:?}"));
+        }
         // The server may say so to one that isn't.
         self.damage.as_ref().filter(|_| orders.repair).map(|why| format!("the site wants it repaired: {why}"))
+    }
+}
+
+impl Node {
+    fn new_reset<'a>(&self, orders: &'a Orders) -> Option<&'a String> {
+        orders.reset.as_ref().filter(|order| self.followed.reset.as_ref() != Some(order))
+    }
+
+    /// Whether the node has to reset its /var once it's installed again.
+    pub fn resets(&self, orders: &Orders) -> bool {
+        self.resets || self.new_reset(orders).is_some()
+    }
+
+    pub fn followed(&self) -> Followed {
+        self.followed.clone()
     }
 }
 
@@ -112,9 +159,11 @@ mod tests {
         let node = |damage: Option<&str>, followed: Option<&str>| Node {
             esp: Esp { number: 1, first_block: 0, blocks: 0, id: [0; 16] },
             damage: damage.map(Into::into),
-            followed: followed.map(Into::into),
+            followed: Followed { reinstall: followed.map(Into::into), reset: None },
+            resets: false,
         };
-        let orders = |reinstall: Option<&str>, repair| Orders { reinstall: reinstall.map(Into::into), repair };
+        let orders =
+            |reinstall: Option<&str>, repair| Orders { reinstall: reinstall.map(Into::into), reset: None, repair };
         let damaged = Some("the root is damaged");
         for (node, orders, installs) in [
             (node(None, None), orders(None, false), false),
@@ -128,6 +177,33 @@ mod tests {
             (node(damaged, Some("1")), orders(Some("1"), true), true),
         ] {
             assert_eq!(node.reason(&orders).is_some(), installs, "{:?} {orders:?}", node.damage);
+            assert!(!node.resets(&orders), "nobody ordered that");
         }
+    }
+
+    #[test]
+    fn var_is_reset_once_for_each_order() {
+        let mut node = Node {
+            esp: Esp { number: 1, first_block: 0, blocks: 0, id: [0; 16] },
+            damage: None,
+            // As it was noted before there were resets.
+            followed: Followed::parse("1"),
+            resets: false,
+        };
+        let orders =
+            |reset: Option<&str>| Orders { reinstall: Some("1".into()), reset: reset.map(Into::into), repair: false };
+        let installs = |node: &Node, orders: &Orders| (node.reason(orders).is_some(), node.resets(orders));
+        assert_eq!(installs(&node, &orders(None)), (false, false));
+        assert_eq!(installs(&node, &orders(Some("a"))), (true, true));
+
+        node.followed = Followed::parse(&node.followed().and(&orders(Some("a"))).note());
+        assert_eq!(node.followed, Followed { reinstall: Some("1".into()), reset: Some("a".into()) });
+        assert_eq!(installs(&node, &orders(Some("a"))), (false, false));
+        assert_eq!(installs(&node, &orders(Some("b"))), (true, true));
+        // An install that has no such order forgets none.
+        assert_eq!(node.followed().and(&orders(None)), node.followed);
+        // Installed again before it started.
+        node.resets = true;
+        assert!(node.resets(&orders(None)));
     }
 }

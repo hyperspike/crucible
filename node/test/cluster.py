@@ -213,7 +213,7 @@ class Node:
             "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
         }
 
-    def start(self, network=False):
+    def start(self, network=False, installer=False):
         (self.work / "qmp").unlink(missing_ok=True)
         nic = ["-smbios", f"type=1,serial={self.name}", *NO_PXE]
         for bridge, name in self.taps.items():
@@ -221,7 +221,7 @@ class Node:
             nic += ["-netdev", f"tap,id={bridge},ifname={name},script=no,downscript=no",
                     "-device", f"virtio-net-pci,netdev={bridge},mac={self.mac[bridge]}{first}"]
         # The installer keeps a whole release in memory.
-        memory = 2304 if self.name in CONTROL_PLANES else 2048 if network else 1536
+        memory = 2304 if self.name in CONTROL_PLANES else 2048 if network or installer else 1536
         self.vm = VM(self.work, self.disk, self.variables, cpus=4 if self.name == "cp1" else 2, memory=memory, nic=nic)
 
     def announce(self):
@@ -235,6 +235,10 @@ class Node:
     def install(self, machine):
         self.cluster.server.serve(machine, self.cluster.site.sign(machine, 1, self.config()))
         self.start(network=True)
+        self.installed()
+
+    def installed(self):
+        """Waits for the installer, and starts what it installed."""
         saw = self.vm.wait(INSTALLED, REFUSED, PANIC, timeout=MINUTES)
         assert saw == INSTALLED, f"{self.name}: {re.findall(REFUSED, self.vm.output())}"
         # QEMU exits instead of rebooting.
@@ -275,7 +279,7 @@ class Operator:
     def __init__(self, program, cluster, mode):
         self.log = cluster.work / f"operator-{mode}"
         self.process = subprocess.Popen(
-            [program, f"--node-repair={mode}", "--node-repair-after=20s", "--node-repair-patience=5s",
+            [program, f"--node-repair={mode}", "--node-repair-after=20s", "--node-repair-patience=5s", "--node-repair-wait=5m",
              "--health-probe-bind-address=127.0.0.1:18081"],
             stderr=open(self.log, "wb"), env={**os.environ, "KUBECONFIG": str(cluster.kubeconfig)})
 
@@ -284,22 +288,31 @@ class Operator:
         self.process.wait()
 
 
-def freeze_kubelet(cluster, node):
+def on_host(cluster, name, node, script):
+    """Runs a script on a node as root, in a pod that sees the node's /var."""
+    cluster.apply(json.dumps({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": name, "namespace": "default"},
+        "spec": {"nodeName": node, "hostPID": True, "restartPolicy": "Never", "tolerations": [{"operator": "Exists"}],
+                 "volumes": [{"name": "var", "hostPath": {"path": "/var"}}],
+                 "containers": [{
+                     "name": "script", "image": "registry.k8s.io/e2e-test-images/agnhost:2.56",
+                     "command": ["sh", "-ec", script], "securityContext": {"privileged": True},
+                     "volumeMounts": [{"name": "var", "mountPath": "/host/var"}]}]}}))
+
+
+def freeze_kubelet(cluster, name, node, first=""):
     """Stops kubelet where crucible-init doesn't notice, so the node isn't Ready
     and only a reboot helps."""
-    script = """for p in /proc/[0-9]*; do
+    on_host(cluster, name, node, first + """
+    for p in /proc/[0-9]*; do
         if [ "$(cat $p/comm 2>/dev/null)" = kubelet ]; then kill -STOP ${p#/proc/}; fi
-    done"""
-    cluster.apply(json.dumps({
-        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": f"freeze-{node}", "namespace": "default"},
-        "spec": {"nodeName": node, "hostPID": True, "restartPolicy": "Never", "containers": [{
-            "name": "freeze", "image": "registry.k8s.io/e2e-test-images/agnhost:2.56",
-            "command": ["sh", "-c", script], "securityContext": {"privileged": True}}]}}))
+    done""")
 
 
 def repairs(program, cluster, checks, nodes, step):
     """A node with a broken kubelet is rebooted, but not while too many are
-    broken, or if the operator only observes."""
+    broken, or if the operator only observes. If that doesn't help for long, it's
+    reinstalled, and keeps what's on the keep list."""
     *_, other, worker = nodes
     rest = [n for n in nodes if n is not worker]
 
@@ -315,14 +328,14 @@ def repairs(program, cluster, checks, nodes, step):
     try:
         eventually("the nodes said which machines they're on", lambda: [health(n, "Ready") for n in nodes[1:]], nodes)
         step("the operator knows which machine each node is on")
-        freeze_kubelet(cluster, worker.name)
+        freeze_kubelet(cluster, "freeze-worker", worker.name)
         eventually("it's noticed", lambda: health(worker, "WouldReboot"), nodes)
         assert not ordered(worker), "it was told to reboot by an operator that only observes"
         step("an operator that only observes says what it would do")
         operator.stop()
 
         if len(nodes) > 3:
-            freeze_kubelet(cluster, other.name)
+            freeze_kubelet(cluster, "freeze-other", other.name)
             operator = Operator(program, cluster, "Automatic")
             eventually("both are noticed", lambda: [health(n, "TooManyBroken") for n in (other, worker)], nodes)
             time.sleep(60)
@@ -346,6 +359,45 @@ def repairs(program, cluster, checks, nodes, step):
         assert "the operator ordered it" not in worker.vm.output(), "it followed the same order twice"
         worker.check()
         step("a node with a broken kubelet was rebooted once, and is Ready")
+
+        # A reboot can't help this one.
+        freeze_kubelet(cluster, "spoil", worker.name, """
+            mkdir -p /host/var/local/volume
+            echo precious >/host/var/local/volume/data
+            echo nonsense >/host/var/lib/kubelet/config.yaml""")
+        eventually("the node is told to start the installer", lambda: worker.vm.wait(
+            r"crucible-agent: rebooting: the operator ordered it, into the installer", timeout=1), rest)
+        worker.vm.wait_down()
+        worker.vm.stop()
+        # From its disk: the agent told the firmware what to start.
+        worker.start(installer=True)
+        worker.installed()
+        eventually("it joined again", lambda: health(worker, "Ready"), nodes)
+        output = worker.vm.output()
+        assert "reset /var, so the node joins again" in output and "kubeadm join is done" in output
+        assert checks.machine(worker.name)["status"]["repair"]["step"] == "Reinstall"
+        on_host(cluster, "read", worker.name, "grep -x precious /host/var/local/volume/data")
+
+        def read():
+            phase = cluster.get("/api/v1/namespaces/default/pods/read")["status"]["phase"]
+            assert phase == "Succeeded", f"the pod that reads the volume is {phase}"
+        eventually("its volume is still there", read, nodes)
+        step("a node with spoiled state was reinstalled, joined again, and kept its volume")
+
+        if len(nodes) > 3:
+            machine = checks.machine(other.name)["metadata"]["name"]
+            now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            cluster.kubectl("patch", "machines.crucible.hyperspike.io", machine, "--subresource=status", "--type=merge",
+                            "-p", json.dumps({"status": {"repair": {"step": "Reinstall", "since": now}}}))
+            other.vm.stop()
+            other.start(network=True)
+            other.installed()
+            eventually("it returns", lambda: checks.renewed(now[:-1]), nodes)
+            eventually("it's Ready", lambda: health(other, "Ready"), nodes)
+            eventually("etcd is healthy everywhere", checks.members, nodes)
+            output = other.vm.output()
+            assert "kept what makes it a control-plane node" in output and "running kubeadm" not in output
+            step("a control-plane node was reinstalled, and is still a member of etcd")
     except AssertionError:
         print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
         raise

@@ -114,12 +114,35 @@ func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 				s.ready(5, false, time.Hour)
 				s.repaired(5, v1alpha1.RepairReboot, 16*time.Minute)
 			},
-			want: map[string]string{"m5": reasonSetAside},
+			want: map[string]string{"m5": reasonReinstalling}, reboots: "n5 into the installer",
 		},
-		"it only helped for an hour": {
+		"a reboot only helped for an hour": {
 			site: newSite(3, 2), change: func(s *site) {
 				s.ready(5, false, down)
 				s.repaired(5, v1alpha1.RepairReboot, time.Hour)
+			},
+			want: map[string]string{"m5": reasonReinstalling}, reboots: "n5 into the installer",
+		},
+		"a reboot didn't help, and it only observes": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.repaired(5, v1alpha1.RepairReboot, 16*time.Minute)
+			}, mode: RepairObserve,
+			want: map[string]string{"m5": reasonWouldReinstall},
+		},
+		"a reboot didn't help, and another is being repaired": {
+			site: newSite(3, 3), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.repaired(5, v1alpha1.RepairReboot, 16*time.Minute)
+				s.ready(6, false, time.Hour)
+				s.repaired(6, v1alpha1.RepairReinstall, time.Minute)
+			},
+			want: map[string]string{"m5": reasonQueued, "m6": reasonReinstalling},
+		},
+		"reinstalling didn't help": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.repaired(5, v1alpha1.RepairReinstall, 16*time.Minute)
 			},
 			want: map[string]string{"m5": reasonSetAside},
 		},
@@ -172,8 +195,12 @@ func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
 					got[v.machine.Name] = v.reason
 				}
 				if v.reboot != nil {
-					reboots = append(reboots, v.reboot.Name)
-					g.Expect(v.repair.Step).To(Equal(v1alpha1.RepairReboot))
+					name := v.reboot.Name
+					if v.repair.Step != v1alpha1.RepairReboot {
+						g.Expect(v.repair.Step).To(Equal(v1alpha1.RepairReinstall))
+						name += " into the installer"
+					}
+					reboots = append(reboots, name)
 				}
 				if v.reason == reasonPaused {
 					g.Expect(v.repair).To(BeNil())
@@ -245,11 +272,25 @@ var _ = Describe("repair", func() {
 		before := strconv.FormatInt(clock.Add(DefaultRepairWait).Unix(), 10)
 		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootBefore, before))
 
+		Expect(down.Annotations).NotTo(HaveKey(v1alpha1.AnnotationRebootTo))
+
 		version := down.ResourceVersion
 		clock = clock.Add(time.Minute)
 		Expect(look()).To(Equal(reasonRebooting))
+		Expect(down.ResourceVersion).To(Equal(version), "no second order")
+
+		// It rebooted, and that didn't help.
+		down.Annotations[v1alpha1.AnnotationBoot] = "boot-2"
+		Expect(k8sClient.Update(ctx, down)).To(Succeed())
+		clock = clock.Add(DefaultRepairWait)
+		Expect(look()).To(Equal(reasonReinstalling))
+		Expect(m.Status.Repair.Step).To(Equal(v1alpha1.RepairReinstall))
+		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, "boot-2"))
+		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootTo, v1alpha1.RebootToInstaller))
+
+		version = down.ResourceVersion
 		clock = clock.Add(DefaultRepairWait)
 		Expect(look()).To(Equal(reasonSetAside))
-		Expect(down.ResourceVersion).To(Equal(version), "no second order")
+		Expect(down.ResourceVersion).To(Equal(version), "no third order")
 	})
 })

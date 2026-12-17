@@ -31,6 +31,8 @@ type dirFile struct {
 	Secrets
 	// Reinstall is a Machine's spec.reinstall.
 	Reinstall string `json:"reinstall,omitempty"`
+	// Reset is like it, and keeps only what's on /var's keep list.
+	Reset string `json:"reset,omitempty"`
 }
 
 // What Made adds to the machine's ID.
@@ -80,13 +82,13 @@ func (d Dir) Accepted(_ context.Context, machine Identity) error {
 	return err
 }
 
-// Reinstall implements Machines.
-func (d Dir) Reinstall(_ context.Context, machine Identity) (string, error) {
+// Orders implements Machines.
+func (d Dir) Orders(_ context.Context, machine Identity) (Orders, error) {
 	has, err := d.read(machine.ID)
 	if err != nil {
-		return "", err
+		return Orders{}, err
 	}
-	return has.Reinstall, nil
+	return Orders{Reinstall: has.Reinstall, Reset: has.Reset}, nil
 }
 
 // Secrets implements Machines.
@@ -172,8 +174,8 @@ func (d Dir) read(machine string) (*dirFile, error) {
 	if s.JoinToken == "" && len(s.VarKey) == 0 {
 		return nil, fmt.Errorf("%s.json has neither joinToken nor varKey", machine)
 	}
-	if !reinstall.MatchString(s.Reinstall) {
-		return nil, fmt.Errorf("%s.json: reinstall isn't up to 64 letters, digits or any of .:_-", machine)
+	if !reinstall.MatchString(s.Reinstall) || !reinstall.MatchString(s.Reset) {
+		return nil, fmt.Errorf("%s.json: reinstall or reset isn't up to 64 letters, digits or any of .:_-", machine)
 	}
 	return &s, nil
 }

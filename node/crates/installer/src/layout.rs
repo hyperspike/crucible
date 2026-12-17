@@ -12,7 +12,7 @@ use gpt::partition::Partition;
 use gpt::partition_types::{OperatingSystem, Type};
 
 use crate::disk::{Holds, is_zero};
-use crate::fat::Volume;
+use crate::fat::{Notes, Volume};
 use crate::release::Release;
 use crate::{Result, verity};
 
@@ -46,10 +46,7 @@ pub struct Contents<'a> {
     pub root: &'a mut dyn Read,
     pub tree: &'a [u8],
     pub kernel: &'a [u8],
-    /// The signed machine config.
-    pub config: &'a [u8],
-    /// The order this install follows, if there was one.
-    pub order: &'a [u8],
+    pub notes: Notes<'a>,
 }
 
 /// The EFI system partition, as a boot entry describes it.
@@ -216,9 +213,8 @@ impl Target {
         };
         let [esp, root, tree, var] = places;
         let block = self.block.as_u64();
-        let boot =
-            Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, contents.config, contents.order)
-                .map_err(|e| format!("the EFI system partition: {e}"))?;
+        let boot = Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, &contents.notes)
+            .map_err(|e| format!("the EFI system partition: {e}"))?;
         if self.existing.is_none() {
             // Only its ends were known to be empty.
             self.put(var, &mut io::repeat(0).take(VAR_HEADER))?;
@@ -336,7 +332,12 @@ mod tests {
         let root = [byte; 4096];
         t.install(
             &release(byte),
-            Contents { root: &mut &root[..], tree: &[byte; 4096], kernel: &[byte; 9000], config, order: b"7" },
+            Contents {
+                root: &mut &root[..],
+                tree: &[byte; 4096],
+                kernel: &[byte; 9000],
+                notes: Notes { config, ..Notes::default() },
+            },
         )
         .unwrap()
     }
@@ -400,7 +401,7 @@ mod tests {
         let (hash, tree) = verity::hash(300, &mut root.as_slice(), &mut io::sink()).unwrap();
         let release = Release { blocks: 300, root: hash, kernel: [0; 32] };
         let contents =
-            Contents { root: &mut root.as_slice(), tree: &tree, kernel: &[1; 9000], config: b"", order: b"" };
+            Contents { root: &mut root.as_slice(), tree: &tree, kernel: &[1; 9000], notes: Notes::default() };
         let installed = image.open(512).install(&release, contents).unwrap();
 
         let mut t = image.open(512);

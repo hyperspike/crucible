@@ -34,7 +34,8 @@ use crucible_config::{Cidr, Interface, Machine, Network};
 use crucible_tpm::Tpm;
 use dhcp::Lease;
 use disk::{Disk, Holds};
-use existing::Node;
+use existing::{Followed, Node};
+use fat::Notes;
 use layout::{Contents, Target};
 use release::Release;
 
@@ -91,6 +92,7 @@ fn run() -> Result<()> {
     }
 
     let asked = ask(&server, &mut tpm, &id, &facts);
+    let (mut followed, mut resets) = (Followed::default(), false);
     if let Some(node) = node {
         let reason = match &asked {
             Ok(site) => node.reason(&site.orders),
@@ -106,9 +108,13 @@ fn run() -> Result<()> {
             return Ok(());
         };
         log(&format!("installing over the node, because {reason}"));
+        followed = node.followed();
+        resets = asked.as_ref().is_ok_and(|site| node.resets(&site.orders));
     }
     let site = asked?;
-    install(&release, &server, &site, &held)
+    let order = followed.and(&site.orders).note();
+    let notes = Notes { config: &site.config, order: order.as_bytes(), reset: if resets { b"1" } else { b"" } };
+    install(&release, &server, &site.machine, notes, &held)
 }
 
 /// What the site says about this machine.
@@ -145,8 +151,7 @@ fn ask(server: &Server, tpm: &mut Tpm, id: &str, facts: &Facts) -> Result<Site> 
     Ok(Site { config, machine, orders })
 }
 
-fn install(release: &Release, server: &Server, site: &Site, held: &Held) -> Result<()> {
-    let machine = &site.machine;
+fn install(release: &Release, server: &Server, machine: &Machine, notes: Notes, held: &Held) -> Result<()> {
     if matches!(held, Held::Wrapped(_)) && machine.boot_key.is_none() {
         return Err(
             "this node needs a key server to open its /var, and the machine config names none in bootKey".into()
@@ -178,13 +183,7 @@ fn install(release: &Release, server: &Server, site: &Site, held: &Held) -> Resu
         disk.serial,
         if target.has_var()? { ", keeping its /var" } else { "" }
     ));
-    let contents = Contents {
-        root: &mut BufReader::new(File::open(ROOT)?),
-        tree: &tree,
-        kernel: &kernel,
-        config: &site.config,
-        order: site.orders.reinstall.as_deref().unwrap_or_default().as_bytes(),
-    };
+    let contents = Contents { root: &mut BufReader::new(File::open(ROOT)?), tree: &tree, kernel: &kernel, notes };
     let esp = target.install(release, contents)?;
     boot::set(&esp)?;
     log("installed");

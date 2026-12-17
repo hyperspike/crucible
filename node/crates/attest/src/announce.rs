@@ -59,6 +59,8 @@ struct Announcement {
 pub struct Orders {
     /// Write the OS again, once for each value.
     pub reinstall: Option<String>,
+    /// Write the OS again, once for each value, and then reset /var.
+    pub reset: Option<String>,
     /// Write the OS again because it's damaged.
     pub repair: bool,
 }
@@ -137,8 +139,9 @@ mod tests {
             });
             Announced { transcript, answer: answer.to_string().into_bytes() }.orders(&public)
         };
-        let both = r#"{"reinstall":"1","repair":true}"#;
-        assert_eq!(orders(1, [3; 32], both).unwrap(), Orders { reinstall: Some("1".into()), repair: true });
+        let both = r#"{"reinstall":"1","reset":"2","repair":true}"#;
+        let expected = Orders { reinstall: Some("1".into()), reset: Some("2".into()), repair: true };
+        assert_eq!(orders(1, [3; 32], both).unwrap(), expected);
         assert_eq!(orders(1, [3; 32], "{}").unwrap(), Orders::default());
         assert!(orders(2, [3; 32], both).is_err(), "another server's");
         assert!(orders(1, [4; 32], both).is_err(), "another exchange's");

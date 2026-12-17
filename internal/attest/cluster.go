@@ -74,13 +74,17 @@ func (c Cluster) Accepted(ctx context.Context, id Identity) error {
 	return err
 }
 
-// Reinstall implements Machines.
-func (c Cluster) Reinstall(ctx context.Context, id Identity) (string, error) {
+// Orders implements Machines.
+func (c Cluster) Orders(ctx context.Context, id Identity) (Orders, error) {
 	m, err := c.accepted(ctx, id)
 	if err != nil {
-		return "", err
+		return Orders{}, err
 	}
-	return m.Spec.Reinstall, nil
+	orders := Orders{Reinstall: m.Spec.Reinstall}
+	if r := m.Status.Repair; r != nil && r.Step == v1alpha1.RepairReinstall {
+		orders.Reset = r.Since.UTC().Format(time.RFC3339)
+	}
+	return orders, nil
 }
 
 func (c Cluster) accepted(ctx context.Context, id Identity) (*v1alpha1.Machine, error) {

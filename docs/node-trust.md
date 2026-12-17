@@ -29,19 +29,24 @@ network](#a-key-from-the-network) is for sites that need more.
 ## What's on /var
 
 `/var` persists through reboots, kexec, upgrades and, by default, reinstalls.
-Not everything on it is worth keeping:
+Not everything on it is worth keeping, and a repair [resets](#by-the-cluster) it:
 
 | On `/var` | Kept when the node is reset |
 | --- | --- |
 | The machine config, and the machine ID | Yes |
 | etcd, on control-plane nodes | Yes |
-| Local volumes, and `/var/lib/rook` | Yes |
+| `/var/local`, which is for local volumes and other data of the site's own, and `/var/lib/rook` | Yes |
 | Kubernetes certificates and kubeconfigs | On control-plane nodes; a worker joins again |
-| Static pod manifests | No: written again from the machine config |
-| Images, containers, kubelet's state, CNI plugins and state | No |
+| Static pod manifests, and kubelet's config | On control-plane nodes |
+| Images, containers, logs, pods' volumes, CNI plugins and state | No |
 
 A **reset** deletes everything that isn't on the keep list, rather than a
 list of things to delete, so something nobody thought of doesn't survive it.
+That goes for a `hostPath` volume anywhere else on `/var` too.
+
+A control-plane node keeps what kubeadm wrote, because it can't join again while
+etcd still has it for a member. If that's what is broken, a reset doesn't help,
+and the node is set aside.
 
 ### Encryption
 
@@ -311,8 +316,9 @@ doesn't try to tell them apart:
 
 ### By the cluster
 
-The reboot, setting aside, and the [limits](#what-keeps-repair-from-doing-harm)
-are built. Until reinstalling is, a node that a reboot doesn't help is set aside.
+All but wiping is built, and so are the
+[limits](#what-keeps-repair-from-doing-harm). Until wiping is, a node that
+reinstalling doesn't help is set aside.
 [How to use it](resources.md#repair).
 
 crucible-operator takes a broken node up these steps. After each it waits 15
@@ -345,12 +351,17 @@ Nothing on a node listens for them:
   boot this is, and the operator puts the order to reboot beside it. An order
   names the boot it's for and runs out after 15 minutes by the API server's
   clock. So it's followed once, and not by a node whose cable was cut until
-  later. It's on the `Node` and not the `Machine` because a node can't read
-  another's `Node`, with no permissions to keep up.
+  later. For a reinstall, it also says to start the installer. It's on the
+  `Node` and not the `Machine` because a node can't read another's `Node`, with
+  no permissions to keep up.
 - **The installer** asks the site's server, which
   [signs its answer](node-attestation.md#announcing-a-machine). It knows the
   server's key from the machine config, which it fetches and checks against the
-  site that its TPM remembers.
+  site that its TPM remembers. Built. The server has the node reinstalled while
+  the last repair in the `Machine`'s status is a reinstall, and once for each. The
+  installer leaves a note for the node, which resets `/var` at its next boot,
+  before it reads anything on it. Whoever could forge that note could erase the
+  disk.
 - **A node that does neither** needs its power cut. With a BMC, the operator does
   that over Redfish, and sets a one-time network boot for step 2.
 

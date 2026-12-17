@@ -46,6 +46,9 @@ type Facts struct {
 type Orders struct {
 	// Reinstall writes the OS again, once for each value.
 	Reinstall string `json:"reinstall,omitempty"`
+	// Reset does so too, once for each value, and then deletes all of /var that
+	// isn't on its keep list.
+	Reset string `json:"reset,omitempty"`
 	// Repair writes the OS again because it's damaged.
 	Repair bool `json:"repair,omitempty"`
 }
@@ -141,18 +144,18 @@ func (s *Server) announce(ctx context.Context, body []byte) (string, []byte, err
 }
 
 func (s *Server) orders(ctx context.Context, session *session, finish []byte, facts Facts) ([]byte, error) {
-	var orders Orders
-	reinstall, err := s.machines.Reinstall(ctx, session.machine)
+	orders, err := s.machines.Orders(ctx, session.machine)
 	switch {
 	case errors.Is(err, ErrNotAccepted):
+		orders = Orders{}
 	case err != nil:
 		return nil, err
 	default:
-		orders = Orders{Reinstall: reinstall, Repair: facts.Damaged}
+		orders.Repair = facts.Damaged
 	}
 	if orders != (Orders{}) {
 		s.log.Info("a machine has orders", "machine", session.machine.ID,
-			"reinstall", orders.Reinstall, "repair", orders.Repair)
+			"reinstall", orders.Reinstall, "reset", orders.Reset, "repair", orders.Repair)
 	}
 	plain, err := json.Marshal(orders)
 	if err != nil {
