@@ -496,9 +496,8 @@ every node may.
 **Why not gossip.** Nodes could tell each other which control-plane nodes there
 are. They'd still need some addresses to start from, and it adds a port, a
 shared key and a second opinion of who's in the cluster. It would help only if
-every address a node knows were replaced while it was off. It may be worth it
-for [repair](node-trust.md#repair): nodes that can see each other while the API
-server can't see one of them could tell a dead node from a cut cable.
+every address a node knows were replaced while it was off. [Repair
+doesn't need it](node-trust.md#why-not-gossip) either.
 
 There's no kube-vip. It would be one more image that holds the cluster's
 credentials.

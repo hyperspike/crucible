@@ -267,47 +267,146 @@ Ordinary upgrades revoke nothing, because the old slot is the way back.
 
 ## Repair
 
+Status: proposal. The second item of
+[#53](https://github.com/hyperspike/crucible/issues/53).
+
+A broken node should come back without a person. A repair that goes wrong can do
+more harm than the fault, so the design starts from what must not happen: **a
+network fault must never wipe a node.**
+
+From outside, a dead node and one with a cut cable look the same. So the cluster
+doesn't try to tell them apart:
+
+- **The cluster can only cut a node's power on its own.** That loses nothing
+  that's on the disk.
+- **Everything else, the node has to fetch.** To be reinstalled or wiped, a
+  machine boots the installer, reaches the site's server over the node network,
+  and asks what to do. One with a cut cable can't ask, so nothing happens to it.
+- **The node's signed config has the last word on wiping.** The installer
+  refuses to wipe unless the site signed that this machine may be. So someone who
+  takes over the cluster can't wipe the machines that matter.
+
 ### On the node
 
-- **`crucible-init` restarts** a service that exits, as it does today.
-- **The hardware watchdog** resets a node that hangs. `crucible-init` feeds
-  it only while it can run its own loop and the agent answers. It must
-  **not** depend on reaching the API server, or a control-plane outage would
-  reboot every node. It keeps running through a kexec, so a kernel that hangs
-  on the way up is reset into the slot that last worked.
-- **A node never reinstalls or wipes itself.** It can't tell its own fault
-  from the network's. Alone, it keeps its pods running and keeps trying.
+- **`crucible-init` restarts** a service that exits, as it does today, and an
+  agent that stops answering.
+- **The hardware watchdog** resets a node that hangs. `crucible-init` feeds it
+  as long as its own loop runs, a small write to `/var` finishes within two
+  minutes, and a process it kills does end. It does **not** depend on kubelet,
+  the API server or the network, or an outage would reboot every node.
+- **Three failed boots in a row** start the installer, once. A damaged root
+  panics the kernel wherever it's read, so the node can only count: the first
+  stage of `crucible-init` adds one, and the agent clears it when it starts. The
+  installer asks for orders. If there are none, or no server answers, it boots
+  the disk again.
+- **A node never decides to reinstall or wipe itself.** Alone, it keeps its pods
+  running and keeps trying.
+
+Today the installer reinstalls whatever machine boots it. It has to ask first
+for any of this to be safe.
 
 ### By the cluster
 
-crucible-operator takes a broken node up this ladder, one rung at a time,
-and waits for it to become Ready after each:
+crucible-operator takes a broken node up these steps. After each it waits 15
+minutes for the node to be Ready.
 
-| Step | Does | Keeps |
-| --- | --- | --- |
-| 1. Reboot | A full reboot through the agent, or the BMC if it doesn't answer | All of `/var` |
-| 2. Reset | Deletes what isn't on the keep list, and joins again | The keep list |
-| 3. Reinstall | Writes the OS again from the network | The keep list |
-| 4. Replace | Wipes `/var` and starts over | Nothing |
-| 5. Set aside | Powers the machine off, marks it Failed and alerts | |
+| Step | When | Does | Keeps |
+| --- | --- | --- | --- |
+| 1. Reboot | Not Ready for 5 minutes | A full reboot, through the agent or the BMC | All of `/var` |
+| 2. Reinstall | The reboot didn't help | Writes the OS again, deletes what isn't on the [keep list](#whats-on-var), and a worker joins again | The keep list |
+| 3. Wipe | That didn't help, and the signed config allows it | Makes a new `/var` | Nothing |
+| 4. Set aside | Nothing helped, or nothing more is allowed | Stops trying, and alerts | Everything |
 
-- **Step 4 needs permission.** A pool says whether its nodes may be wiped
-  automatically (`wipeData: Never` by default). A purely stateless pool can
-  allow it. Control-plane nodes never can.
-- **Control-plane nodes** are repaired only while etcd has quorum without
-  them.
+- **Reset and reinstall used to be two steps.** Both need a reboot and a new
+  join, so a reset alone saves only the minute it takes to write the OS.
+- **Wiping is off unless the signed config says `"wipe": true`.** That's for
+  workers that keep nothing.
+- **Control-plane nodes** are repaired only while etcd has a majority without
+  them, and never wiped without a person, at least until
+  [backups](https://github.com/hyperspike/crucible/issues/53) work. To replace
+  one, a person says so on its `Machine`. The operator then removes the old
+  `Node` and etcd member, and the new one joins.
+
+### How a node gets its orders
+
+The operator writes the step it wants on the `Machine`. Nothing on a node
+listens for it:
+
+- **A running node's agent** reads its own `Machine` through its
+  [API server proxy](self-managed.md#more-control-plane-nodes), with kubelet's
+  certificate. It reboots, or boots the installer. A node may read no other
+  `Machine`.
+- **The installer** asks the site's server, which signs its answer. It knows
+  the server's key from the node's signed config, and there's a copy of that
+  it can read before `/var` is open.
+- **A node that does neither** needs its power cut. With a BMC, the operator does
+  that over Redfish, and sets a one-time network boot for step 2.
+
+**Without a BMC** the operator can't help a node that's off or out of reach. The
+watchdog still resets one that hangs, and the operator sets aside one that stays
+away. So a BMC is worth having, but isn't required.
+
+The agent's gRPC API was meant for this. Repair doesn't need it, which saves a
+port, a server and a certificate authority for now.
 
 ### What keeps repair from doing harm
 
-- **A limit.** One node at a time by default. If more than a third of a
-  pool's nodes look broken at once, the operator does nothing but alert: the
-  cause is more likely the network than the nodes.
-- **A memory.** Attempts are counted on the `Machine`, so a flapping node
-  moves up the ladder and ends up set aside, not rebooted for ever.
-- **Fencing.** Pods with volumes move to another node only once the BMC
-  confirms the old one is off. Stateless pods don't wait for that.
-- **Two signals.** A node counts as broken when Kubernetes and the agent's
-  own API both say so, not on a late heartbeat alone.
+- **One node at a time.** If two or more are broken at once, and they're more
+  than a third of the cluster, the operator does nothing but alert: the cause is
+  more likely the network or the power. A cluster of four or five nodes stops at
+  two.
+- **Patience.** It does nothing for the first 10 minutes after it starts or the
+  API server comes back, so a power cut at the site isn't taken for broken
+  nodes.
+- **A memory.** Attempts are kept on the `Machine` until the node has been Ready
+  for a day. A flapping node moves up the steps and is set aside, not rebooted
+  for ever.
+- **People come first.** A `Machine` can be paused for maintenance.
+- **A trial run.** `Observe` only reports what it would do, and is where a new
+  site starts. `Automatic` is for when it has been right for a while.
+- **Fencing.** Pods with volumes move to another node only once the BMC says the
+  old one is off. Pods without don't wait. This matters from Rook on.
+
+### What an attacker could do with it
+
+| Who | Could | Couldn't |
+| --- | --- | --- |
+| Someone who can write `Machine`s | Reboot and reinstall every node at once. The limits are the operator's, and this goes around it | Wipe a machine whose signed config doesn't allow it, or change its OS or config |
+| Someone on the node network | Keep nodes from being repaired | Give orders: answers are signed |
+| Someone with a BMC's password | Turn that machine off, or boot something else on it | Open its `/var` from another OS, if the firmware only trusts the site's key |
+
+BMC passwords are kept in the cluster that the machines belong to, and no other.
+Few BMCs have a certificate that can be checked, so the operator remembers the
+one it saw first.
+
+### Why not gossip
+
+Nodes could tell each other whom they can see, and so tell a dead node from one
+that only the API server can't reach. But no step depends on the difference:
+
+- Cutting the power of a node that the cluster can't reach costs only the pods
+  on it, and the cluster has already started those elsewhere.
+- Deleting data takes a node that asks.
+- Moving a volume takes proof that the old node is off, and its neighbours can't
+  give that.
+
+It would save a needless reboot now and then, for another protocol and another
+key on every node.
+
+### Building it
+
+Each is a pull request with a VM test:
+
+1. **The watchdog, and the installer asking first.** A frozen node and one with a
+   damaged root come back alone.
+2. **Reboots, the limits, and `Observe`.** A node whose kubelet is broken is
+   rebooted. With two broken, or the network cut, none is.
+3. **Reinstalling by order.** A node with corrupted state comes back with its
+   keep list, and so does one whose install was cut off.
+4. **Power over Redfish,** with an emulated BMC. A node that's off comes back.
+   IPMI follows only if a machine needs it.
+5. **Wiping.** A worker that allows it is wiped. One that doesn't, and a
+   control-plane node, are set aside.
 
 ### After a power cut
 
