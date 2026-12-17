@@ -11,7 +11,8 @@ make node-image   # dist/node: the signed kernel, root and hash tree
 make node-test    # boot them in a UEFI VM with Secure Boot on
 make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts and CoreDNS
 make node-test-install  # install a blank VM over the network
-make node-test-cluster  # make a cluster of three VMs, and reboot it
+make node-test-cluster  # make a cluster of four VMs, reboot it and break it
+make node-test-cluster CLUSTER_TESTS=repairs  # only a part: outages, repairs or powers
 ```
 
 They need only Docker, except that rendering the add-ons also needs Go and

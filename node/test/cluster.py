@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Makes a cluster of four blank VMs, and checks that it survives a reboot and
-the loss of any one of its three control-plane nodes.
+the loss of any one of its three control-plane nodes, and that broken nodes are
+repaired.
 
-    cluster.py <image dir> <key dir>
+    cluster.py <image dir> <key dir> [outages] [repairs] [powers]
+
+Without a part it runs all three, one after the other, on one cluster.
 
 Runs in the tools container (`make node-test-cluster`). Each VM has a NIC on
 the node network, 10.10.0.0/24, which reaches the internet through the
@@ -318,6 +321,74 @@ def forget(cluster, nodes, *names):
         "delete", "pod", "-n", "default", "--force", "--grace-period=0", "--ignore-not-found", *names), nodes)
 
 
+def outages(program, cluster, checks, nodes, step):
+    """Both networks work, and the cluster survives a reboot of every node at once
+    and the loss of any one control-plane node."""
+    uids = eventually("nodes are Ready", checks.nodes, nodes)
+    eventually("Cilium's iptables rules apply", checks.iptables, nodes)
+    step("the kernel takes Cilium's iptables rules")
+    ca = eventually("Hubble has its certificates", checks.certificates, nodes)
+    step("Hubble serves certificates this cluster made")
+
+    eventually("the API server's address is announced", checks.address, nodes)
+    step("the router sends the API server's address to every control-plane node")
+
+    storage = (Path(__file__).parent / "storage.yaml").read_text()
+    eventually("apply storage.yaml", lambda: cluster.apply(storage), nodes)
+    eventually("pods reach each other", checks.network, nodes)
+    step("pods reach each other over Cilium and over macvlan")
+    eventually("the storage network is isolated", checks.isolated, nodes)
+    step("a pod in another namespace can't join the storage network")
+
+    # All at once, so nothing on any node finds its CNI already there.
+    for n in nodes:
+        n.vm.ctrl_alt_delete()
+    for n in nodes:
+        n.vm.wait_down()
+    step("every node shut down cleanly")
+    rebooted = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    for n in nodes:
+        n.start()
+    eventually("leases are renewed", lambda: checks.renewed(rebooted), nodes)
+    assert eventually("nodes return", checks.nodes, nodes) == uids, "the nodes registered anew"
+    eventually("kube-system returns", checks.system, nodes)
+    for n in nodes:
+        n.vm.wait(r"crucible-agent: node is up", timeout=MINUTES)
+        assert "running kubeadm" not in n.vm.output(), f"{n.name} ran kubeadm again"
+    eventually("pods reach each other again", checks.network, nodes)
+    assert eventually("Hubble returns", checks.certificates, nodes) == ca, "Cilium's CA was made anew"
+    step("the cluster came back after every node rebooted at once, with both networks")
+
+    for lost in nodes[:len(CONTROL_PLANES)]:
+        eventually("etcd is healthy everywhere", checks.members, nodes)
+        rest = [n for n in nodes if n is not lost]
+        cluster.ask(rest[0].name)
+        lost.vm.stop()  # as a power cut would
+        off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        eventually("the API server takes writes", lambda n=lost: checks.write(n.name), rest)
+        eventually("the address leads to the other control-plane nodes",
+                   lambda up=[n for n in CONTROL_PLANES if n != lost.name]: checks.address(up), rest)
+        # Each kubelet only knows its own node's proxy.
+        eventually("the other nodes still report",
+                   lambda since=off, up=[n.name for n in rest]: checks.renewed(since, up), rest)
+        step(f"the API server, its address and the other nodes work without {lost.name}")
+        if lost is nodes[0]:
+            # The only one in its config.
+            worker = nodes[-1]
+            worker.vm.stop()
+            off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+            worker.start()
+            eventually("the worker returns", lambda since=off: checks.renewed(since, [worker.name]), rest)
+            step("a node starts without the one API server it was told of")
+        back = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+        lost.start()
+        eventually(f"{lost.name} returns", lambda since=back: checks.renewed(since), nodes)
+        cluster.ask(lost.name)
+        eventually(f"{lost.name} has what it missed", lambda n=lost: checks.written(n.name), nodes)
+        eventually("the address leads to it again", checks.address, nodes)
+    step("each came back with what was written meanwhile")
+
+
 def repairs(program, cluster, checks, nodes, step):
     """A node with a broken kubelet is rebooted, but not while too many are
     broken, or if the operator only observes. If that doesn't help for long, it's
@@ -466,6 +537,7 @@ def powers(program, cluster, checks, nodes, step):
             assert "repair" not in checks.machine(worker.name)["status"], "it still has a repair"
         eventually("the last repair is forgotten", forgotten, nodes)
         patch({"paused": None})
+        eventually("the operator knows its node", lambda: condition("Healthy", "Ready"), nodes)
 
         controller.cut()
         bmc.wait_for(controller, ["On"], MINUTES)
@@ -487,6 +559,10 @@ def powers(program, cluster, checks, nodes, step):
     finally:
         operator.stop()
         controller.stop()
+
+
+# What to do to the cluster once it's made. None needs another.
+PARTS = {"outages": outages, "repairs": repairs, "powers": powers}
 
 
 class Checks:
@@ -644,6 +720,9 @@ def describe(cluster):
 
 def main():
     image, keys = Path(sys.argv[1]), Path(sys.argv[2])
+    parts = sys.argv[3:] or list(PARTS)
+    if unknown := set(parts) - PARTS.keys():
+        sys.exit(f"no such part: {', '.join(sorted(unknown))}; there are {', '.join(PARTS)}")
     with tempfile.TemporaryDirectory() as tmp:
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
@@ -710,74 +789,12 @@ def main():
             for addon in sorted((image / "addons").glob("*.yaml")):
                 manifest = re.sub(r"\$\{(CRUCIBLE_\w+)\}", lambda m: ADDONS[m[1]], addon.read_text())
                 eventually(f"apply {addon.name}", lambda m=manifest: cluster.apply(m), nodes)
-            uids = eventually("nodes are Ready", checks.nodes, nodes)
+            eventually("nodes are Ready", checks.nodes, nodes)
             eventually("kube-system is ready", checks.system, nodes)
             step("the add-ons run and every node is Ready")
-            eventually("Cilium's iptables rules apply", checks.iptables, nodes)
-            step("the kernel takes Cilium's iptables rules")
-            ca = eventually("Hubble has its certificates", checks.certificates, nodes)
-            step("Hubble serves certificates this cluster made")
 
-            eventually("the API server's address is announced", checks.address, nodes)
-            step("the router sends the API server's address to every control-plane node")
-
-            storage = (Path(__file__).parent / "storage.yaml").read_text()
-            eventually("apply storage.yaml", lambda: cluster.apply(storage), nodes)
-            eventually("pods reach each other", checks.network, nodes)
-            step("pods reach each other over Cilium and over macvlan")
-            eventually("the storage network is isolated", checks.isolated, nodes)
-            step("a pod in another namespace can't join the storage network")
-
-            # All at once, so nothing on any node finds its CNI already there.
-            for n in nodes:
-                n.vm.ctrl_alt_delete()
-            for n in nodes:
-                n.vm.wait_down()
-            step("every node shut down cleanly")
-            rebooted = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-            for n in nodes:
-                n.start()
-            eventually("leases are renewed", lambda: checks.renewed(rebooted), nodes)
-            assert eventually("nodes return", checks.nodes, nodes) == uids, "the nodes registered anew"
-            eventually("kube-system returns", checks.system, nodes)
-            for n in nodes:
-                n.vm.wait(r"crucible-agent: node is up", timeout=MINUTES)
-                assert "running kubeadm" not in n.vm.output(), f"{n.name} ran kubeadm again"
-            eventually("pods reach each other again", checks.network, nodes)
-            assert eventually("Hubble returns", checks.certificates, nodes) == ca, "Cilium's CA was made anew"
-            step("the cluster came back after every node rebooted at once, with both networks")
-
-            for lost in nodes[:len(CONTROL_PLANES)]:
-                eventually("etcd is healthy everywhere", checks.members, nodes)
-                rest = [n for n in nodes if n is not lost]
-                cluster.ask(rest[0].name)
-                lost.vm.stop()  # as a power cut would
-                off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-                eventually("the API server takes writes", lambda n=lost: checks.write(n.name), rest)
-                eventually("the address leads to the other control-plane nodes",
-                           lambda up=[n for n in CONTROL_PLANES if n != lost.name]: checks.address(up), rest)
-                # Each kubelet only knows its own node's proxy.
-                eventually("the other nodes still report",
-                           lambda since=off, up=[n.name for n in rest]: checks.renewed(since, up), rest)
-                step(f"the API server, its address and the other nodes work without {lost.name}")
-                if lost is cp1:
-                    # The only one in its config.
-                    worker = nodes[-1]
-                    worker.vm.stop()
-                    off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-                    worker.start()
-                    eventually("the worker returns", lambda since=off: checks.renewed(since, [worker.name]), rest)
-                    step("a node starts without the one API server it was told of")
-                back = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
-                lost.start()
-                eventually(f"{lost.name} returns", lambda since=back: checks.renewed(since), nodes)
-                cluster.ask(lost.name)
-                eventually(f"{lost.name} has what it missed", lambda n=lost: checks.written(n.name), nodes)
-                eventually("the address leads to it again", checks.address, nodes)
-            step("each came back with what was written meanwhile")
-
-            repairs(image / "manager", cluster, checks, nodes, step)
-            powers(image / "manager", cluster, checks, nodes, step)
+            for part in parts:
+                PARTS[part](image / "manager", cluster, checks, nodes, step)
         except AssertionError as e:
             print(f"FAIL: {e}")
             describe(cluster)

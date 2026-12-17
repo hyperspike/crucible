@@ -1,0 +1,47 @@
+name: gosec
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions: {}
+
+# A newer commit makes a pull request's older runs pointless.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  gosec:
+    permissions:
+      contents: read
+    name: gosec
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone the code
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
+        with:
+          go-version-file: go.mod
+          # With this file in the key, the cache is this workflow's own: the
+          # others' don't have what it compiles.
+          cache-dependency-path: |
+            go.mod
+            .github/workflows/gosec.yml
+
+      # It's compiled with our plugins, which takes a minute.
+      - name: Keep golangci-lint and its results between runs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            bin/golangci-lint-custom-*
+            ~/.cache/golangci-lint
+          key: gosec-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', '.custom-gcl.yml', '.golangci.yml') }}
+
+      - name: Run gosec
+        run: make gosec

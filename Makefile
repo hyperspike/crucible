@@ -108,15 +108,15 @@ cleanup-test-e2e: ## Tear down the Kind cluster used for e2e tests
 	@$(KIND) delete cluster --name $(KIND_CLUSTER)
 
 .PHONY: lint
-lint: golangci-lint ## Run golangci-lint linter
-	"$(GOLANGCI_LINT)" run
+lint: golangci-lint ## Run golangci-lint linter, without gosec
+	"$(GOLANGCI_LINT)" run --disable gosec
 
 .PHONY: lint-fix
 lint-fix: golangci-lint ## Run golangci-lint linter and perform fixes
 	"$(GOLANGCI_LINT)" run --fix
 
 .PHONY: gosec
-gosec: golangci-lint ## Run only gosec, the security linter, which lint runs too.
+gosec: golangci-lint ## Run gosec, the security linter, in golangci-lint.
 	"$(GOLANGCI_LINT)" run --enable-only gosec
 
 .PHONY: lint-config
@@ -182,12 +182,15 @@ node-test-install: node-image ## Install a blank VM over the network and boot it
 node-addons: kustomize ## Render Cilium, Multus, Whereabouts and CoreDNS for nodes into dist/node/addons (needs helm and network access).
 	BAREMETAL=1 OUT="$(NODE_IMAGE)/addons" KUSTOMIZE=$(KUSTOMIZE) ./hack/seed-manifests.sh
 
+# What to do to the cluster: CI runs each in a job of its own.
+CLUSTER_TESTS ?= outages repairs powers
+
 .PHONY: node-test-cluster
 node-test-cluster: node-image node-addons ## Make a Kubernetes cluster of four blank VMs, about 9 GB of memory (slow without KVM; needs the internet).
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/manager" ./cmd
 	cat config/crd/bases/*.yaml >"$(NODE_IMAGE)/crds.yaml"
-	$(NODE_TOOLS) python3 /node/test/cluster.py /image /keys
+	$(NODE_TOOLS) python3 /node/test/cluster.py /image /keys $(CLUSTER_TESTS)
 
 ##@ Build
 

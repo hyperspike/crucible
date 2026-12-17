@@ -71,7 +71,7 @@ res, err := bootstrap.Hub(ctx, manifests, "hub", bootstrap.Options{})
 
 ```sh
 make test            # unit and integration tests (test-unit, test-integration)
-make lint            # golangci-lint, with gosec
+make lint gosec      # golangci-lint, and the security linter in it
 make docs-diagrams   # needs the draw.io desktop app
 ```
 

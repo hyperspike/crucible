@@ -106,13 +106,13 @@ make helm-chart      # regenerate the Helm chart in dist/chart (needs kubebuilde
 make test            # both of the next two
 make test-unit       # unit tests, the controllers' against envtest
 make test-integration   # test/integration: a whole seed between two envtest API servers
-make lint            # golangci-lint, with gosec
-make gosec           # only gosec
+make lint            # golangci-lint, without gosec
+make gosec           # gosec, the security linter, in golangci-lint
 make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
 make node-test       # build the node image and boot it in a VM (needs Docker)
 make node-test-install  # install a blank VM over the network (needs Docker)
 make node-addons     # dist/node/addons: the add-ons of self-managed nodes (needs helm, network)
-make node-test-cluster   # make a cluster of three node VMs and reboot it (slow without KVM)
+make node-test-cluster   # make a cluster of four node VMs and break it; CLUSTER_TESTS picks parts (slow without KVM)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```

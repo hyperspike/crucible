@@ -1,4 +1,4 @@
-name: Tests
+name: Unit Tests
 
 on:
   push:
@@ -16,7 +16,7 @@ jobs:
   test:
     permissions:
       contents: read
-    name: Run on Ubuntu
+    name: Unit tests
     runs-on: ubuntu-latest
     steps:
       - name: Clone the code
@@ -38,8 +38,3 @@ jobs:
         run: |
           go mod tidy
           make test-unit
-
-      # Also when the unit tests fail, to see everything that's broken at once.
-      - name: Integration tests
-        if: ${{ !cancelled() }}
-        run: make test-integration
