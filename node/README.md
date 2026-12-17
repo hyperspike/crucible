@@ -39,6 +39,7 @@ kernel; after that a change to the Rust code only relinks it.
 - `crates/dm` — creates device-mapper devices, for the root and `/var`.
 - `crates/installer` — `crucible-installer`, which installs a node from the
   network (see [Installing](#installing)).
+- `crates/efi` — the firmware's variables and boot entries.
 - `crates/config`, `crates/net` — the machine config, and what applies its
   network part. The agent and the installer share them.
 - `crates/init-api` — the protocol of the socket between them.
@@ -69,9 +70,10 @@ kernel; after that a change to the Rust code only relinks it.
   ignores an initramfs handed over with it. The crate is PID 1 of a test
   kernel, and never in the image.
 - `test/install.py` — checks that a machine nobody knows announces itself, that
-  a blank machine becomes a node over the network, that a reinstall keeps
-  `/var` and takes a newer config, and that an altered root, another site's
-  config or a planted one changes nothing.
+  a blank machine becomes a node over the network, that a reinstall by order
+  keeps `/var` and takes a newer config, that a node with a damaged root is
+  repaired after three failed boots, and that without an order, or with an
+  altered root, another site's config or a planted one, nothing changes.
 - `test/cluster.py` — checks that four blank VMs become a cluster, the last three
   through its own `Machine`s, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
@@ -276,8 +278,8 @@ that isn't one of those nodes. In the machine config:
   refuses a config if none of its servers has the key. One that lost its keys
   needs a new server key too, so that the nodes see it as new.
 - **A reinstall** has to name a server that has the node's key. The installer
-  can't check that. If it names none, the node waits; install it again with a
-  higher serial and a server that does.
+  can't check that. If it names none, the node waits; [order](#reinstalling)
+  another reinstall, with a higher serial and a server that does.
 
 ### A new TPM for the same node
 
@@ -345,14 +347,53 @@ or nothing. It refuses a machine config the node would refuse. Only then does it
 
 - **An empty disk** gets the node, if it's the only one that matches. If two
   do, the installer refuses.
-- **A disk with a node on it** is reinstalled, and `/var` is kept. The node
-  checks the machine config again before it replaces the one it has.
+- **A disk with this machine's node on it** is only written to if the site
+  [orders it](#reinstalling).
+- **A disk with another machine's node,** or one that never started, is
+  installed over, and `/var` is kept if there is one. This machine's TPM
+  couldn't have opened it.
 - **Any other disk** is never written to, whatever `installDisk` says. Wipe it
   first to use it.
 
 If it fails, it says why on the console, reboots and tries again.
 
 A machine whose TPM has the key of a `/var` that isn't there is refused.
+
+### Reinstalling
+
+A machine that has a node on it can boot the installer without harm. The
+installer asks the boot server what to do, and unless there's an order, it
+changes nothing and boots the node again. To reinstall a machine:
+
+```sh
+kubectl patch machine <ID> --type merge -p '{"spec":{"reinstall":"2026-12-17"}}'
+```
+
+Then boot it from the network. With `--secrets`, put `"reinstall"` in
+`<machine ID>.json` instead. Each value is good for one reinstall, so use a new
+one the next time. `/var` is kept, and the node takes the machine config that
+the server has now, after checking it again.
+
+The installer also reads the whole kernel and root on the disk. If they're
+damaged, the server has an accepted machine's OS written again without anyone
+ordering it. That loses nothing: the node couldn't start, and `/var` is kept.
+
+- **Only the `secrets` server in the machine config can order it.** It signs its
+  answer, and the installer takes its key from the signed config. A config
+  without a `secrets` server leaves the node as it is, whatever happens to it.
+- **No answer means no change.** The node starts again from its disk.
+
+### After failed boots
+
+A node whose root is damaged panics before it can tell anyone. So
+`crucible-init` counts each boot in a firmware variable, and clears the count
+once the node has run for five minutes or is shut down in order. After three
+failed boots in a row it starts the installer, once, which then asks as above.
+If the server can't be reached, the firmware boots the disk again.
+
+For this the installer keeps the way it was started as a boot entry of its own,
+`crucible installer`. If it wasn't started from the network, there's no such
+entry, and the node just keeps trying its disk.
 
 **Keep secrets out of the configs.** They are signed but not encrypted, and
 anyone who knows a machine's ID can fetch its config. Let nodes

@@ -295,16 +295,19 @@ doesn't try to tell them apart:
   answers a small read within two minutes, and a process it kills does end. It
   does **not** depend on kubelet, the API server or the network, or an outage
   would reboot every node.
-- **Three failed boots in a row** start the installer, once. A damaged root
-  panics the kernel wherever it's read, so the node can only count: the first
-  stage of `crucible-init` adds one, and the agent clears it when it starts. The
-  installer asks for orders. If there are none, or no server answers, it boots
-  the disk again.
+- **[Three failed boots in a row](../node/README.md#after-failed-boots)** start
+  the installer, once. Built. A damaged root panics the kernel wherever it's
+  read, so the node can only count: the first stage of `crucible-init` adds one,
+  and the second clears it after five minutes, or when the node is shut down in
+  order. Clearing it as soon as something starts would miss a root that's damaged
+  further on. A node that waits for a key server has started too.
+- **[The installer asks](../node/README.md#reinstalling)** before it touches a
+  machine that has a node. Built. If there are no orders, or no server answers,
+  it boots the disk again.
 - **A node never decides to reinstall or wipe itself.** Alone, it keeps its pods
-  running and keeps trying.
-
-Today the installer reinstalls whatever machine boots it. It has to ask first
-for any of this to be safe.
+  running and keeps trying. If the installer finds its OS damaged, it says so,
+  and the server has an accepted machine's OS written again, with all of `/var`
+  kept.
 
 ### By the cluster
 
@@ -337,9 +340,10 @@ listens for it:
   [API server proxy](self-managed.md#more-control-plane-nodes), with kubelet's
   certificate. It reboots, or boots the installer. A node may read no other
   `Machine`.
-- **The installer** asks the site's server, which signs its answer. It knows
-  the server's key from the node's signed config, and there's a copy of that
-  it can read before `/var` is open.
+- **The installer** asks the site's server, which
+  [signs its answer](node-attestation.md#announcing-a-machine). It knows the
+  server's key from the machine config, which it fetches and checks against the
+  site that its TPM remembers.
 - **A node that does neither** needs its power cut. With a BMC, the operator does
   that over Redfish, and sets a one-time network boot for step 2.
 

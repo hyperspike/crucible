@@ -74,6 +74,15 @@ func (c Cluster) Accepted(ctx context.Context, id Identity) error {
 	return err
 }
 
+// Reinstall implements Machines.
+func (c Cluster) Reinstall(ctx context.Context, id Identity) (string, error) {
+	m, err := c.accepted(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	return m.Spec.Reinstall, nil
+}
+
 func (c Cluster) accepted(ctx context.Context, id Identity) (*v1alpha1.Machine, error) {
 	m, err := c.get(ctx, id.ID)
 	if apierrors.IsNotFound(err) {

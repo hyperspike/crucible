@@ -19,7 +19,7 @@ use p256::pkcs8::DecodePublicKey;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-pub use announce::{Facts, announce};
+pub use announce::{Announced, Facts, Orders, announce};
 pub use bootkey::{boot_key_id, fetch_boot_key, give_boot_key};
 
 const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
@@ -69,8 +69,7 @@ struct Begin {
     endorsement_certificate: Option<String>,
     attestation_key: String,
     /// So that the server's answer can't be one from an earlier boot.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nonce: Option<String>,
+    nonce: String,
 }
 
 #[derive(Deserialize)]
@@ -237,7 +236,7 @@ fn begin(
         endorsement_key: STANDARD.encode(&attester.endorsement_key),
         endorsement_certificate: certificate.map(|c| STANDARD.encode(c)),
         attestation_key: STANDARD.encode(&attester.attestation_key),
-        nonce: server.map(|_| STANDARD.encode(nonce)),
+        nonce: STANDARD.encode(nonce),
     })?;
     let path = if server.is_some() { "attest/begin" } else { "machines/begin" };
     let challenged = post(url, path, &begin, timeout)?;

@@ -231,7 +231,8 @@ with, and can't be given an older kernel that was also signed.
    built-in command line can't name it;
 2. syncs the clock, so the boot server's certificate checks out;
 3. attests with the TPM and fetches the machine config (see
-   [Machine identity](#machine-identity));
+   [Machine identity](#machine-identity)). If the machine already has a node,
+   it also asks for its orders, and without any it boots that node again;
 4. fetches the root image and the node's signed kernel into memory, and checks
    both against its command line. The disk isn't touched before that;
 5. picks the install disk by rule (size, model or serial). It writes only to

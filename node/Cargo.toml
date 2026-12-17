@@ -11,6 +11,7 @@ publish = false
 libc = "0.2"
 crucible-attest = { path = "crates/attest" }
 crucible-boot-key = { path = "crates/boot-key" }
+crucible-efi = { path = "crates/efi" }
 crucible-dm = { path = "crates/dm" }
 crucible-recovery = { path = "crates/recovery" }
 crucible-tpm = { path = "crates/tpm" }

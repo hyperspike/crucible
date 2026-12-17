@@ -14,9 +14,18 @@ pub const BLOCK: usize = 4096;
 /// Copies a root, and returns its hash tree once it has proved to be the
 /// one expected. What was copied must not be used before that.
 pub fn copy(release: &Release, from: &mut impl Read, to: &mut impl Write) -> Result<Vec<u8>> {
+    let (hash, tree) = hash(release.blocks, from, to)?;
+    if hash != release.root {
+        return Err("the root isn't the one this installer was made for".into());
+    }
+    Ok(tree)
+}
+
+/// Copies a root of this many blocks, and returns its hash and its hash tree.
+pub fn hash(blocks: u64, from: &mut impl Read, to: &mut impl Write) -> Result<([u8; 32], Vec<u8>)> {
     let mut block = [0; BLOCK];
     let mut digests = Vec::new();
-    for _ in 0..release.blocks {
+    for _ in 0..blocks {
         from.read_exact(&mut block).map_err(|e| format!("read the root: {e}"))?;
         to.write_all(&block)?;
         digests.extend_from_slice(&Sha256::digest(block));
@@ -24,11 +33,7 @@ pub fn copy(release: &Release, from: &mut impl Read, to: &mut impl Write) -> Res
     if from.read(&mut block)? != 0 {
         return Err("the root is longer than it should be".into());
     }
-    let (hash, tree) = tree(digests);
-    if hash != release.root {
-        return Err("the root isn't the one this installer was made for".into());
-    }
-    Ok(tree)
+    Ok(tree(digests))
 }
 
 /// Hashes the digests of the data blocks up to one hash. The tree starts

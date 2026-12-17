@@ -129,6 +129,12 @@ func TestOnlyATrustedMakersCertificateIsVerified(t *testing.T) {
 // announce goes through the exchange as an installer does, with changes to its
 // last request, and returns the status of the answer.
 func (w *world) announce(g Gomega, facts any, change func(*announceRequest)) int {
+	code, _ := w.orders(g, facts, change)
+	return code
+}
+
+// orders does the same, and returns the machine's orders too.
+func (w *world) orders(g Gomega, facts any, change func(*announceRequest)) (int, Orders) {
 	begin := w.beginBody(g)
 	code, answer := w.post(AnnounceBeginPath, begin)
 	g.Expect(code).To(Equal(http.StatusOK))
@@ -142,8 +148,43 @@ func (w *world) announce(g Gomega, facts any, change func(*announceRequest)) int
 	if change != nil {
 		change(&req)
 	}
-	code, _ = w.post(AnnounceFinishPath, must(g, req))
-	return code
+	finish := must(g, req)
+	code, last := w.post(AnnounceFinishPath, finish)
+	var orders Orders
+	if code == http.StatusOK {
+		var a announceAnswer
+		g.Expect(json.Unmarshal(last, &a)).To(Succeed())
+		said := sha256.Sum256(slices.Concat([]byte("crucible machine v1 orders\n"), transcript(begin, answer, finish), a.Orders))
+		public, ok := w.server.key.Public().(*ecdsa.PublicKey)
+		g.Expect(ok).To(BeTrue())
+		g.Expect(ecdsa.VerifyASN1(public, said[:], a.Signature)).To(BeTrue())
+		g.Expect(json.Unmarshal(a.Orders, &orders)).To(Succeed())
+	}
+	return code, orders
+}
+
+func TestOnlyAnAcceptedMachineHasOrders(t *testing.T) {
+	g := NewWithT(t)
+	w := newWorld(t, g)
+	given := func(facts Facts) Orders {
+		code, orders := w.orders(g, facts, nil)
+		g.ExpectWithOffset(1, code).To(Equal(http.StatusOK))
+		return orders
+	}
+	g.Expect(given(Facts{})).To(Equal(Orders{}))
+	g.Expect(given(Facts{Damaged: true})).To(Equal(Orders{Repair: true}))
+
+	order := []byte(`{"joinToken":"abcdef.0123456789abcdef","reinstall":"2026-12-17T10:00"}`)
+	g.Expect(os.WriteFile(w.file(), order, 0o600)).To(Succeed())
+	g.Expect(given(Facts{})).To(Equal(Orders{Reinstall: "2026-12-17T10:00"}))
+	g.Expect(w.attest(g, nil)).To(Equal(&Secrets{JoinToken: "abcdef.0123456789abcdef"}), "it's no secret")
+
+	bad := []byte(`{"joinToken":"abcdef.0123456789abcdef","reinstall":"a\nb"}`)
+	g.Expect(os.WriteFile(w.file(), bad, 0o600)).To(Succeed())
+	g.Expect(w.announce(g, Facts{}, nil)).To(Equal(http.StatusForbidden))
+
+	g.Expect(os.Remove(w.file())).To(Succeed())
+	g.Expect(given(Facts{Damaged: true})).To(Equal(Orders{}))
 }
 
 // recorder is the machines that were announced.
@@ -296,8 +337,18 @@ func TestMachinesInACluster(t *testing.T) {
 	g.Expect(m.Status.Serial).To(Equal("S1"))
 	refused("nobody accepted it")
 
+	orders := func() Orders {
+		code, orders := w.orders(g, Facts{Serial: "S1", MACs: []string{testMAC}}, nil)
+		g.ExpectWithOffset(1, code).To(Equal(http.StatusOK))
+		return orders
+	}
+	m.Spec.Reinstall = "1"
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(orders()).To(Equal(Orders{}), "nobody accepted it")
+	m = get()
 	m.Spec.Accepted = true
 	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(orders()).To(Equal(Orders{Reinstall: "1"}))
 	g.Expect(tokens()).To(BeEmpty())
 	first, second := w.attest(g, nil), w.attest(g, nil)
 	g.Expect(first).NotTo(BeNil())

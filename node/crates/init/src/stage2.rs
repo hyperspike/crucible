@@ -22,7 +22,7 @@ use nix::unistd::{Pid, sync};
 use crate::control::{self, Client, Progress};
 use crate::service::SERVICES;
 use crate::supervisor::Supervisor;
-use crate::{Result, block, cmdline, log, watchdog};
+use crate::{Result, block, cmdline, failed_boots, log, watchdog};
 
 /// The GPT name of the persistent partition.
 const VAR: &str = "crucible-var";
@@ -48,6 +48,7 @@ pub fn run() -> Result<Infallible> {
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_SHARED | MsFlags::MS_REC, None::<&str>)?;
     mount_all()?;
     watchdog::start();
+    failed_boots::watch();
     watchdog::running(mount_var()?)?;
     let how = supervise(&signals)?;
     shut_down(how)
@@ -242,6 +243,7 @@ const CONTAINERS_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn shut_down(how: RebootMode) -> Result<Infallible> {
     watchdog::stopping();
+    failed_boots::started();
     let everyone = Pid::from_raw(-1);
     let _ = kill(everyone, Signal::SIGTERM);
     let deadline = Instant::now() + CONTAINERS_TIMEOUT;

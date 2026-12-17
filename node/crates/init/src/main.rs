@@ -13,6 +13,7 @@
 mod block;
 mod cmdline;
 mod control;
+mod failed_boots;
 mod install;
 mod log;
 mod ring;

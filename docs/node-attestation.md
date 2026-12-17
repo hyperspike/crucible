@@ -242,13 +242,25 @@ installer announces it, so that someone can accept it:
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer. It's no good for `/v1/attest/finish` |
-| `facts` | JSON, in base64: `manufacturer`, `model`, `serial`, `macs`, and the `recoveryRecord` of a `/var` on the disk, 4096 bytes in base64 |
+| `facts` | JSON, in base64: `manufacturer`, `model`, `serial`, `macs`, the `recoveryRecord` of a `/var` on the disk, 4096 bytes in base64, and `damaged` if the OS on the disk can't start |
 | `proof` | HMAC-SHA256, with the session secret as key, over `"crucible machine v1 announce\n" \|\| T` |
 
 `T` is as above, over the first request's body, its answer's body, and the
 decoded `facts`. The proof shows that the machine with this TPM sent them. It
-doesn't show that they're true: only the TPM's certificate is checked. The
-answer is `{}`.
+doesn't show that they're true: only the TPM's certificate is checked.
+
+The answer has the machine's orders, for a machine that already has a node:
+
+| Field | What it is |
+| --- | --- |
+| `orders` | JSON, in base64. `reinstall` is the `Machine`'s `spec.reinstall`, and `repair` is true if the facts said `damaged`. It's `{}` for a machine that isn't accepted |
+| `signature` | The server's, over `"crucible machine v1 orders\n" \|\| T' \|\| orders`, where `T'` covers the first request's body, its answer's body, and the second request's body |
+
+The installer checks the signature with the key of the `secrets` server in the
+machine config. Its own nonce is in the first request, so an old answer is no
+good. Without a good one it does nothing to the node. `repair` can only write the
+OS again and keeps `/var`, so it's enough that the machine itself says it's
+damaged.
 
 The certificate has to be for the endorsement key, have the usage
 `tcg-kp-EKCertificate`, and lead to a root in `--tpm-makers`. It counts even

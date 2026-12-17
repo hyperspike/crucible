@@ -16,6 +16,21 @@ pub fn check(kernel: &[u8], expected: &[u8; 32]) -> Result<()> {
     Ok(())
 }
 
+/// Whether a signed kernel is still what was signed. It can be of another
+/// release than this installer's, so its signature says what it should be: the
+/// digest is in there as it is. This finds damage, not an attacker.
+pub fn is_whole(kernel: &[u8]) -> bool {
+    let Some(digest) = digest(kernel) else { return false };
+    // digest() checked that the signatures are the end of the file.
+    let signatures = &kernel[signatures_at(kernel).unwrap_or(kernel.len())..];
+    signatures.windows(digest.len()).any(|w| w == digest)
+}
+
+fn signatures_at(file: &[u8]) -> Option<usize> {
+    let word = |at: usize| Some(u32::from_le_bytes(file.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
+    word(word(0x3c)? + 24 + 144)
+}
+
 /// The digest of a signed PE32+ file: all of it but its checksum, the entry
 /// that says where its signatures are, and the signatures.
 fn digest(file: &[u8]) -> Option<[u8; 32]> {
@@ -66,6 +81,21 @@ mod tests {
             changed[at] ^= 1;
             assert_eq!(check(&changed, &expected).is_ok(), same, "byte {at}");
         }
+    }
+
+    #[test]
+    fn finds_damage_without_knowing_the_release() {
+        let mut file = signed();
+        // Room for a digest in the signatures, which it doesn't cover.
+        file.extend([0; 32]);
+        file[236..240].copy_from_slice(&64u32.to_le_bytes());
+        assert!(!is_whole(&file));
+        let digest = digest(&file).unwrap();
+        file[490..522].copy_from_slice(&digest);
+        assert!(is_whole(&file));
+        file[300] ^= 1;
+        assert!(!is_whole(&file));
+        assert!(!is_whole(b"") && !is_whole(&file[..100]));
     }
 
     #[test]

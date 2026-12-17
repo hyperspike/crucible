@@ -13,7 +13,11 @@ import (
 	"hyperspike.io/crucible/api/v1alpha1"
 )
 
-var machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+var (
+	machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	// What a Machine's spec.reinstall may be.
+	reinstall = regexp.MustCompile(`^[A-Za-z0-9.:_-]{0,64}$`)
+)
 
 // Dir is a directory with the secrets of each accepted machine, in
 // <machine ID>.json. They're read each time, so a token can be replaced while
@@ -21,6 +25,13 @@ var machineID = regexp.MustCompile(`^[0-9a-f]{64}$`)
 // Machines yet. Whoever adds a file vouches for the machine, whatever its
 // TPM's certificate says.
 type Dir string
+
+// dirFile is what's in a machine's file.
+type dirFile struct {
+	Secrets
+	// Reinstall is a Machine's spec.reinstall.
+	Reinstall string `json:"reinstall,omitempty"`
+}
 
 // What Made adds to the machine's ID.
 const (
@@ -67,6 +78,15 @@ func (d Dir) Announce(_ context.Context, id Identity, facts Facts) error {
 func (d Dir) Accepted(_ context.Context, machine Identity) error {
 	_, err := d.read(machine.ID)
 	return err
+}
+
+// Reinstall implements Machines.
+func (d Dir) Reinstall(_ context.Context, machine Identity) (string, error) {
+	has, err := d.read(machine.ID)
+	if err != nil {
+		return "", err
+	}
+	return has.Reinstall, nil
 }
 
 // Secrets implements Machines.
@@ -133,7 +153,7 @@ func replace(path, text string) error {
 	return err
 }
 
-func (d Dir) read(machine string) (*Secrets, error) {
+func (d Dir) read(machine string) (*dirFile, error) {
 	if !machineID.MatchString(machine) {
 		return nil, ErrNotAccepted
 	}
@@ -144,13 +164,16 @@ func (d Dir) read(machine string) (*Secrets, error) {
 	if err != nil {
 		return nil, err
 	}
-	var s Secrets
+	var s dirFile
 	if err := json.Unmarshal(raw, &s); err != nil {
 		// Without the error, which could quote the token.
 		return nil, fmt.Errorf("%s.json isn't valid", machine)
 	}
 	if s.JoinToken == "" && len(s.VarKey) == 0 {
 		return nil, fmt.Errorf("%s.json has neither joinToken nor varKey", machine)
+	}
+	if !reinstall.MatchString(s.Reinstall) {
+		return nil, fmt.Errorf("%s.json: reinstall isn't up to 64 letters, digits or any of .:_-", machine)
 	}
 	return &s, nil
 }

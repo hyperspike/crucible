@@ -5,7 +5,8 @@
 
 Runs in the tools container (`make node-test-install`). `crucible netboot`
 answers beside a DHCP server that stands for the site's own. Secure Boot is
-on, and the firmware is never told where anything is.
+on, and the firmware is never told where anything is. Then the machine has a
+node, which the installer may only replace when the site orders it.
 """
 
 import hashlib
@@ -22,7 +23,8 @@ import threading
 import time
 from pathlib import Path
 
-from attest import CrucibleServer
+from attest import TOKEN, CrucibleServer
+from boot import tamper
 from vm import PANIC, VM, Site, certify_tpm, firmware_variables, machine_id
 
 MIB = 1 << 20
@@ -33,6 +35,7 @@ INSTALLED = r"crucible-installer: installed"
 NO_PXE = ["-fw_cfg", "name=opt/org.tianocore/IPv4PXESupport,string=n",
           "-fw_cfg", "name=opt/org.tianocore/IPv6PXESupport,string=n"]
 REFUSED = r"crucible-installer: not installed: .*"
+LEFT = r"crucible-installer: left the node as it is"
 
 
 def sh(*command):
@@ -101,10 +104,11 @@ class Machine:
             f.truncate(2048 * MIB)
 
     def boot(self, network):
-        # A one-time network boot, as a BMC asks for.
+        # The network before the disk. With a boot order from QEMU, the firmware
+        # deletes the boot entries of disks that aren't in it.
         first = ",bootindex=1" if network else ""
         (self.work / "qmp").unlink(missing_ok=True)
-        return VM(self.work, self.disk, self.variables, memory=2048, nic=[
+        return VM(self.work, self.disk, self.variables, memory=2048, disk_order=2 if network else None, nic=[
             "-netdev", "tap,id=n,ifname=t0,script=no,downscript=no",
             "-device", f"virtio-net-pci,netdev=n,mac={MAC}{first}",
             "-object", "rng-random,id=r,filename=/dev/urandom", "-device", "virtio-rng-pci,rng=r",
@@ -138,7 +142,7 @@ def holds(path, text):
 
 
 def installs(vm):
-    seen = vm.wait(INSTALLED, REFUSED, PANIC, timeout=900)
+    seen = vm.wait(INSTALLED, REFUSED, LEFT, PANIC, timeout=900)
     assert seen == INSTALLED, re.findall(REFUSED, vm.output())
     vm.wait(r"crucible-init: rebooting into the node")
     vm.process.wait(60)
@@ -149,6 +153,25 @@ def refuses(why):
         assert vm.wait(INSTALLED, REFUSED, timeout=900) == REFUSED, "it installed"
         assert why in vm.output(), f"it never said {why!r}"
     return check
+
+
+def leaves(*says):
+    def check(vm):
+        assert vm.wait(LEFT, INSTALLED, REFUSED, PANIC, timeout=900) == LEFT, "it didn't leave the node alone"
+        for line in says:
+            assert line in vm.output(), f"it never said {line!r}"
+        vm.wait(r"crucible-init: rebooting into the node")
+        vm.process.wait(60)
+    return check
+
+
+def panics(vm):
+    assert vm.wait(PANIC, r"crucible-agent: \S+ is configured") == PANIC, "it started with a damaged root"
+
+
+def asks_for_the_installer(vm):
+    vm.wait(r"crucible-init: the last 3 boots failed, starting the installer")
+    vm.process.wait(60)
 
 
 def starts(hostname, *says):
@@ -164,12 +187,15 @@ def starts(hostname, *says):
     return check
 
 
-def config(hostname):
+def config(hostname, server=None):
+    """Names the server whose orders count, if there's one."""
+    secrets = {"secrets": {"url": f"http://{BOOT}", "key": server.public()}} if server else {}
     return {
+        **secrets,
         "hostname": hostname,
         "installDisk": {"minSize": 1 << 30},
         "network": {"interfaces": [{"name": "node0", "mac": MAC, "addresses": [f"{NODE}/24"]}]},
-        "kubeadm": {"action": "Join", "config": ""},
+        "kubeadm": {"action": "Join", "config": "${CRUCIBLE_JOIN_TOKEN}" if server else ""},
     }
 
 
@@ -194,8 +220,6 @@ def main():
         machines.mkdir()
         machine = Machine(work, keys)
         ours, stranger = Site(work / "ours"), Site(work / "stranger")
-        first, second = ours.sign(machine.id, 1, config("first")), ours.sign(machine.id, 2, config("second"))
-        signature = json.loads(first)["signatures"][0]["sig"]
         data = digest(machine.data)
         served = machines / f"{machine.id}.json"
         program = image / "crucible"
@@ -210,12 +234,11 @@ def main():
             f.seek(-1, os.SEEK_CUR)
             f.write(bytes([byte ^ 1]))
 
-        served.write_text(first)
+        served.write_text(ours.sign(machine.id, 1, config("first")))
         before = digest(machine.disk)
         with BootServer(program, bad, machines):
             machine.run("refuses an altered root", True, refuses("the root isn't the one"))
         assert digest(machine.disk) == before, "a root that was refused changed the disk"
-        served.unlink()
 
         # It's how the site learns of a machine: its TPM proves its ID, and its
         # maker that it's a TPM.
@@ -226,31 +249,52 @@ def main():
         said = [l for l in server.log.read_text().splitlines() if "a machine announced itself" in l]
         for fact in (machine.id, "certificate=Verified", 'issuer="CN=a TPM maker"', "serial=S1", MAC):
             assert said and fact in said[-1], f"no {fact} in {server.log.read_text()}"
-        server.stop()
 
-        with BootServer(program, image, machines):
-            served.write_text(first)
-            machine.run("installs a blank machine", True, installs)
-            # Other programs than the installer's own have to agree.
-            problems = subprocess.run(["sgdisk", "--verify", machine.disk], check=True, capture_output=True, text=True)
-            assert "No problems found" in problems.stdout, problems.stdout
-            sh("dd", f"if={machine.disk}", f"of={work}/esp", "bs=1M", "skip=1", "count=256", "status=none")
-            sh("fsck.vfat", "-n", work / "esp")
-            assert holds(machine.disk, signature), "the machine config isn't there for the node"
-            machine.run("starts", False, starts("first"))
-            assert not holds(machine.disk, signature), "the machine config is still readable on the disk"
+        first, second = (ours.sign(machine.id, n, config(name, server)) for n, name in ((1, "first"), (2, "second")))
+        signature = json.loads(first)["signatures"][0]["sig"]
 
-            # The node told the TPM its site when it booted from the disk.
-            # Only a boot that PCR 7 doesn't tell apart from that can read it.
-            served.write_text(stranger.sign(machine.id, 9, config("evil")))
+        def order(server, **orders):
+            (server.secrets / f"{machine.id}.json").write_text(json.dumps({"joinToken": TOKEN, **orders}))
+
+        order(server)
+        server.serve(machine.id, first)
+        machine.run("installs a blank machine", True, installs)
+        # Other programs than the installer's own have to agree.
+        problems = subprocess.run(["sgdisk", "--verify", machine.disk], check=True, capture_output=True, text=True)
+        assert "No problems found" in problems.stdout, problems.stdout
+        sh("dd", f"if={machine.disk}", f"of={work}/esp", "bs=1M", "skip=1", "count=256", "status=none")
+        sh("fsck.vfat", "-n", work / "esp")
+        assert holds(machine.disk, signature), "the machine config isn't there for the node"
+        machine.run("starts", False, starts("first"))
+        assert not holds(machine.disk, signature), "the machine config is still readable on the disk"
+
+        def left(name, hostname, *says):
             before = digest(machine.disk)
-            machine.run("refuses another site's config", True, refuses("another site"))
-            assert digest(machine.disk) == before, "a config that was refused changed the disk"
+            machine.run(name, True, leaves(*says))
+            assert digest(machine.disk) == before, "a node that was left alone was changed"
+            # The reboot that comes next, which the VM ended at.
+            machine.run("and starts it, though the network is first", True, starts(hostname))
 
-            served.write_text(second)
-            machine.run("reinstalls", True, installs)
-            machine.run("keeps /var and takes the newer config", False,
-                        starts("second", "opened /var with the TPM's key", "took a newer machine config"))
+        server.serve(machine.id, second)
+        left("leaves a node alone without an order", "first", "its OS is whole")
+
+        # The node told the TPM its site when it booted from the disk. Only a
+        # boot that PCR 7 doesn't tell apart from that can read it.
+        order(server, reinstall="1")
+        server.serve(machine.id, stranger.sign(machine.id, 9, config("evil", server)))
+        left("refuses another site's config", "first", "another site")
+
+        server.serve(machine.id, second)
+        machine.run("reinstalls by order", True, installs)
+        machine.run("keeps /var and takes the newer config", False,
+                    starts("second", "opened /var with the TPM's key", "took a newer machine config"))
+
+        tamper(machine.disk)
+        for n in (1, 2, 3):
+            machine.run(f"can't start from a damaged root ({n} of 3)", False, panics)
+        machine.run("asks for the installer", False, asks_for_the_installer)
+        machine.run("which repairs the root", False, installs)
+        machine.run("and the node is back", False, starts("second", "opened /var with the TPM's key"))
 
         (work / "planted").write_text(first)
         esp = f"{machine.disk}@@1M"
@@ -258,11 +302,21 @@ def main():
         machine.run("starts in spite of a planted config", False,
                     starts("second", "refusing the newer machine config"))
         machine.run("and again", False, starts("second"))
+        # After this the firmware keeps the network first, so it comes after the
+        # tests of a node that starts from its disk.
+        left("follows an order once", "second")
+        server.stop()
+
+        # Anyone on the network can answer the machine first.
+        server = CrucibleServer(program, image, keys, ours, "br0", BOOT, 80)
+        server.serve(machine.id, second)
+        order(server, reinstall="2")
+        left("follows no other server's orders", "second", "not following the server's orders")
 
         machine.replace_disk()
         before = digest(machine.disk)
-        with BootServer(program, image, machines):
-            machine.run("refuses an empty disk when there was a /var", True, refuses("has the key of a node's /var"))
+        machine.run("refuses an empty disk when there was a /var", True, refuses("has the key of a node's /var"))
+        server.stop()
         assert digest(machine.disk) == before, "a disk that was refused was changed"
         assert digest(machine.data) == data, "a disk with data on it was changed"
     print("PASS a disk with data on it was never changed", flush=True)
