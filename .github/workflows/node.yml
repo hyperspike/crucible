@@ -6,6 +6,9 @@ on:
     paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
   pull_request:
     paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
+  # The cluster tests don't run on pull requests. This runs them on a branch:
+  # gh workflow run node.yml --ref <branch>
+  workflow_dispatch:
 
 permissions: {}
 
@@ -82,14 +85,7 @@ jobs:
             target: node-test
           - name: Install over the network
             target: node-test-install
-          # Each makes a cluster of four blank machines first, in eight minutes.
-          - name: Cluster, outages
-            target: node-test-cluster CLUSTER_TESTS=outages
-          - name: Cluster, repairs
-            target: node-test-cluster CLUSTER_TESTS=repairs
-          - name: Cluster, BMC power
-            target: node-test-cluster CLUSTER_TESTS=powers
-    steps:
+    steps: &steps
       - name: Clone the code
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -116,3 +112,26 @@ jobs:
 
       - name: Run make ${{ matrix.target }}
         run: make ${{ matrix.target }}
+
+  # Half an hour on three runners, which other jobs can end up waiting for, so only
+  # what's merged gets it.
+  cluster:
+    needs: kernel
+    if: github.event_name != 'pull_request'
+    permissions:
+      contents: read
+    name: ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each makes a cluster of four blank machines first, in eight minutes.
+        include:
+          - name: Cluster, outages
+            target: node-test-cluster CLUSTER_TESTS=outages
+          - name: Cluster, repairs
+            target: node-test-cluster CLUSTER_TESTS=repairs
+          - name: Cluster, BMC power
+            target: node-test-cluster CLUSTER_TESTS=powers
+    steps: *steps
