@@ -52,6 +52,8 @@ kernel; after that a change to the Rust code only relinks it.
   that a node opens it again after a reboot, and that it refuses one that's
   unencrypted, swapped, empty, in another machine, or opened under other
   Secure Boot keys.
+- `test/watchdog.py` — checks that a node whose disk stops answering is reset,
+  and that one with nothing wrong isn't.
 - `test/config.py` — checks that a node refuses a machine config that's
   unsigned, changed, older, for another machine or from another site.
 - `test/bootkey.py` — checks that a node set to need a key server opens `/var`
@@ -322,6 +324,27 @@ fallback yet for firmware without HTTP Boot.
 
 The root and hash partitions are found by their UUIDs, which are the two
 halves of the root hash, so the kernel names no disk and no slot.
+
+## The watchdog
+
+The chipset's watchdog resets a node that hangs. `crucible-init` feeds it, and
+stops if:
+
+- its own loop doesn't run for a minute;
+- the disk with `/var` doesn't answer one small read for two minutes;
+- a service that was killed hasn't ended after two minutes;
+- shutting down takes more than five minutes.
+
+The reset follows within another minute. It says why on the console first, if it
+still can. A node that isn't Ready, has no network or waits for a key server is
+left alone: if those counted, an outage would reboot the whole site.
+
+- **The drivers** are for Intel's chipsets (`iTCO_wdt`) and AMD's
+  (`sp5100_tco`). A BMC's isn't supported yet. On a machine with neither, the
+  node says `no watchdog` at boot and runs without one.
+- **It starts with the kernel's drivers,** so a hang before that isn't covered.
+- **A disk that answers with errors** isn't a hang. A reset rarely mends it, so
+  it's only logged.
 
 ## Kexec and lockdown
 

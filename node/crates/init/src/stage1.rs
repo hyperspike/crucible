@@ -7,7 +7,7 @@ use std::fs;
 use nix::mount::{MsFlags, mount};
 use nix::unistd::{chdir, chroot, execv};
 
-use crate::{Result, STAGE2, block, cmdline, install, log};
+use crate::{Result, STAGE2, block, cmdline, install, log, watchdog};
 
 const ROOT: &str = "/sysroot";
 
@@ -25,6 +25,7 @@ pub fn run() -> Result<Infallible> {
     if cmdline::is_installer(&cmdline) {
         return install::run();
     }
+    watchdog::arm();
     let root = cmdline::root(&cmdline)?;
     let data = block::wait("PARTUUID", &root.data_uuid(), None)?;
     let hash = block::wait("PARTUUID", &root.hash_uuid(), None)?;

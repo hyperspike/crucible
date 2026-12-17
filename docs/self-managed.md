@@ -822,6 +822,8 @@ so nothing that parses input from the network runs in it.
   - put each service in its own cgroup, and delegate a subtree to the
     container runtime and kubelet;
   - keep each service's output in a ring buffer;
+  - feed the [hardware watchdog](../node/README.md#the-watchdog), so that a node
+    that hangs is reset;
   - shut down, reboot, kexec and soft-reboot.
 
 Its only API is a Unix socket that only root can open. The socket offers

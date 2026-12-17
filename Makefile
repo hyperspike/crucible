@@ -149,6 +149,7 @@ node-image: node-tools ## Build the node's signed kernel, root and hash tree int
 node-test: node-image ## Boot the node image in a UEFI VM with Secure Boot on (uses KVM if it's there).
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
 	$(NODE_TOOLS) python3 /node/test/boot.py /image /keys
+	$(NODE_TOOLS) python3 /node/test/watchdog.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/var.py /image /keys /image/crucible
 	$(NODE_TOOLS) python3 /node/test/config.py /image /keys
 	$(NODE_TOOLS) python3 /node/test/attest.py /image /keys

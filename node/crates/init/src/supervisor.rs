@@ -46,6 +46,8 @@ struct Unit {
     state: State,
     restarts: u32,
     backoff: Duration,
+    /// When it was killed for not stopping, until it exits.
+    killed: Option<Instant>,
     output: Option<File>,
     log: Ring,
 }
@@ -64,6 +66,7 @@ impl Supervisor {
                 state: State::Waiting,
                 restarts: 0,
                 backoff: BACKOFF_MIN,
+                killed: None,
                 output: None,
                 log: Ring::default(),
             })
@@ -84,6 +87,7 @@ impl Supervisor {
                 State::Stopping { pid, deadline, again } if deadline <= now => {
                     log::error(&format!("{} didn't stop in time, killing it", unit.service.name));
                     unit.kill_cgroup();
+                    unit.killed.get_or_insert(now);
                     unit.state = State::Stopping { pid, deadline: now + STOP_TIMEOUT, again };
                 }
                 _ => {}
@@ -108,6 +112,12 @@ impl Supervisor {
             unit.read_output();
             unit.exited(how, success, now);
         }
+    }
+
+    /// Since when a service that was killed hasn't ended. The kernel keeps a
+    /// process that waits for a device that doesn't answer.
+    pub fn killing_since(&self) -> Option<Instant> {
+        self.units.iter().filter_map(|u| u.killed).min()
     }
 
     /// The pipes to watch, each with its unit's index.
@@ -255,6 +265,7 @@ impl Unit {
         // among them: they and their monitors run in their pods' cgroups.
         self.kill_cgroup();
         self.output = None;
+        self.killed = None;
         match self.state {
             State::Stopping { again: true, .. } => self.state = State::Waiting,
             State::Stopping { again: false, .. } => self.state = State::Stopped,
