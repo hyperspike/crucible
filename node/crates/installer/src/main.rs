@@ -6,12 +6,14 @@
 //!
 //! The root and the kernel are checked against the installer's own signed
 //! command line, and the machine config against the site's signature
-//! (crates/trust). The disk isn't touched before they are. The config has no
+//! (crates/trust). The disk isn't touched before they are, and a disk with this
+//! machine's node on it only if the site's server orders it (existing.rs). The config has no
 //! secrets in it, so whoever asks for it gets it.
 
 mod boot;
 mod dhcp;
 mod disk;
+mod existing;
 mod fat;
 mod kernel;
 mod layout;
@@ -26,11 +28,13 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use crucible_attest::{Facts, Orders};
 use crucible_boot_key::{Held, held};
 use crucible_config::{Cidr, Interface, Machine, Network};
 use crucible_tpm::Tpm;
 use dhcp::Lease;
 use disk::{Disk, Holds};
+use existing::Node;
 use layout::{Contents, Target};
 use release::Release;
 
@@ -58,23 +62,25 @@ fn main() -> ExitCode {
 fn run() -> Result<()> {
     let release = Release::from_cmdline(&fs::read_to_string("/proc/cmdline")?)?;
     let server = Server::find()?;
-
-    let mut out = BufWriter::new(File::create(ROOT)?);
-    let tree = verity::copy(&release, &mut server.get("images/root.erofs")?, &mut out)?;
-    out.into_inner()?;
-    let kernel = server.get_small("images/kernel.signed.efi", 256 << 20)?;
-    kernel::check(&kernel, &release.kernel)?;
-    log("fetched and checked the release");
-
     let mut tpm = Tpm::open()?;
     let id = crucible_trust::machine_id(&mut tpm)?;
     log(&format!("this is machine {id}"));
-    // A machine nobody knows has no config yet, so this comes first. One that
-    // has a config can be installed without, if the server takes no
-    // announcements.
-    let macs = crucible_net::bring_up()?.iter().map(mac).collect();
-    let mut facts = crucible_attest::Facts::new(macs);
     let held = held(&mut tpm)?;
+
+    // A node that could start, if the OS is whole: there's a /var, and this
+    // TPM has its key. Anything else is installed without asking, because
+    // there's nothing of this machine's to lose.
+    let mut node = None;
+    let mut facts = Facts::new(crucible_net::bring_up()?.iter().map(mac).collect());
+    if let Some(disk) = existing::find()? {
+        let mut target = open(&disk)?;
+        if !matches!(held, Held::Nothing) && target.has_var()? {
+            let found = Node::read(&disk, &mut target)?;
+            existing::report(&disk, &found);
+            facts.damaged = found.damage.is_some();
+            node = Some(found);
+        }
+    }
     if matches!(held, Held::Nothing) {
         // A disk from another machine, or from this one before it got another
         // TPM. The site can give this TPM its key (docs/node-trust.md).
@@ -83,21 +89,75 @@ fn run() -> Result<()> {
             None
         });
     }
-    match crucible_attest::announce(&server.base, &mut tpm, &facts, log) {
-        Ok(()) => log("announced this machine to the site"),
+
+    let asked = ask(&server, &mut tpm, &id, &facts);
+    if let Some(node) = node {
+        let reason = match &asked {
+            Ok(site) => node.reason(&site.orders),
+            Err(e) => {
+                log(&format!("can't ask the site what to do: {e}"));
+                None
+            }
+        };
+        let Some(reason) = reason else {
+            boot::set(&node.esp)?;
+            boot::node_next()?;
+            log("left the node as it is: the site has no new orders for it");
+            return Ok(());
+        };
+        log(&format!("installing over the node, because {reason}"));
+    }
+    let site = asked?;
+    install(&release, &server, &site, &held)
+}
+
+/// What the site says about this machine.
+struct Site {
+    /// The signed machine config, and what's in it.
+    config: Vec<u8>,
+    machine: Machine,
+    orders: Orders,
+}
+
+fn ask(server: &Server, tpm: &mut Tpm, id: &str, facts: &Facts) -> Result<Site> {
+    // A machine nobody knows has no config yet, so this comes first. One that
+    // has a config can be installed without, if the server takes no
+    // announcements.
+    let announced = crucible_attest::announce(&server.base, tpm, facts, log);
+    match &announced {
+        Ok(_) => log("announced this machine to the site"),
         Err(e) => log(&format!("can't announce this machine: {e}")),
     }
     let config = server.get_small(&format!("machines/{id}.json"), 1 << 20)?;
     // Not recorded in the TPM: the node does that once the config is in place.
     // If the power went before that, a node that's kept would refuse its own.
-    let json = crucible_trust::verify(&config, &mut tpm).map_err(|e| format!("refusing the machine config: {e}"))?;
+    let json = crucible_trust::verify(&config, tpm).map_err(|e| format!("refusing the machine config: {e}"))?;
     let machine = Machine::parse(&json).map_err(|e| format!("the machine config isn't valid: {e}"))?;
+    // The config says whose orders count. Whoever answers on this network may
+    // not be the site's server.
+    let orders = match (announced, &machine.secrets) {
+        (Ok(announced), Some(secrets)) => announced.orders(&secrets.key).unwrap_or_else(|e| {
+            log(&format!("not following the server's orders: {e}"));
+            Orders::default()
+        }),
+        _ => Orders::default(),
+    };
+    Ok(Site { config, machine, orders })
+}
 
+fn install(release: &Release, server: &Server, site: &Site, held: &Held) -> Result<()> {
+    let machine = &site.machine;
     if matches!(held, Held::Wrapped(_)) && machine.boot_key.is_none() {
         return Err(
             "this node needs a key server to open its /var, and the machine config names none in bootKey".into()
         );
     }
+    let mut out = BufWriter::new(File::create(ROOT)?);
+    let tree = verity::copy(release, &mut server.get("images/root.erofs")?, &mut out)?;
+    out.into_inner()?;
+    let kernel = server.get_small("images/kernel.signed.efi", 256 << 20)?;
+    kernel::check(&kernel, &release.kernel)?;
+    log("fetched and checked the release");
 
     // Every disk has had the download's time to appear by now.
     let disks = disk::find()?;
@@ -118,8 +178,14 @@ fn run() -> Result<()> {
         disk.serial,
         if target.has_var()? { ", keeping its /var" } else { "" }
     ));
-    let root = &mut BufReader::new(File::open(ROOT)?);
-    let esp = target.install(&release, Contents { root, tree: &tree, kernel: &kernel, config: &config })?;
+    let contents = Contents {
+        root: &mut BufReader::new(File::open(ROOT)?),
+        tree: &tree,
+        kernel: &kernel,
+        config: &site.config,
+        order: site.orders.reinstall.as_deref().unwrap_or_default().as_bytes(),
+    };
+    let esp = target.install(release, contents)?;
     boot::set(&esp)?;
     log("installed");
     Ok(())

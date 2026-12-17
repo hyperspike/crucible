@@ -34,7 +34,7 @@ class VM:
     """A VM with its serial console in a file. Its software TPM keeps its state
     in the directory tpm, or it has none if that's None."""
 
-    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=(), tpm="tpm"):
+    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=(), tpm="tpm", disk_order=None):
         self.console = work / "console"
         self.console.write_bytes(b"")
         qmp = work / "qmp"
@@ -58,7 +58,7 @@ class VM:
             "-drive", f"if=pflash,format=raw,unit=0,readonly=on,file={FIRMWARE}/OVMF_CODE_4M.secboot.fd",
             "-drive", f"if=pflash,format=raw,unit=1,file={variables}",
             "-drive", f"if=none,id=disk,format=raw,file={disk}",
-            "-device", "virtio-blk-pci,drive=disk",
+            "-device", "virtio-blk-pci,drive=disk" + (f",bootindex={disk_order}" if disk_order else ""),
             *device, *nic,
             "-serial", f"file:{self.console}", "-qmp", f"unix:{qmp},server,wait=off",
         ])

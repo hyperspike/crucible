@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use gpt::GptConfig;
@@ -48,6 +48,8 @@ pub struct Contents<'a> {
     pub kernel: &'a [u8],
     /// The signed machine config.
     pub config: &'a [u8],
+    /// The order this install follows, if there was one.
+    pub order: &'a [u8],
 }
 
 /// The EFI system partition, as a boot entry describes it.
@@ -71,7 +73,13 @@ pub struct Target {
     block: LogicalBlockSize,
     size: u64,
     /// The partitions of the node that's there already, if there is one.
-    existing: Option<[Place; 4]>,
+    existing: Option<Table>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Table {
+    places: [Place; 4],
+    ids: [uuid::Uuid; 4],
 }
 
 /// Whether a disk has a node's partitions.
@@ -83,20 +91,22 @@ pub fn is_node(path: &Path) -> bool {
 
 /// Reads the table, if it's one this program could have written: these
 /// partitions, in this order, and no others.
-fn read_table(file: &File, block: LogicalBlockSize) -> Option<[Place; 4]> {
+fn read_table(file: &File, block: LogicalBlockSize) -> Option<Table> {
     let disk = GptConfig::new().writable(false).logical_block_size(block).open_from_device(file).ok()?;
     let used: Vec<_> = disk.partitions().iter().filter(|(_, p)| p.is_used()).collect();
     if used.len() != PARTITIONS.len() {
         return None;
     }
     let mut places = [Place { start: 0, size: 0 }; 4];
+    let mut ids = [uuid::Uuid::nil(); 4];
     for (i, (number, p)) in used.into_iter().enumerate() {
         if *number != i as u32 + 1 || p.name != PARTITIONS[i].0 {
             return None;
         }
         places[i] = Place { start: p.bytes_start(block).ok()?, size: p.bytes_len(block).ok()? };
+        ids[i] = p.part_guid;
     }
-    (places[0].size >= ESP && places[1].size >= ROOT && places[2].size >= VERITY).then_some(places)
+    (places[0].size >= ESP && places[1].size >= ROOT && places[2].size >= VERITY).then_some(Table { places, ids })
 }
 
 impl Target {
@@ -115,10 +125,48 @@ impl Target {
         Ok(Self { file, block, size, existing })
     }
 
+    /// The EFI system partition of the node that's there.
+    pub fn esp(&self) -> Option<Esp> {
+        self.existing.map(|t| self.describe(t.places[0], t.ids[0]))
+    }
+
+    fn describe(&self, esp: Place, id: uuid::Uuid) -> Esp {
+        let block = self.block.as_u64();
+        Esp { number: 1, first_block: esp.start / block, blocks: esp.size / block, id: id.to_bytes_le() }
+    }
+
+    /// Reads the whole root, and says if dm-verity would refuse any of it. The
+    /// partitions' IDs are the two halves of its hash.
+    pub fn check_root(&mut self) -> Result<()> {
+        let Some(Table { places: [_, root, tree, _], ids }) = self.existing else {
+            return Err("there's no root".into());
+        };
+        // EROFS has its size in its superblock: the magic number first, and the
+        // blocks at 36.
+        let mut superblock = [0; 40];
+        self.file.seek(SeekFrom::Start(root.start + 1024))?;
+        self.file.read_exact(&mut superblock)?;
+        let word = |at: usize| u32::from_le_bytes([0, 1, 2, 3].map(|i| superblock[at + i]));
+        let blocks = u64::from(word(36));
+        if word(0) != 0xe0f5_e1e2 || blocks == 0 || blocks * verity::BLOCK as u64 > root.size {
+            return Err("the root isn't one".into());
+        }
+        self.file.seek(SeekFrom::Start(root.start))?;
+        let mut from = BufReader::with_capacity(MIB as usize, &self.file).take(blocks * verity::BLOCK as u64);
+        let (hash, expected) = verity::hash(blocks, &mut from, &mut io::sink())?;
+        if [ids[1], ids[2]].iter().flat_map(|i| *i.as_bytes()).ne(hash) {
+            return Err("the root is damaged".into());
+        }
+        let mut found = vec![0; expected.len()];
+        self.file.seek(SeekFrom::Start(tree.start))?;
+        self.file.read_exact(&mut found)?;
+        if found != expected { Err("the root's hash tree is damaged".into()) } else { Ok(()) }
+    }
+
     /// Whether there's a finished /var, which the node keeps. An error if the
     /// node would refuse what's in its partition.
     pub fn has_var(&mut self) -> Result<bool> {
-        let Some([.., var]) = self.existing else { return Ok(false) };
+        let Some(Table { places: [.., var], .. }) = self.existing else { return Ok(false) };
         if is_zero(&mut self.file, var.start, VAR_HEADER)? {
             return Ok(false);
         }
@@ -134,7 +182,7 @@ impl Target {
     /// The record that opens a finished /var without the TPM it was made with
     /// (crates/recovery), if the node left one.
     pub fn recovery_record(&mut self) -> Result<Option<Vec<u8>>> {
-        let Some([.., var]) = self.existing else { return Ok(None) };
+        let Some(Table { places: [.., var], .. }) = self.existing else { return Ok(None) };
         if !self.has_var()? {
             return Ok(None);
         }
@@ -153,7 +201,7 @@ impl Target {
             return Err("the release doesn't fit the partitions".into());
         }
         let places = match self.existing {
-            Some(places) => places,
+            Some(table) => table.places,
             None => {
                 let esp = if self.block == LogicalBlockSize::Lb4096 { ESP_4K } else { ESP };
                 let var = self.size.checked_sub(MIB + esp + ROOT + VERITY + MIB).map(|v| v / MIB * MIB);
@@ -168,8 +216,9 @@ impl Target {
         };
         let [esp, root, tree, var] = places;
         let block = self.block.as_u64();
-        let boot = Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, contents.config)
-            .map_err(|e| format!("the EFI system partition: {e}"))?;
+        let boot =
+            Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, contents.config, contents.order)
+                .map_err(|e| format!("the EFI system partition: {e}"))?;
         if self.existing.is_none() {
             // Only its ends were known to be empty.
             self.put(var, &mut io::repeat(0).take(VAR_HEADER))?;
@@ -186,12 +235,12 @@ impl Target {
         self.file.sync_all()?;
         self.put(esp, &mut boot.first())?;
         self.file.sync_all()?;
-        Ok(Esp { number: 1, first_block: esp.start / block, blocks: esp.size / block, id })
+        Ok(self.describe(esp, id))
     }
 
     /// Writes the partition table, and returns the ID of the EFI system
     /// partition.
-    fn write_table(&self, places: [Place; 4], release: &Release) -> Result<[u8; 16]> {
+    fn write_table(&self, places: [Place; 4], release: &Release) -> Result<uuid::Uuid> {
         let block = self.block.as_u64();
         let mut file = &self.file;
         let protective = u32::try_from(self.size / block - 1).unwrap_or(u32::MAX);
@@ -217,7 +266,7 @@ impl Target {
         let mut disk = GptConfig::new().writable(true).logical_block_size(self.block).create_from_device(file, None)?;
         disk.update_partitions(partitions)?;
         disk.write()?;
-        Ok(ids[0].to_bytes_le())
+        Ok(ids[0])
     }
 
     fn put(&mut self, place: Place, from: &mut dyn Read) -> Result<()> {
@@ -285,8 +334,11 @@ mod tests {
 
     fn install(t: &mut Target, byte: u8, config: &[u8]) -> Esp {
         let root = [byte; 4096];
-        t.install(&release(byte), Contents { root: &mut &root[..], tree: &[byte; 4096], kernel: &[byte; 9000], config })
-            .unwrap()
+        t.install(
+            &release(byte),
+            Contents { root: &mut &root[..], tree: &[byte; 4096], kernel: &[byte; 9000], config, order: b"7" },
+        )
+        .unwrap()
     }
 
     fn on_esp(image: &Image, path: &str) -> Vec<u8> {
@@ -337,6 +389,31 @@ mod tests {
             image.write(var, b"LUKS");
             assert!(image.open(block).has_var().is_err());
         }
+    }
+
+    #[test]
+    fn finds_a_damaged_root() {
+        let image = Image::new("damage");
+        let mut root = vec![7; 300 * verity::BLOCK];
+        root[1024..1028].copy_from_slice(&0xe0f5_e1e2u32.to_le_bytes());
+        root[1060..1064].copy_from_slice(&300u32.to_le_bytes());
+        let (hash, tree) = verity::hash(300, &mut root.as_slice(), &mut io::sink()).unwrap();
+        let release = Release { blocks: 300, root: hash, kernel: [0; 32] };
+        let contents =
+            Contents { root: &mut root.as_slice(), tree: &tree, kernel: &[1; 9000], config: b"", order: b"" };
+        let installed = image.open(512).install(&release, contents).unwrap();
+
+        let mut t = image.open(512);
+        assert_eq!(t.esp(), Some(installed));
+        t.check_root().unwrap();
+        let at = MIB + ESP;
+        for at in [at, at + 1025, at + 1060, at + 299 * 4096, at + ROOT, at + ROOT + 4096] {
+            let was = image.read(at, 1);
+            image.write(at, &[was[0] ^ 1]);
+            assert!(t.check_root().is_err(), "byte {at}");
+            image.write(at, &was);
+        }
+        t.check_root().unwrap();
     }
 
     #[test]

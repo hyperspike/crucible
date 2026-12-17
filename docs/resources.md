@@ -85,6 +85,7 @@ kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
 | `spec.accepted` | The machine is the site's. Once it has [attested](node-attestation.md), it gets a join token of its own, which is good for an hour. |
 | `spec.acceptWithoutCertificate` | Also accept a TPM whose certificate isn't `Verified`. A program can then pass for the machine, so set it only if you got the ID from the machine itself. Most virtual machines need it. |
 | `spec.varKey` | For a disk that came from another machine: its key, encrypted to this machine's TPM by `crucible recovery transfer`. Remove it once the node has started. |
+| `spec.reinstall` | Writes the OS again the next time the machine boots the installer, and keeps `/var`. Any new value, such as the date, orders it once more. Without it, the installer only writes to a machine that has a node if that node's OS is damaged. |
 | `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
 | `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |
 | `status.endorsementKey`, `endorsementCertificate`, `attestationKey`, `recoveryRecord` | What `crucible recovery transfer` needs. None of it is secret. |

@@ -1,0 +1,13 @@
+[package]
+name = "crucible-efi"
+description = "The firmware's variables and boot entries"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+libc.workspace = true
+nix = { version = "0.32", features = ["ioctl"] }
+
+[lints]
+workspace = true

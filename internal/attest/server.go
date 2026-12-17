@@ -108,6 +108,9 @@ type Machines interface {
 	Announce(ctx context.Context, machine Identity, facts Facts) error
 	// Accepted returns nil for an accepted machine, or ErrNotAccepted.
 	Accepted(ctx context.Context, machine Identity) error
+	// Reinstall returns the order to reinstall an accepted machine, "" if it
+	// has none, or ErrNotAccepted.
+	Reinstall(ctx context.Context, machine Identity) (string, error)
 	// Secrets returns all that an accepted machine wants, or an error, which
 	// is ErrNotAccepted if it isn't accepted. It's asked only once the machine
 	// has attested.
@@ -211,9 +214,9 @@ type beginRequest struct {
 	EndorsementKey         []byte `json:"endorsementKey"`
 	EndorsementCertificate []byte `json:"endorsementCertificate,omitempty"`
 	AttestationKey         []byte `json:"attestationKey"`
-	// Nonce is 32 random bytes, from a node that attests. Without it someone
-	// could replay an answer from an earlier boot, and the node would use that
-	// session's keys again.
+	// Nonce is 32 random bytes. Without it someone could replay an answer from
+	// an earlier boot, and the machine would use that session's keys again, or
+	// follow its orders.
 	Nonce []byte `json:"nonce,omitempty"`
 }
 

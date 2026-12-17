@@ -75,6 +75,16 @@ spec:
                   what it booted, it gets a token to join this cluster with. Check that
                   the machine is yours first, by its serial number for example.
                 type: boolean
+              reinstall:
+                description: |-
+                  reinstall has the machine's OS written again the next time it boots the
+                  installer, and takes its newest machine config. /var is kept. It's done
+                  once for each value, so use a new one, such as the time, to do it again.
+                  Without it the installer leaves a machine that has a node on it alone,
+                  unless that node's OS is damaged.
+                maxLength: 64
+                pattern: ^[A-Za-z0-9.:_-]*$
+                type: string
               varKey:
                 description: |-
                   varKey gives the machine the key of a /var that another machine made,

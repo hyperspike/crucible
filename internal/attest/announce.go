@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -18,6 +19,7 @@ import (
 
 const (
 	announceLabel = "crucible machine v1 announce\n"
+	ordersLabel   = "crucible machine v1 orders\n"
 	maxFact       = 128
 	maxMACs       = 64
 
@@ -34,6 +36,18 @@ type Facts struct {
 	MACs         []string `json:"macs,omitempty"`
 	// RecoveryRecord is from the start of the disk's /var, if it has one.
 	RecoveryRecord []byte `json:"recoveryRecord,omitempty"`
+	// Damaged says that the OS on the machine's disk can't start: its kernel or
+	// its root isn't whole.
+	Damaged bool `json:"damaged,omitempty"`
+}
+
+// Orders are what a machine that already has a node on it is to do. Without
+// any, its installer changes nothing.
+type Orders struct {
+	// Reinstall writes the OS again, once for each value.
+	Reinstall string `json:"reinstall,omitempty"`
+	// Repair writes the OS again because it's damaged.
+	Repair bool `json:"repair,omitempty"`
 }
 
 // status is a Machine's after it announced itself.
@@ -85,7 +99,14 @@ type announceRequest struct {
 	Proof []byte `json:"proof"`
 }
 
-// announce records a machine, accepted or not, that has proved which one it is.
+type announceAnswer struct {
+	// Orders as JSON. They're sent as the bytes that Signature covers.
+	Orders    []byte `json:"orders"`
+	Signature []byte `json:"signature"`
+}
+
+// announce records a machine, accepted or not, that has proved which one it is,
+// and gives it its orders.
 func (s *Server) announce(ctx context.Context, body []byte) (string, []byte, error) {
 	var req announceRequest
 	if err := decode(body, &req); err != nil {
@@ -114,6 +135,32 @@ func (s *Server) announce(ctx context.Context, body []byte) (string, []byte, err
 	s.log.Info("a machine announced itself", "machine", session.machine.ID,
 		"certificate", session.machine.Certificate, "issuer", session.machine.Issuer,
 		"manufacturer", facts.Manufacturer, "model", facts.Model, "serial", facts.Serial, "macs", facts.MACs,
-		"recoveryRecord", facts.RecoveryRecord != nil)
-	return session.machine.ID, []byte("{}"), nil
+		"recoveryRecord", facts.RecoveryRecord != nil, "damaged", facts.Damaged)
+	answer, err := s.orders(ctx, session, body, facts)
+	return session.machine.ID, answer, err
+}
+
+func (s *Server) orders(ctx context.Context, session *session, finish []byte, facts Facts) ([]byte, error) {
+	var orders Orders
+	reinstall, err := s.machines.Reinstall(ctx, session.machine)
+	switch {
+	case errors.Is(err, ErrNotAccepted):
+	case err != nil:
+		return nil, err
+	default:
+		orders = Orders{Reinstall: reinstall, Repair: facts.Damaged}
+	}
+	if orders != (Orders{}) {
+		s.log.Info("a machine has orders", "machine", session.machine.ID,
+			"reinstall", orders.Reinstall, "repair", orders.Repair)
+	}
+	plain, err := json.Marshal(orders)
+	if err != nil {
+		return nil, err
+	}
+	signature, err := s.sign([]byte(ordersLabel), transcript(session.begin, session.answer, finish), plain)
+	if err != nil {
+		return nil, err
+	}
+	return json.Marshal(announceAnswer{Orders: plain, Signature: signature})
 }

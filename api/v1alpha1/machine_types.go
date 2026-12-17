@@ -43,6 +43,16 @@ type MachineSpec struct {
 	// +kubebuilder:validation:MaxLength=5464
 	// +optional
 	VarKey []byte `json:"varKey,omitempty"`
+
+	// reinstall has the machine's OS written again the next time it boots the
+	// installer, and takes its newest machine config. /var is kept. It's done
+	// once for each value, so use a new one, such as the time, to do it again.
+	// Without it the installer leaves a machine that has a node on it alone,
+	// unless that node's OS is damaged.
+	// +kubebuilder:validation:MaxLength=64
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9.:_-]*$`
+	// +optional
+	Reinstall string `json:"reinstall,omitempty"`
 }
 
 // MachineStatus is what the machine said of itself. Only what's in certificate

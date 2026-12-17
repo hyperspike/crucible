@@ -1,6 +1,6 @@
-//! Makes the EFI system partition: a FAT32 volume that holds the kernel and a
-//! machine config. It only ever makes a whole volume with these two files, so
-//! it's small, and everything is in one piece on the disk.
+//! Makes the EFI system partition: a FAT32 volume that holds the kernel, a
+//! machine config, and the last order to reinstall. It only ever makes a whole
+//! volume with these files, so it's small, and everything is in one piece on the disk.
 //!
 //! Layouts are from Microsoft's "FAT32 File System Specification".
 
@@ -28,8 +28,8 @@ pub struct Volume {
 
 impl Volume {
     /// Makes a volume for a partition, given its size and first sector. It has
-    /// EFI/BOOT/BOOTX64.EFI and crucible/machine.json.
-    pub fn new(size: u64, sector: usize, first: u64, kernel: &[u8], config: &[u8]) -> Result<Self> {
+    /// EFI/BOOT/BOOTX64.EFI, crucible/machine.json and crucible/order.
+    pub fn new(size: u64, sector: usize, first: u64, kernel: &[u8], config: &[u8], order: &[u8]) -> Result<Self> {
         // One sector to a cluster, because a volume this small has too few
         // clusters otherwise.
         let sectors = usize::try_from(size)? / sector;
@@ -42,7 +42,8 @@ impl Volume {
         let (root, efi, boot, crucible) = (2u32, 3, 4, 5);
         let kernel_at = 6;
         let config_at = kernel_at + u32::try_from(chain(kernel))?;
-        let used = 4 + chain(kernel) + chain(config);
+        let order_at = config_at + u32::try_from(chain(config))?;
+        let used = 4 + chain(kernel) + chain(config) + chain(order);
         if used > clusters {
             return Err("the kernel doesn't fit it".into());
         }
@@ -52,7 +53,7 @@ impl Volume {
         v.info_sector(clusters - used, u32::try_from(2 + used)?);
 
         let mut table = vec![0x0fff_fff8, END, END, END, END, END];
-        for file in [kernel, config] {
+        for file in [kernel, config, order] {
             let start = table.len() as u32;
             let length = chain(file) as u32;
             table.extend((start + 1..start + length).chain((length > 0).then_some(END)));
@@ -81,11 +82,15 @@ impl Volume {
         v.put(at(boot), &[directory(boot, efi), file.into()].concat());
         // Its extension has four letters, so it needs a long name as well.
         let short = b"MACHIN~1JSO";
-        let start = if config.is_empty() { 0 } else { config_at };
-        let file = entry(short, FILE, start, u32::try_from(config.len())?);
-        v.put(at(crucible), &[directory(crucible, 0), long_name("machine.json", short).into(), file.into()].concat());
+        let file = |name, file: &[u8], at| -> Result<[u8; ENTRY]> {
+            Ok(entry(name, FILE, if file.is_empty() { 0 } else { at }, u32::try_from(file.len())?))
+        };
+        let files =
+            [long_name("machine.json", short), file(short, config, config_at)?, file(b"ORDER      ", order, order_at)?];
+        v.put(at(crucible), &[directory(crucible, 0), files.concat()].concat());
         v.put(at(kernel_at), kernel);
         v.put(at(config_at), config);
+        v.put(at(order_at), order);
         Ok(v)
     }
 
@@ -196,11 +201,11 @@ mod tests {
     }
 
     #[test]
-    fn holds_both_files() {
+    fn holds_its_files() {
         for (size, sector) in [(256 * MIB, 512), (260 * MIB, 4096)] {
             for length in [1, sector, sector + 1, 3_000_000] {
                 let kernel: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-                let v = Volume::new(size, sector, 2048, &kernel, b"{}").unwrap();
+                let v = Volume::new(size, sector, 2048, &kernel, b"{}", b"7").unwrap();
                 // To check with other tools, such as fsck.vfat.
                 if let Ok(dir) = std::env::var("FAT_SAMPLES") {
                     let path = format!("{dir}/{sector}-{length}");
@@ -209,13 +214,14 @@ mod tests {
                 }
                 assert_eq!(read(size, &v, "EFI/BOOT/BOOTX64.EFI"), kernel);
                 assert_eq!(read(size, &v, "crucible/machine.json"), b"{}");
+                assert_eq!(read(size, &v, "crucible/order"), b"7");
             }
         }
     }
 
     #[test]
     fn refuses_what_does_not_fit() {
-        assert!(Volume::new(256 * MIB, 4096, 0, b"", b"").is_err(), "too few clusters");
-        assert!(Volume::new(40 * MIB, 512, 0, &vec![0; 40 << 20], b"").is_err());
+        assert!(Volume::new(256 * MIB, 4096, 0, b"", b"", b"").is_err(), "too few clusters");
+        assert!(Volume::new(40 * MIB, 512, 0, &vec![0; 40 << 20], b"", b"").is_err());
     }
 }

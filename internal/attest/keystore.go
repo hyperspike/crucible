@@ -138,6 +138,11 @@ func (*KeyStore) Announce(context.Context, Identity, Facts) error {
 	return errors.New("a key server takes no new machines")
 }
 
+// Reinstall implements Machines.
+func (*KeyStore) Reinstall(context.Context, Identity) (string, error) {
+	return "", errors.New("a key server has no orders")
+}
+
 // Made implements Machines.
 func (*KeyStore) Made(context.Context, Identity, NewCluster) error {
 	return errors.New("a key server takes no new clusters")

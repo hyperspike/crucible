@@ -344,10 +344,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-efi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "nix 0.32.0",
+]
+
+[[package]]
 name = "crucible-init"
 version = "0.1.0"
 dependencies = [
  "crucible-dm",
+ "crucible-efi",
  "crucible-init-api",
  "libc",
  "nix 0.32.0",
@@ -364,6 +373,7 @@ dependencies = [
  "crucible-attest",
  "crucible-boot-key",
  "crucible-config",
+ "crucible-efi",
  "crucible-net",
  "crucible-recovery",
  "crucible-tpm",
