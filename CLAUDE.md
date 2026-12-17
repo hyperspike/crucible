@@ -117,6 +117,10 @@ make manifests generate   # regenerate CRDs, RBAC and deepcopy
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```
 
+CI runs `make node-test-cluster` only on `main`, not on pull requests. Before
+merging a change to how nodes join, reboot or are repaired, run it on the
+branch: `gh workflow run node.yml --ref <branch>`.
+
 ## Conventions
 
 - After changing `api/v1alpha1` types or any `+kubebuilder` marker (RBAC
