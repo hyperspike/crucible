@@ -115,7 +115,7 @@ func (k *KeyStore) For(_ context.Context, machine Identity) (Policy, error) {
 }
 
 func readCluster(path string) (*ClusterFile, Policy, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // a file in the clusters directory
 	if err != nil {
 		return nil, Policy{}, err
 	}
@@ -211,7 +211,7 @@ func (k *KeyStore) path(machine Identity, id string) (string, error) {
 }
 
 func readKey(path string) ([]byte, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // path checked the IDs in it
 	if err != nil {
 		return nil, err
 	}

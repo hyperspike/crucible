@@ -519,7 +519,7 @@ func splitCIDR(cidr string, bits int) ([]netip.Prefix, error) {
 	out := make([]netip.Prefix, 1<<bits)
 	for i := range out {
 		a := start + uint32(i)*size
-		out[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(a >> 24), byte(a >> 16), byte(a >> 8), byte(a)}), p.Bits()+bits)
+		out[i] = netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(a >> 24), byte(a >> 16), byte(a >> 8), byte(a)}), p.Bits()+bits) //nolint:gosec // each byte of the address
 	}
 	return out, nil
 }

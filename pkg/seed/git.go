@@ -20,10 +20,10 @@ import (
 // Names on the workload cluster that Argo CD reads.
 const (
 	// GitRepoSecret is the repository Secret the seed writes.
-	GitRepoSecret = "crucible-workload-repo"
+	GitRepoSecret = "crucible-workload-repo" //nolint:gosec // a name
 	// gitCAConfig holds the CAs Argo CD trusts for git servers, by host.
 	gitCAConfig      = "argocd-tls-certs-cm"
-	repoSecretLabel  = "argocd.argoproj.io/secret-type"
+	repoSecretLabel  = "argocd.argoproj.io/secret-type" //nolint:gosec // a name
 	gitKeyInfoPrefix = "crucible seed git token v1 "
 )
 

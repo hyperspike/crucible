@@ -24,7 +24,7 @@ package azure
 
 import (
 	"context"
-	"crypto/sha1"
+	"crypto/sha1" //nolint:gosec // version 5 UUIDs are SHA-1
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -323,7 +323,7 @@ func identityName(id *v1alpha1.Identity) string {
 // the same UUID. Role assignments need a GUID for a name; a stable one
 // makes creating them idempotent.
 func nameUUID(parts ...string) string {
-	h := sha1.New()
+	h := sha1.New() //nolint:gosec // version 5 UUIDs are SHA-1
 	h.Write([]byte("crucible.hyperspike.io"))
 	for _, s := range parts {
 		h.Write([]byte{0})

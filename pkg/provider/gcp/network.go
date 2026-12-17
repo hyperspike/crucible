@@ -301,7 +301,7 @@ func split(pfx netip.Prefix, bits int) []netip.Prefix {
 	out := make([]netip.Prefix, 0, 1<<bits)
 	for i := range uint32(1) << bits {
 		v := base + i*step
-		out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), size))
+		out = append(out, netip.PrefixFrom(netip.AddrFrom4([4]byte{byte(v >> 24), byte(v >> 16), byte(v >> 8), byte(v)}), size)) //nolint:gosec // each byte of the address
 	}
 	return out
 }

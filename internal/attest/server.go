@@ -273,7 +273,7 @@ func (s *Server) begin(purpose purpose) func(context.Context, []byte) (string, [
 				return machine.ID, nil, err
 			}
 		}
-		session.answer, err = json.Marshal(answer)
+		session.answer, err = json.Marshal(answer) //nolint:gosec // the secret is encrypted to the TPM
 		if err != nil {
 			return machine.ID, nil, err
 		}
@@ -441,7 +441,7 @@ func (s *Server) seal(plain []byte, session *session, finish []byte) ([]byte, er
 		return nil, err
 	}
 	// The key is new for every answer, so the nonce needn't be.
-	sealed := gcm.Seal(nil, make([]byte, gcm.NonceSize()), plain, nil)
+	sealed := gcm.Seal(nil, make([]byte, gcm.NonceSize()), plain, nil) //nolint:gosec // see above
 	signature, err := s.sign([]byte(answerLabel), transcript, sealed)
 	if err != nil {
 		return nil, err

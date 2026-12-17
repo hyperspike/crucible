@@ -32,7 +32,7 @@ func (c *nodePools) Observe(ctx context.Context, np *v1alpha1.NodePool) (provide
 	}
 	pool := st.pool
 	obs := provider.Observation{Exists: true, ExternalID: pool.ID}
-	np.Status.Nodes = int32(len(pool.Nodes))
+	np.Status.Nodes = int32(len(pool.Nodes)) //nolint:gosec // a pool has at most hundreds of nodes
 	if s := clusterState(st.cluster); s != godo.KubernetesClusterStatusRunning {
 		// A cluster operation, such as an upgrade, replaces nodes and
 		// blocks node pool changes.
@@ -125,7 +125,7 @@ func (c *nodePools) ensure(ctx context.Context, np *v1alpha1.NodePool) error {
 	}
 	err = c.p.doks.UpdateNodePool(ctx, st.cluster.ID, pool.ID, &godo.KubernetesNodePoolUpdateRequest{
 		Name:      pool.Name,
-		Count:     new(int(initialSize(int32(pool.Count), np))),
+		Count:     new(int(initialSize(int32(pool.Count), np))), //nolint:gosec // a pool has at most hundreds of nodes
 		Labels:    labels,
 		AutoScale: new(true),
 		MinNodes:  new(int(np.Spec.MinSize)),
@@ -187,7 +187,7 @@ func initialSize(current int32, np *v1alpha1.NodePool) int32 {
 }
 
 func scalingMatches(pool *godo.KubernetesNodePool, np *v1alpha1.NodePool) bool {
-	return pool.AutoScale && int32(pool.MinNodes) == np.Spec.MinSize && int32(pool.MaxNodes) == np.Spec.MaxSize
+	return pool.AutoScale && pool.MinNodes == int(np.Spec.MinSize) && pool.MaxNodes == int(np.Spec.MaxSize)
 }
 
 func labelsMatch(have, want map[string]string) bool {

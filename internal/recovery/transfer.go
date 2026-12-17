@@ -70,5 +70,5 @@ func wrap(wrapping, head, disk []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return gcm.Seal(slices.Clone(head), make([]byte, gcm.NonceSize()), disk, head), nil
+	return gcm.Seal(slices.Clone(head), make([]byte, gcm.NonceSize()), disk, head), nil //nolint:gosec // each key is used once
 }

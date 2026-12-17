@@ -28,8 +28,22 @@ jobs:
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
           go-version-file: go.mod
+          # With this file in the key, the cache is this workflow's own: the
+          # others' don't have what it compiles.
+          cache-dependency-path: |
+            go.mod
+            .github/workflows/lint.yml
+
+      # It's compiled with our plugins, which takes a minute.
+      - name: Keep golangci-lint and its results between runs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            bin/golangci-lint-custom-*
+            ~/.cache/golangci-lint
+          key: golangci-lint-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('go.mod', '.custom-gcl.yml', '.golangci.yml') }}
 
       - name: Check linter configuration
         run: make lint-config
-      - name: Run linter
+      - name: Run golangci-lint, with gosec
         run: make lint

@@ -32,8 +32,8 @@ import (
 // Names on the workload cluster that argocd-agent reads.
 const (
 	AgentNamespace     = "argocd"
-	AgentClientSecret  = "argocd-agent-client-tls"
-	AgentCASecret      = "argocd-agent-ca"
+	AgentClientSecret  = "argocd-agent-client-tls" //nolint:gosec // a name
+	AgentCASecret      = "argocd-agent-ca"         //nolint:gosec // a name
 	AgentParamsConfig  = "argocd-agent-params"
 	agentCredsMTLS     = "mtls:any"
 	defaultAgentPort   = "443"

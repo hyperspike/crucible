@@ -16,7 +16,7 @@ import (
 )
 
 // tokenPrefix starts every EKS bearer token.
-const tokenPrefix = "k8s-aws-v1."
+const tokenPrefix = "k8s-aws-v1." //nolint:gosec // not a credential
 
 // Kubeconfig returns a kubeconfig for a Ready cluster, holding an EKS
 // bearer token: a presigned STS GetCallerIdentity URL that the API
