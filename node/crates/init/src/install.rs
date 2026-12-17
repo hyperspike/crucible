@@ -8,7 +8,7 @@ use nix::mount::{MsFlags, mount};
 use nix::sys::reboot::{RebootMode, reboot};
 use nix::unistd::sync;
 
-use crate::{Result, log};
+use crate::{Result, log, watchdog};
 
 const INSTALLER: &str = "/usr/bin/crucible-installer";
 
@@ -18,6 +18,8 @@ pub fn run() -> Result<Infallible> {
     for (kind, target) in [("tmpfs", "/run"), ("efivarfs", "/sys/firmware/efi/efivars")] {
         mount(Some(kind), target, Some(kind), flags, None::<&str>).map_err(|e| format!("mount {target}: {e}"))?;
     }
+    // Only for a kernel that hangs. The installer has limits of its own.
+    watchdog::start();
     log::info("installing");
     let status = Command::new(INSTALLER).status().map_err(|e| format!("{INSTALLER}: {e}"))?;
     if !status.success() {

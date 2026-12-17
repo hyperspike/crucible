@@ -267,7 +267,7 @@ Ordinary upgrades revoke nothing, because the old slot is the way back.
 
 ## Repair
 
-Status: proposal. The second item of
+Being built: the second item of
 [#53](https://github.com/hyperspike/crucible/issues/53).
 
 A broken node should come back without a person. A repair that goes wrong can do
@@ -288,12 +288,13 @@ doesn't try to tell them apart:
 
 ### On the node
 
-- **`crucible-init` restarts** a service that exits, as it does today, and an
-  agent that stops answering.
-- **The hardware watchdog** resets a node that hangs. `crucible-init` feeds it
-  as long as its own loop runs, a small write to `/var` finishes within two
-  minutes, and a process it kills does end. It does **not** depend on kubelet,
-  the API server or the network, or an outage would reboot every node.
+- **`crucible-init` restarts** a service that exits, as it does today. An agent
+  that hangs will be restarted too, once it has orders to fetch.
+- **The [hardware watchdog](../node/README.md#the-watchdog)** resets a node that
+  hangs. Built. `crucible-init` feeds it as long as its own loop runs, the disk
+  answers a small read within two minutes, and a process it kills does end. It
+  does **not** depend on kubelet, the API server or the network, or an outage
+  would reboot every node.
 - **Three failed boots in a row** start the installer, once. A damaged root
   panics the kernel wherever it's read, so the node can only count: the first
   stage of `crucible-init` adds one, and the agent clears it when it starts. The

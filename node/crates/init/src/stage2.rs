@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use nix::unistd::{Pid, sync};
 use crate::control::{self, Client, Progress};
 use crate::service::SERVICES;
 use crate::supervisor::Supervisor;
-use crate::{Result, block, cmdline, log};
+use crate::{Result, block, cmdline, log, watchdog};
 
 /// The GPT name of the persistent partition.
 const VAR: &str = "crucible-var";
@@ -47,7 +47,8 @@ pub fn run() -> Result<Infallible> {
     // which is how CSI drivers hand volumes to kubelet.
     mount(None::<&str>, "/", None::<&str>, MsFlags::MS_SHARED | MsFlags::MS_REC, None::<&str>)?;
     mount_all()?;
-    mount_var()?;
+    watchdog::start();
+    watchdog::running(mount_var()?)?;
     let how = supervise(&signals)?;
     shut_down(how)
 }
@@ -78,7 +79,8 @@ fn mount_all() -> Result<()> {
 
 /// Mounts /var, encrypted, from the disk the root is on. Static pods run as
 /// root from /var, so one that this node didn't make must never be mounted.
-fn mount_var() -> Result<()> {
+/// Returns the partition.
+fn mount_var() -> Result<PathBuf> {
     let root = cmdline::root(&fs::read_to_string("/proc/cmdline")?)?;
     let disk = block::root_disk(&root.data_uuid())?;
     let part = block::wait("PARTNAME", VAR, Some(&disk))?;
@@ -111,7 +113,7 @@ fn mount_var() -> Result<()> {
     // Set afterwards, because creating it applies the umask.
     fs::set_permissions("/var/tmp", fs::Permissions::from_mode(0o1777))?;
     log::info(&format!("/var on {part}, encrypted"));
-    Ok(())
+    Ok(block::node(&part))
 }
 
 /// The event loop. Returns once every service has stopped.
@@ -125,6 +127,8 @@ fn supervise(signals: &SignalFd) -> Result<RebootMode> {
     loop {
         let now = Instant::now();
         let mut wait = supervisor.tick(now);
+        watchdog::alive(now, supervisor.killing_since());
+        wait = Some(wait.map_or(watchdog::ALIVE_EVERY, |w| w.min(watchdog::ALIVE_EVERY)));
         if let Some(how) = shutdown
             && supervisor.is_down()
         {
@@ -237,6 +241,7 @@ fn reap(supervisor: &mut Supervisor, now: Instant) {
 const CONTAINERS_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn shut_down(how: RebootMode) -> Result<Infallible> {
+    watchdog::stopping();
     let everyone = Pid::from_raw(-1);
     let _ = kill(everyone, Signal::SIGTERM);
     let deadline = Instant::now() + CONTAINERS_TIMEOUT;

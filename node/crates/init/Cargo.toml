@@ -9,7 +9,7 @@ publish.workspace = true
 crucible-dm.workspace = true
 crucible-init-api.workspace = true
 libc.workspace = true
-nix = { version = "0.32", features = ["fs", "mount", "poll", "process", "reboot", "signal"] }
+nix = { version = "0.32", features = ["fs", "ioctl", "mount", "poll", "process", "reboot", "signal"] }
 
 [lints]
 workspace = true

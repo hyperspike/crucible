@@ -21,6 +21,7 @@ mod stage1;
 mod stage2;
 mod supervisor;
 mod verity;
+mod watchdog;
 
 use std::path::Path;
 use std::process::ExitCode;
