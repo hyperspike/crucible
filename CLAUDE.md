@@ -36,6 +36,7 @@ another cluster's cloud resources.
 - `internal/controller/` — `ManagedReconciler[T]` (`managed.go`) is the one
   reconciler for every managed kind; `kinds.go` wires each kind's client and
   dependencies, and `Setup`. `seed.go` is the hub's Seed controller.
+  `repair.go` reboots broken bare metal nodes, within limits.
   `providers.go` resolves a ProviderConfig and its credentials.
 - `pkg/seed/` — `Run` (create a cluster's resources in order, then
   install), `Bundle`/`Plan` (parse and select a cluster's resources),

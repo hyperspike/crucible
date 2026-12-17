@@ -86,10 +86,14 @@ kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
 | `spec.acceptWithoutCertificate` | Also accept a TPM whose certificate isn't `Verified`. A program can then pass for the machine, so set it only if you got the ID from the machine itself. Most virtual machines need it. |
 | `spec.varKey` | For a disk that came from another machine: its key, encrypted to this machine's TPM by `crucible recovery transfer`. Remove it once the node has started. |
 | `spec.reinstall` | Writes the OS again the next time the machine boots the installer, and keeps `/var`. Any new value, such as the date, orders it once more. Without it, the installer only writes to a machine that has a node if that node's OS is damaged. |
+| `spec.paused` | Keeps the operator from [repairing](#repair) the node, for maintenance. It also forgets earlier repairs. |
 | `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
 | `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |
 | `status.endorsementKey`, `endorsementCertificate`, `attestationKey`, `recoveryRecord` | What `crucible recovery transfer` needs. None of it is secret. |
 | `status.lastAnnounced`, `lastAttested` | When it last booted the installer, and last got what it asked for |
+| `status.nodeName` | The node that says it runs on this machine |
+| `status.repair` | The last [repair](#repair), and when it was done |
+| `status.conditions` | `Healthy`, see [Repair](#repair) |
 
 Deleting a Machine, or no longer accepting it, keeps it from getting another
 token. It doesn't remove a node that has already joined.
@@ -100,3 +104,46 @@ stops making new ones while a thousand wait to be accepted.
 The boot server needs to `get`, `list` and `create` Machines and `patch` their
 `status` in that namespace, and to `create` and `delete` Secrets in
 `kube-system`.
+
+### Repair
+
+crucible-operator watches the nodes of a bare metal cluster. `--node-repair` says
+what it does about a broken one:
+
+| Mode | What it does |
+| --- | --- |
+| `Observe` | The default. It only says what it would do |
+| `Automatic` | It repairs nodes |
+| `Off` | Nothing |
+
+A node that isn't Ready for 5 minutes is told to reboot. If that doesn't bring it
+back within 15 minutes, or it breaks again before it has been Ready for a day,
+it's set aside for a person. `kubectl get machines` shows the state, and the
+`Healthy` condition says more:
+
+| Reason | Meaning |
+| --- | --- |
+| `Ready` | Nothing is wrong |
+| `NotReady`, `JustStarted` | Broken, but it may come back by itself. Nothing is repaired in the first 10 minutes after the operator starts |
+| `TooManyBroken` | Two or more nodes, and over a third of all, aren't Ready. That's more likely the network or the power, so nothing is repaired |
+| `NoMajority` | It's a control-plane node, and half or more of those aren't Ready |
+| `Queued` | Another node is being repaired |
+| `WouldReboot`, `WouldSetAside` | What `Automatic` would do |
+| `Rebooting` | It was told to reboot |
+| `SetAside` | Repair didn't help. Look at the machine, then set `spec.paused` to true and back to false to have it repaired again |
+| `Paused` | It's broken, and `spec.paused` is set |
+| `NoNode`, `TwoNodes` | No node, or more than one, says that it runs on this machine |
+
+For alerts, the metric `crucible_machines_broken` counts the broken ones by
+reason.
+
+- **A node that's off or can't reach the API server isn't repaired.** It never
+  gets the order, and is set aside. Cutting its power from here comes next.
+- **A cluster's first node has no `Machine`,** because it was there before the
+  cluster. The boot server wrote one to `--secrets`, as
+  `<machine ID>.announced.json`: apply it in the namespace of the others. Until
+  then that node isn't repaired, but it does count as broken.
+- **A node needs `apiServers`** in its machine config, or it gets no orders.
+
+`--node-repair-after`, `--node-repair-wait` and `--node-repair-patience` change
+the 5, 15 and 10 minutes.

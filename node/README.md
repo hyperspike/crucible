@@ -80,7 +80,8 @@ kernel; after that a change to the Rust code only relinks it.
   that a BGP router learns the API server's address,
   that a pod in another namespace can't have that interface, and that all of
   it comes back after every node reboots at once. Then it powers off each of the
-  three control-plane nodes in turn.
+  three control-plane nodes in turn, and breaks kubelet on two nodes and then
+  one, which is the only case that gets a node rebooted.
 
 ## The machine config
 

@@ -10,6 +10,7 @@ mod ca;
 mod handover;
 mod host;
 mod kubeadm;
+mod orders;
 mod recovery;
 
 use std::fs;
@@ -101,6 +102,7 @@ fn main() {
     retry("listen for new control-plane nodes", handover::start);
     if let Some(servers) = servers {
         retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
+        retry("listen for orders", || orders::start(&machine.hostname));
     }
     watch();
 }

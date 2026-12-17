@@ -269,6 +269,97 @@ def eventually(what, check, nodes):
         time.sleep(2)
 
 
+class Operator:
+    """crucible-operator, outside the cluster and in more of a hurry."""
+
+    def __init__(self, program, cluster, mode):
+        self.log = cluster.work / f"operator-{mode}"
+        self.process = subprocess.Popen(
+            [program, f"--node-repair={mode}", "--node-repair-after=20s", "--node-repair-patience=5s",
+             "--health-probe-bind-address=127.0.0.1:18081"],
+            stderr=open(self.log, "wb"), env={**os.environ, "KUBECONFIG": str(cluster.kubeconfig)})
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait()
+
+
+def freeze_kubelet(cluster, node):
+    """Stops kubelet where crucible-init doesn't notice, so the node isn't Ready
+    and only a reboot helps."""
+    script = """for p in /proc/[0-9]*; do
+        if [ "$(cat $p/comm 2>/dev/null)" = kubelet ]; then kill -STOP ${p#/proc/}; fi
+    done"""
+    cluster.apply(json.dumps({
+        "apiVersion": "v1", "kind": "Pod", "metadata": {"name": f"freeze-{node}", "namespace": "default"},
+        "spec": {"nodeName": node, "hostPID": True, "restartPolicy": "Never", "containers": [{
+            "name": "freeze", "image": "registry.k8s.io/e2e-test-images/agnhost:2.56",
+            "command": ["sh", "-c", script], "securityContext": {"privileged": True}}]}}))
+
+
+def repairs(program, cluster, checks, nodes, step):
+    """A node with a broken kubelet is rebooted, but not while too many are
+    broken, or if the operator only observes."""
+    *_, other, worker = nodes
+    rest = [n for n in nodes if n is not worker]
+
+    def health(node, reason):
+        conditions = checks.machine(node.name)["status"].get("conditions", [])
+        assert [c["reason"] for c in conditions] == [reason], conditions
+
+    def ordered(node):
+        return "crucible.hyperspike.io/reboot" in cluster.get(f"/api/v1/nodes/{node.name}")["metadata"]["annotations"]
+
+    def broken(node):
+        conditions = cluster.get(f"/api/v1/nodes/{node.name}")["status"]["conditions"]
+        ready = next(c["status"] for c in conditions if c["type"] == "Ready")
+        assert ready != "True", f"{node.name} is still Ready"
+
+    cluster.ask(nodes[0].name)
+    operator = Operator(program, cluster, "Observe")
+    try:
+        eventually("the nodes said which machines they're on", lambda: [health(n, "Ready") for n in nodes[1:]], nodes)
+        step("the operator knows which machine each node is on")
+        freeze_kubelet(cluster, worker.name)
+        eventually("it's noticed", lambda: health(worker, "WouldReboot"), nodes)
+        assert not ordered(worker), "it was told to reboot by an operator that only observes"
+        step("an operator that only observes says what it would do")
+        operator.stop()
+
+        if len(nodes) > 3:
+            freeze_kubelet(cluster, other.name)
+            # Before that only one is broken, and rebooting it would be right.
+            eventually("the API server knows that it's broken", lambda: broken(other), nodes)
+            operator = Operator(program, cluster, "Automatic")
+            eventually("both are noticed", lambda: [health(n, "TooManyBroken") for n in (other, worker)], nodes)
+            time.sleep(60)
+            for n in (other, worker):
+                health(n, "TooManyBroken")
+                assert not ordered(n), f"{n.name} was told to reboot with two nodes broken"
+                n.check()
+            step("with two of four nodes broken, none is rebooted")
+            other.vm.stop()
+            other.start()
+        else:
+            operator = Operator(program, cluster, "Automatic")
+        eventually("the node is told to reboot",
+                   lambda: worker.vm.wait(r"crucible-agent: rebooting: the operator ordered it", timeout=1), rest)
+        worker.vm.wait_down()
+        worker.vm.stop()
+        worker.start()
+        eventually("it's Ready again", lambda: health(worker, "Ready"), nodes)
+        assert checks.machine(worker.name)["status"]["repair"]["step"] == "Reboot"
+        time.sleep(60)
+        assert "the operator ordered it" not in worker.vm.output(), "it followed the same order twice"
+        worker.check()
+        step("a node with a broken kubelet was rebooted once, and is Ready")
+    except AssertionError:
+        print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
+        raise
+    finally:
+        operator.stop()
+
+
 class Checks:
     def __init__(self, cluster):
         self.cluster = cluster
@@ -452,7 +543,7 @@ def main():
             # Its server's files go with the server, and this one is replaced.
             cluster.use(*[f.rename(cluster.work / f.name) for f in made])
             step("it attested, and sent back its CA's certificate and one for the admin")
-            eventually("the API server runs", lambda: cluster.apply((image / "machines.yaml").read_text()), [cp1])
+            eventually("the API server runs", lambda: cluster.apply((image / "crds.yaml").read_text()), [cp1])
             eventually("the API server has Machines", lambda: cluster.get(MACHINES), [cp1])
             assert TOKEN not in cp1.vm.output(), "the token is in cp1's log"
             step("it made a cluster that the admin can use")
@@ -555,6 +646,8 @@ def main():
                 eventually(f"{lost.name} has what it missed", lambda n=lost: checks.written(n.name), nodes)
                 eventually("the address leads to it again", checks.address, nodes)
             step("each came back with what was written meanwhile")
+
+            repairs(image / "manager", cluster, checks, nodes, step)
         except AssertionError as e:
             print(f"FAIL: {e}")
             describe(cluster)

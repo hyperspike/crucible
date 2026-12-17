@@ -21,6 +21,15 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - nodes
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - ""
+  resources:
   - serviceaccounts
   verbs:
   - get
@@ -53,6 +62,7 @@ rules:
   resources:
   - clusters/status
   - identities/status
+  - machines/status
   - networks/status
   - nodepools/status
   - providerconfigs/status
@@ -64,6 +74,7 @@ rules:
 - apiGroups:
   - crucible.hyperspike.io
   resources:
+  - machines
   - providerconfigs
   verbs:
   - get
