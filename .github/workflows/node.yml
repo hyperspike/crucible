@@ -95,10 +95,18 @@ jobs:
         with:
           persist-credentials: false
 
+      # Not for the lint job: it compiles no Go, and as the first to finish it
+      # would save an empty cache.
       - name: Set up Go
+        if: matrix.target != 'node-lint'
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
           go-version-file: go.mod
+          # With this file in the key, the cache is this workflow's own: the
+          # others' don't have what it compiles.
+          cache-dependency-path: |
+            go.mod
+            .github/workflows/node.yml
 
       - name: Let the VM use KVM
         run: sudo chmod 0666 /dev/kvm
