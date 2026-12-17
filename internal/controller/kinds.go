@@ -133,6 +133,8 @@ type Options struct {
 	// RenewRetry is how soon a failed renewal is tried again; 0 means
 	// DefaultRenewRetry.
 	RenewRetry time.Duration
+	// Repair is what's done about broken bare metal nodes.
+	Repair RepairOptions
 }
 
 // Setup registers every crucible controller with mgr.
@@ -158,6 +160,12 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 	if err := withPoll(IdentityReconciler(c, p), poll).SetupWithManager(mgr); err != nil {
 		return err
+	}
+	if opts.Repair.Mode != RepairOff && opts.Repair.Mode != "" {
+		r := &RepairReconciler{Client: c, Reader: mgr.GetAPIReader(), Options: opts.Repair}
+		if err := r.SetupWithManager(mgr); err != nil {
+			return err
+		}
 	}
 	return (&SeedReconciler{
 		Client: c, Providers: p, PollInterval: poll, AgentCA: agentCA,

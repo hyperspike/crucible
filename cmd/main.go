@@ -82,6 +82,15 @@ func main() {
 	flag.StringVar(&agentCA, "agent-ca-secret", controller.DefaultAgentCA.String(),
 		"On a hub, the namespace/name of the argocd-agent CA Secret "+
 			"that workload agents' client certificates are issued from.")
+	repair := controller.RepairOptions{Mode: controller.RepairObserve}
+	flag.Var(&repair.Mode, "node-repair",
+		"On a bare metal cluster, what to do about broken nodes: Off, Observe (only say what it would do), or Automatic.")
+	flag.DurationVar(&repair.NotReadyFor, "node-repair-after", controller.DefaultRepairNotReadyFor,
+		"How long a node isn't Ready before it's repaired.")
+	flag.DurationVar(&repair.Wait, "node-repair-wait", controller.DefaultRepairWait,
+		"How long a repair has to make the node Ready before the next step.")
+	flag.DurationVar(&repair.Patience, "node-repair-patience", controller.DefaultRepairPatience,
+		"How long to repair nothing after the operator or the API server starts.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -187,6 +196,7 @@ func main() {
 	setupOpts := controller.Options{
 		AgentCA:     types.NamespacedName{Namespace: caNamespace, Name: caName},
 		RenewBefore: renewBefore,
+		Repair:      repair,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

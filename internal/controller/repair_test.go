@@ -1,0 +1,255 @@
+package controller
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"hyperspike.io/crucible/api/v1alpha1"
+)
+
+var repairNow = time.Unix(1_800_000_000, 0)
+
+// site is a cluster of bare metal nodes, n1 and so on, each on a machine.
+type site struct {
+	nodes    []corev1.Node
+	machines []v1alpha1.Machine
+}
+
+func newSite(controlPlanes, workers int) *site {
+	s := &site{}
+	for i := range controlPlanes + workers {
+		id := fmt.Sprintf("m%d", i+1)
+		n := corev1.Node{Name: fmt.Sprintf("n%d", i+1), Labels: map[string]string{}, Annotations: map[string]string{
+			v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: "boot-1",
+		}}
+		if i < controlPlanes {
+			n.Labels[controlPlaneLabel] = ""
+		}
+		s.nodes = append(s.nodes, n)
+		s.machines = append(s.machines, v1alpha1.Machine{Name: id})
+		s.ready(i+1, true, time.Hour)
+	}
+	return s
+}
+
+func (s *site) ready(n int, ready bool, since time.Duration) {
+	status := corev1.ConditionFalse
+	if ready {
+		status = corev1.ConditionTrue
+	}
+	s.nodes[n-1].Status.Conditions = []corev1.NodeCondition{{
+		Type: corev1.NodeReady, Status: status, LastTransitionTime: metav1.NewTime(repairNow.Add(-since)),
+	}}
+}
+
+func (s *site) repaired(n int, step v1alpha1.RepairStep, ago time.Duration) {
+	s.machines[n-1].Status.Repair = &v1alpha1.MachineRepair{Step: step, Since: metav1.NewTime(repairNow.Add(-ago))}
+}
+
+func TestWhatIsDoneAboutABrokenNode(t *testing.T) {
+	const down = 10 * time.Minute
+	for name, c := range map[string]struct {
+		site    *site
+		change  func(*site)
+		mode    RepairMode
+		running time.Duration
+		// The reason of each machine that isn't Ready, and the nodes rebooted.
+		want    map[string]string
+		reboots string
+	}{
+		"nothing is wrong": {site: newSite(3, 2)},
+		"one is down": {
+			site: newSite(3, 2), change: func(s *site) { s.ready(5, false, down) },
+			want: map[string]string{"m5": reasonRebooting}, reboots: "n5",
+		},
+		"one is down, and it only observes": {
+			site: newSite(3, 2), change: func(s *site) { s.ready(5, false, down) }, mode: RepairObserve,
+			want: map[string]string{"m5": reasonWouldReboot},
+		},
+		"only just": {
+			site: newSite(3, 2), change: func(s *site) { s.ready(5, false, 4*time.Minute) },
+			want: map[string]string{"m5": reasonNotReady},
+		},
+		"the operator only just started": {
+			site: newSite(3, 2), change: func(s *site) { s.ready(5, false, down) }, running: 9 * time.Minute,
+			want: map[string]string{"m5": reasonPatience},
+		},
+		"two of five": {
+			site: newSite(3, 2), change: func(s *site) { s.ready(4, false, down); s.ready(5, false, time.Minute) },
+			want: map[string]string{"m4": reasonTooMany, "m5": reasonNotReady},
+		},
+		"two of six, one at a time": {
+			site: newSite(3, 3), change: func(s *site) { s.ready(5, false, down); s.ready(6, false, down) },
+			want: map[string]string{"m5": reasonRebooting, "m6": reasonQueued}, reboots: "n5",
+		},
+		"the second while the first reboots": {
+			site: newSite(3, 3), change: func(s *site) {
+				s.ready(5, false, down)
+				s.ready(6, false, down)
+				s.repaired(6, v1alpha1.RepairReboot, time.Minute)
+			},
+			want: map[string]string{"m5": reasonQueued, "m6": reasonRebooting},
+		},
+		"the first is set aside": {
+			site: newSite(3, 3), change: func(s *site) {
+				s.ready(5, false, down)
+				s.ready(6, false, time.Hour)
+				s.repaired(6, v1alpha1.RepairSetAside, down)
+			},
+			want: map[string]string{"m5": reasonRebooting, "m6": reasonSetAside}, reboots: "n5",
+		},
+		"a reboot didn't help": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.repaired(5, v1alpha1.RepairReboot, 16*time.Minute)
+			},
+			want: map[string]string{"m5": reasonSetAside},
+		},
+		"it only helped for an hour": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, down)
+				s.repaired(5, v1alpha1.RepairReboot, time.Hour)
+			},
+			want: map[string]string{"m5": reasonSetAside},
+		},
+		"it's paused": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, time.Hour)
+				s.repaired(5, v1alpha1.RepairSetAside, time.Hour)
+				s.machines[4].Spec.Paused = true
+			},
+			want: map[string]string{"m5": reasonPaused},
+		},
+		"a control-plane node": {
+			site: newSite(3, 1), change: func(s *site) { s.ready(1, false, down) },
+			want: map[string]string{"m1": reasonRebooting}, reboots: "n1",
+		},
+		"two control-plane nodes of a large cluster": {
+			site: newSite(3, 9), change: func(s *site) { s.ready(1, false, down); s.ready(2, false, down) },
+			want: map[string]string{"m1": reasonNoMajority, "m2": reasonNoMajority},
+		},
+		"two nodes on one machine": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(5, false, down)
+				s.nodes[3].Annotations[v1alpha1.AnnotationMachine] = "m5"
+			},
+			want: map[string]string{"m4": reasonNoNode, "m5": reasonTwoNodes},
+		},
+		"a node that isn't a Machine counts too": {
+			site: newSite(3, 2), change: func(s *site) {
+				s.ready(4, false, down)
+				s.ready(5, false, down)
+				delete(s.nodes[4].Annotations, v1alpha1.AnnotationMachine)
+			},
+			want: map[string]string{"m4": reasonTooMany, "m5": reasonNoNode},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := NewWithT(t)
+			if c.change != nil {
+				c.change(c.site)
+			}
+			if c.mode == "" {
+				c.mode = RepairAutomatic
+			}
+			if c.running == 0 {
+				c.running = time.Hour
+			}
+			got, reboots := map[string]string{}, []string{}
+			for _, v := range (RepairOptions{Mode: c.mode}).decide(repairNow, repairNow.Add(-c.running), c.site.nodes, c.site.machines) {
+				if v.reason != reasonReady {
+					got[v.machine.Name] = v.reason
+				}
+				if v.reboot != nil {
+					reboots = append(reboots, v.reboot.Name)
+					g.Expect(v.repair.Step).To(Equal(v1alpha1.RepairReboot))
+				}
+				if v.reason == reasonPaused {
+					g.Expect(v.repair).To(BeNil())
+				}
+			}
+			if c.want == nil {
+				c.want = map[string]string{}
+			}
+			g.Expect(got).To(Equal(c.want))
+			g.Expect(strings.Join(reboots, " ")).To(Equal(c.reboots))
+		})
+	}
+}
+
+func TestARepairIsForgottenAfterADay(t *testing.T) {
+	g := NewWithT(t)
+	s := newSite(1, 1)
+	s.repaired(2, v1alpha1.RepairReboot, 48*time.Hour)
+	repair := func() *v1alpha1.MachineRepair {
+		return RepairOptions{}.decide(repairNow, repairNow, s.nodes, s.machines)[1].repair
+	}
+	s.ready(2, true, 23*time.Hour)
+	g.Expect(repair()).NotTo(BeNil())
+	s.ready(2, true, 24*time.Hour)
+	g.Expect(repair()).To(BeNil())
+}
+
+var _ = Describe("repair", func() {
+	It("orders a reboot of this boot, once", func() {
+		ns, id := newNamespace(), strings.Repeat("ab", 32)
+		m := &v1alpha1.Machine{Namespace: ns, Name: id}
+		Expect(k8sClient.Create(ctx, m)).To(Succeed())
+		m.Status.Serial = "S1"
+		Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+		clock := time.Now()
+		node := func(name string, ready corev1.ConditionStatus, annotations map[string]string) *corev1.Node {
+			n := &corev1.Node{Name: name, Annotations: annotations}
+			Expect(k8sClient.Create(ctx, n)).To(Succeed())
+			DeferCleanup(func() { Expect(k8sClient.Delete(ctx, n)).To(Succeed()) })
+			n.Status.Conditions = []corev1.NodeCondition{{
+				Type: corev1.NodeReady, Status: ready, LastTransitionTime: metav1.NewTime(clock.Add(-time.Hour)),
+			}}
+			Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
+			return n
+		}
+		node("up", corev1.ConditionTrue, nil)
+		down := node("down", corev1.ConditionUnknown,
+			map[string]string{v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: "boot-1"})
+
+		r := &RepairReconciler{
+			Client: k8sClient, Reader: k8sClient, Options: RepairOptions{Mode: RepairAutomatic},
+			now: func() time.Time { return clock },
+		}
+		look := func() string {
+			_, err := r.Reconcile(ctx, ctrl.Request{})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(m), m)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(down), down)).To(Succeed())
+			Expect(m.Status.NodeName).To(Equal("down"))
+			Expect(m.Status.Serial).To(Equal("S1"), "the boot server's part is kept")
+			return m.Status.Conditions[0].Reason
+		}
+		Expect(look()).To(Equal(reasonPatience))
+		Expect(down.Annotations).NotTo(HaveKey(v1alpha1.AnnotationReboot))
+
+		clock = clock.Add(DefaultRepairPatience)
+		Expect(look()).To(Equal(reasonRebooting))
+		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, "boot-1"))
+		before := strconv.FormatInt(clock.Add(DefaultRepairWait).Unix(), 10)
+		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootBefore, before))
+
+		version := down.ResourceVersion
+		clock = clock.Add(time.Minute)
+		Expect(look()).To(Equal(reasonRebooting))
+		clock = clock.Add(DefaultRepairWait)
+		Expect(look()).To(Equal(reasonSetAside))
+		Expect(down.ResourceVersion).To(Equal(version), "no second order")
+	})
+})

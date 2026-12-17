@@ -120,6 +120,17 @@ fn merge(now: &[SocketAddr], known: &[SocketAddr]) -> Vec<SocketAddr> {
 
 /// Asks the cluster, through the proxy, as this node's kubelet.
 fn ask() -> Result<Vec<SocketAddr>> {
+    let mut answer = client()?.get(url(ENDPOINTS)).call()?;
+    parse(&answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)
+}
+
+pub fn url(path: &str) -> String {
+    format!("https://{LISTEN}{path}")
+}
+
+/// A client of the API server, with kubelet's certificate. It's made anew each
+/// time, because kubelet renews that.
+pub fn client() -> Result<ureq::Agent> {
     let read = |path: &str| fs::read(path).map_err(|e| format!("{path}: {e}"));
     let kubelet = read(KUBELET)?;
     let client = ClientCert::new_with_certs(&[Certificate::from_pem(&kubelet)?], PrivateKey::from_pem(&kubelet)?);
@@ -127,16 +138,13 @@ fn ask() -> Result<Vec<SocketAddr>> {
         .root_certs(RootCerts::new_with_certs(&[Certificate::from_pem(&read(CLUSTER_CA)?)?]))
         .client_cert(Some(client))
         .build();
-    // Made anew each time, because kubelet renews its certificate.
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    Ok(ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
         .max_redirects(0)
         .proxy(None)
         .tls_config(tls)
         .build()
-        .into();
-    let mut answer = agent.get(format!("https://{LISTEN}{ENDPOINTS}")).call()?;
-    parse(&answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)
+        .into())
 }
 
 #[derive(Deserialize)]

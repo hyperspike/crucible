@@ -311,6 +311,10 @@ doesn't try to tell them apart:
 
 ### By the cluster
 
+The reboot, setting aside, and the [limits](#what-keeps-repair-from-doing-harm)
+are built. Until reinstalling is, a node that a reboot doesn't help is set aside.
+[How to use it](resources.md#repair).
+
 crucible-operator takes a broken node up these steps. After each it waits 15
 minutes for the node to be Ready.
 
@@ -333,13 +337,16 @@ minutes for the node to be Ready.
 
 ### How a node gets its orders
 
-The operator writes the step it wants on the `Machine`. Nothing on a node
-listens for it:
+Nothing on a node listens for them:
 
-- **A running node's agent** reads its own `Machine` through its
-  [API server proxy](self-managed.md#more-control-plane-nodes), with kubelet's
-  certificate. It reboots, or boots the installer. A node may read no other
-  `Machine`.
+- **A running node's agent** reads its own `Node` every 30 seconds, through its
+  [API server proxy](self-managed.md#more-control-plane-nodes) and with
+  kubelet's certificate. Built. The agent says there which machine and which
+  boot this is, and the operator puts the order to reboot beside it. An order
+  names the boot it's for and runs out after 15 minutes by the API server's
+  clock. So it's followed once, and not by a node whose cable was cut until
+  later. It's on the `Node` and not the `Machine` because a node can't read
+  another's `Node`, with no permissions to keep up.
 - **The installer** asks the site's server, which
   [signs its answer](node-attestation.md#announcing-a-machine). It knows the
   server's key from the machine config, which it fetches and checks against the
@@ -363,6 +370,8 @@ port, a server and a certificate authority for now.
 - **Patience.** It does nothing for the first 10 minutes after it starts or the
   API server comes back, so a power cut at the site isn't taken for broken
   nodes.
+- **No guessing.** If two nodes say that they're on the same machine, neither is
+  repaired. A node taken over could say that of another's machine.
 - **A memory.** Attempts are kept on the `Machine` until the node has been Ready
   for a day. A flapping node moves up the steps and is set aside, not rebooted
   for ever.
@@ -376,7 +385,7 @@ port, a server and a certificate authority for now.
 
 | Who | Could | Couldn't |
 | --- | --- | --- |
-| Someone who can write `Machine`s | Reboot and reinstall every node at once. The limits are the operator's, and this goes around it | Wipe a machine whose signed config doesn't allow it, or change its OS or config |
+| Someone who can write `Machine`s and `Node`s | Reboot and reinstall every node at once. The limits are the operator's, and this goes around it | Wipe a machine whose signed config doesn't allow it, or change its OS or config |
 | Someone on the node network | Keep nodes from being repaired | Give orders: answers are signed |
 | Someone with a BMC's password | Turn that machine off, or boot something else on it | Open its `/var` from another OS, if the firmware only trusts the site's key |
 

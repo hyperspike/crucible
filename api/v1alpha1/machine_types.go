@@ -53,11 +53,56 @@ type MachineSpec struct {
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9.:_-]*$`
 	// +optional
 	Reinstall string `json:"reinstall,omitempty"`
+
+	// paused keeps the operator from repairing the machine's node, for
+	// maintenance. It also forgets the repairs so far, so a machine that was
+	// set aside gets another chance once it's no longer paused.
+	// +optional
+	Paused bool `json:"paused,omitempty"`
 }
 
-// MachineStatus is what the machine said of itself. Only what's in certificate
-// and certificateIssuer is proved: the rest is the word of the software that
-// ran on it.
+// What a node's agent and the operator tell each other, in annotations of the
+// Node. A node can read and write only its own.
+const (
+	// AnnotationMachine is the ID of the machine that the node runs on.
+	AnnotationMachine = "crucible.hyperspike.io/machine"
+	// AnnotationBoot is the kernel's ID of the node's current boot.
+	AnnotationBoot = "crucible.hyperspike.io/boot"
+	// AnnotationReboot orders the node to reboot, if it's the ID of its current
+	// boot. So an order is good once.
+	AnnotationReboot = "crucible.hyperspike.io/reboot"
+	// AnnotationRebootBefore is when that order runs out, in Unix time. A node
+	// that was cut off and is back doesn't follow an old one.
+	AnnotationRebootBefore = "crucible.hyperspike.io/reboot-before"
+)
+
+// ConditionHealthy says whether the machine's node is Ready, and if not, what
+// is done about it.
+const ConditionHealthy = "Healthy"
+
+// RepairStep is something done to a broken node.
+// +kubebuilder:validation:Enum=Reboot;SetAside
+type RepairStep string
+
+const (
+	// RepairReboot tells the node to reboot.
+	RepairReboot RepairStep = "Reboot"
+	// RepairSetAside leaves the node to a person.
+	RepairSetAside RepairStep = "SetAside"
+)
+
+// MachineRepair is the last step of a repair.
+type MachineRepair struct {
+	// step that was taken.
+	Step RepairStep `json:"step"`
+
+	// since is when it was taken.
+	Since metav1.Time `json:"since"`
+}
+
+// MachineStatus is what the machine said of itself, and how its node is. Of
+// what it said, only certificate and certificateIssuer are proved: the rest is
+// the word of the software that ran on it.
 type MachineStatus struct {
 	// certificate says whether a maker vouches for the machine's TPM.
 	// +optional
@@ -112,12 +157,30 @@ type MachineStatus struct {
 	// for, such as a token to join with.
 	// +optional
 	LastAttested *metav1.Time `json:"lastAttested,omitempty"`
+
+	// nodeName is the node that says it runs on this machine.
+	// +optional
+	NodeName string `json:"nodeName,omitempty"`
+
+	// repair is the last thing the operator did to bring the node back. It's
+	// forgotten once the node has been Ready for a day.
+	// +optional
+	Repair *MachineRepair `json:"repair,omitempty"`
+
+	// conditions has Healthy, which says what's done about a node that isn't
+	// Ready.
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
 }
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:validation:XValidation:rule="self.metadata.name.matches('^[0-9a-f]{64}$')",message="a Machine's name is its ID, the SHA-256 of its TPM's endorsement key in lower-case hex"
 // +kubebuilder:printcolumn:name="Accepted",type=boolean,JSONPath=`.spec.accepted`
+// +kubebuilder:printcolumn:name="Node",type=string,JSONPath=`.status.nodeName`
+// +kubebuilder:printcolumn:name="Health",type=string,JSONPath=`.status.conditions[?(@.type=="Healthy")].reason`
 // +kubebuilder:printcolumn:name="TPM",type=string,JSONPath=`.status.certificate`
 // +kubebuilder:printcolumn:name="Model",type=string,JSONPath=`.status.model`
 // +kubebuilder:printcolumn:name="Serial",type=string,JSONPath=`.status.serial`

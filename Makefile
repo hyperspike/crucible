@@ -171,7 +171,8 @@ node-addons: kustomize ## Render Cilium, Multus, Whereabouts and CoreDNS for nod
 .PHONY: node-test-cluster
 node-test-cluster: node-image node-addons ## Make a Kubernetes cluster of four blank VMs, about 9 GB of memory (slow without KVM; needs the internet).
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
-	cp config/crd/bases/crucible.hyperspike.io_machines.yaml "$(NODE_IMAGE)/machines.yaml"
+	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/manager" ./cmd
+	cat config/crd/bases/*.yaml >"$(NODE_IMAGE)/crds.yaml"
 	$(NODE_TOOLS) python3 /node/test/cluster.py /image /keys
 
 ##@ Build
