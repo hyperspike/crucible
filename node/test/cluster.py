@@ -29,6 +29,7 @@ import urllib.request
 from collections import Counter
 from pathlib import Path
 
+import bmc
 from attest import TOKEN, CrucibleServer
 from install import INSTALLED, NO_PXE, REFUSED, site_dhcp
 from vm import KVM, PANIC, VM, Site, certify_tpm, firmware_variables
@@ -418,6 +419,64 @@ def repairs(program, cluster, checks, nodes, step):
         operator.stop()
 
 
+def powers(program, cluster, checks, nodes, step):
+    """A node that's off is turned on by its BMC, and one that hangs is restarted
+    by it, into the installer if that's the next step."""
+    *rest, worker = nodes
+    cluster.ask(nodes[0].name)
+    machine = checks.machine(worker.name)["metadata"]["name"]
+
+    def patch(spec):
+        cluster.kubectl("patch", "machines.crucible.hyperspike.io", machine, "--type=merge", "-p",
+                        json.dumps({"spec": spec}))
+
+    def condition(kind, reason):
+        conditions = {c["type"]: c for c in checks.machine(worker.name)["status"]["conditions"]}
+        assert conditions[kind]["reason"] == reason, conditions[kind]
+
+    def repaired(how):
+        condition("Healthy", "Ready")
+        repair = checks.machine(worker.name)["status"]["repair"]
+        assert repair["step"] == how and "power" in repair, repair
+
+    controller = bmc.BMC(worker, 18443)
+    operator = Operator(program, cluster, "Automatic", wait="5m")
+    try:
+        username, password = bmc.LOGIN
+        cluster.apply(json.dumps({
+            "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "bmc", "namespace": "default"},
+            "type": "kubernetes.io/basic-auth", "stringData": {"username": username, "password": password}}))
+        # Pausing it makes the operator forget what it did so far.
+        patch({"paused": True, "bmc": {"address": controller.address, "credentialsSecretRef": {"name": "bmc"}}})
+        eventually("the operator can use the BMC", lambda: condition("PowerControl", "Usable"), nodes)
+
+        def forgotten():
+            assert "repair" not in checks.machine(worker.name)["status"], "it still has a repair"
+        eventually("the last repair is forgotten", forgotten, nodes)
+        patch({"paused": None})
+
+        controller.cut()
+        bmc.wait_for(controller, ["On"], MINUTES)
+        eventually("it's back", lambda: repaired("Reboot"), rest)
+        step("a node that was off was turned on by its BMC, and is Ready")
+
+        # Nothing in it runs any more, so it can't follow an order.
+        worker.vm.command("stop")
+        bmc.wait_for(controller, ["On", "ForceRestart, from the network"], MINUTES)
+        operator.stop()
+        operator = Operator(program, cluster, "Automatic", wait="40m")
+        eventually("it's back", lambda: repaired("Reinstall"), rest)
+        assert "reset /var, so the node joins again" in worker.vm.output(), "it wasn't reinstalled"
+        assert len(controller.said) == 2, f"the BMC was told {controller.said}"
+        step("a node that hung was reinstalled through its BMC, and is Ready")
+    except AssertionError:
+        print("--- crucible-operator ---", operator.log.read_text()[-6000:], f"the BMC was told {controller.said}", sep="\n")
+        raise
+    finally:
+        operator.stop()
+        controller.stop()
+
+
 class Checks:
     def __init__(self, cluster):
         self.cluster = cluster
@@ -706,6 +765,7 @@ def main():
             step("each came back with what was written meanwhile")
 
             repairs(image / "manager", cluster, checks, nodes, step)
+            powers(image / "manager", cluster, checks, nodes, step)
         except AssertionError as e:
             print(f"FAIL: {e}")
             describe(cluster)

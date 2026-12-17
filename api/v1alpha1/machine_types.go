@@ -59,6 +59,56 @@ type MachineSpec struct {
 	// set aside gets another chance once it's no longer paused.
 	// +optional
 	Paused bool `json:"paused,omitempty"`
+
+	// bmc is the machine's management controller. With it the operator can
+	// repair a node that's off, or that doesn't follow orders.
+	// +optional
+	BMC *BMC `json:"bmc,omitempty"`
+}
+
+// BMC is how to reach a machine's management controller, over Redfish.
+type BMC struct {
+	// address of the BMC, such as https://10.0.0.21.
+	// +kubebuilder:validation:MaxLength=255
+	// +kubebuilder:validation:Pattern=`^https://[^/?#@\s]+/?$`
+	// +required
+	Address string `json:"address"`
+
+	// credentialsSecretRef names a Secret of the type kubernetes.io/basic-auth
+	// in the Machine's namespace, with the username and password.
+	// +required
+	CredentialsSecretRef LocalSecretReference `json:"credentialsSecretRef"`
+
+	// certificateSHA256 is the SHA-256 of the BMC's certificate, in hex. Without
+	// it the operator keeps to the certificate that it saw first. Set it if the
+	// BMC got another one.
+	// +kubebuilder:validation:Pattern=`^[0-9a-fA-F]{64}$`
+	// +optional
+	CertificateSHA256 string `json:"certificateSHA256,omitempty"`
+
+	// serial is the machine's serial number as the BMC has it, if that isn't
+	// the one in the status. The operator touches no machine with another.
+	// +kubebuilder:validation:MaxLength=128
+	// +optional
+	Serial string `json:"serial,omitempty"`
+}
+
+// LocalSecretReference names a Secret in the same namespace.
+type LocalSecretReference struct {
+	// name of the Secret.
+	// +kubebuilder:validation:MinLength=1
+	// +required
+	Name string `json:"name"`
+}
+
+// BMCStatus is what's remembered of a BMC.
+type BMCStatus struct {
+	// address that the rest is about.
+	Address string `json:"address"`
+
+	// certificateSHA256 is the certificate that it had when the operator first
+	// saw it.
+	CertificateSHA256 string `json:"certificateSHA256"`
 }
 
 // What a node's agent and the operator tell each other, in annotations of the
@@ -84,6 +134,9 @@ const (
 // is done about it.
 const ConditionHealthy = "Healthy"
 
+// ConditionPowerControl says whether the operator can use the machine's BMC.
+const ConditionPowerControl = "PowerControl"
+
 // RepairStep is something done to a broken node.
 // +kubebuilder:validation:Enum=Reboot;Reinstall;SetAside
 type RepairStep string
@@ -106,6 +159,11 @@ type MachineRepair struct {
 	// since is when it was taken. The boot server gives each reinstall once,
 	// and tells them apart by this.
 	Since metav1.Time `json:"since"`
+
+	// power is when the BMC turned the machine on or restarted it for this
+	// step, if it did. The step has its time from then on.
+	// +optional
+	Power *metav1.Time `json:"power,omitempty"`
 }
 
 // MachineStatus is what the machine said of itself, and how its node is. Of
@@ -175,8 +233,12 @@ type MachineStatus struct {
 	// +optional
 	Repair *MachineRepair `json:"repair,omitempty"`
 
+	// bmc is what's remembered of the machine's BMC.
+	// +optional
+	BMC *BMCStatus `json:"bmc,omitempty"`
+
 	// conditions has Healthy, which says what's done about a node that isn't
-	// Ready.
+	// Ready, and PowerControl, which says whether the BMC can be used.
 	// +listType=map
 	// +listMapKey=type
 	// +optional

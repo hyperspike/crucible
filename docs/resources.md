@@ -87,13 +87,15 @@ kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
 | `spec.varKey` | For a disk that came from another machine: its key, encrypted to this machine's TPM by `crucible recovery transfer`. Remove it once the node has started. |
 | `spec.reinstall` | Writes the OS again the next time the machine boots the installer, and keeps `/var`. Any new value, such as the date, orders it once more. Without it, the installer only writes to a machine that has a node if that node's OS is damaged. |
 | `spec.paused` | Keeps the operator from [repairing](#repair) the node, for maintenance. It also forgets earlier repairs. |
+| `spec.bmc` | Its management controller, see [Power](#power) |
 | `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
 | `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |
 | `status.endorsementKey`, `endorsementCertificate`, `attestationKey`, `recoveryRecord` | What `crucible recovery transfer` needs. None of it is secret. |
 | `status.lastAnnounced`, `lastAttested` | When it last booted the installer, and last got what it asked for |
 | `status.nodeName` | The node that says it runs on this machine |
 | `status.repair` | The last [repair](#repair), and when it was done |
-| `status.conditions` | `Healthy`, see [Repair](#repair) |
+| `status.bmc` | The certificate that its [BMC](#power) had first |
+| `status.conditions` | `Healthy`, see [Repair](#repair), and `PowerControl`, see [Power](#power) |
 
 Deleting a Machine, or no longer accepting it, keeps it from getting another
 token. It doesn't remove a node that has already joined.
@@ -145,8 +147,8 @@ reason.
   order with `spec.reinstall` keeps all of `/var`.
 - **A node that was installed before this, or not from the network,** may have
   no boot entry for the installer. It just reboots, and is then set aside.
-- **A node that's off or can't reach the API server isn't repaired.** It never
-  gets the order, and is set aside. Cutting its power from here comes next.
+- **A node that's off or can't reach the API server** never gets the order.
+  Without a [BMC](#power), it's set aside.
 - **A cluster's first node has no `Machine`,** because it was there before the
   cluster. The boot server wrote one to `--secrets`, as
   `<machine ID>.announced.json`: apply it in the namespace of the others. Until
@@ -158,3 +160,48 @@ the 5, 15 and 10 minutes. A reinstalled node gets every image again, so allow
 more than 15 minutes if the site's link or its servers' firmware is slow. One
 that's set aside and comes back after all is `Ready` again, but if it breaks
 within a day, it isn't repaired.
+
+### Power
+
+With a machine's BMC, its management controller, the operator can also repair a
+node that's off, hangs, or is cut off. The BMC has to speak Redfish.
+
+```yaml
+apiVersion: v1
+kind: Secret
+metadata: {name: bmc-r1-u21, namespace: <the Machine's>}
+type: kubernetes.io/basic-auth
+stringData: {username: crucible, password: ...}
+```
+
+```sh
+kubectl patch machine <ID> --type merge -p \
+  '{"spec":{"bmc":{"address":"https://10.0.0.21","credentialsSecretRef":{"name":"bmc-r1-u21"}}}}'
+```
+
+| Field | Meaning |
+| --- | --- |
+| `address` | `https://` and the BMC's address |
+| `credentialsSecretRef` | A Secret of the type `kubernetes.io/basic-auth` in the same namespace. No other type is used, so that nobody who can write `Machine`s can have any other Secret sent to an address of theirs |
+| `certificateSHA256` | The BMC's certificate. Without it, the operator keeps to the one it saw first, which is in `status.bmc`. Set it if the BMC got a new one, or if you don't trust the network the first time |
+| `serial` | The machine's serial number as the BMC has it, if that's another than `status.serial` |
+
+The operator asks each BMC once an hour, and says in the `PowerControl` condition
+whether it can use it. In `Automatic` mode it uses it during a repair:
+
+- **A node that's off is turned on** at once.
+- **A node that's on** has a third of `--node-repair-wait` to follow its order. If
+  it's still in the same boot then, the BMC restarts it. For a reinstall, the
+  BMC has it boot from the network, once.
+- **Each step does this once,** and has the whole wait from then on. If a node
+  didn't answer after its BMC restarted it, it's reinstalled without waiting for
+  it to follow the order.
+- **The [limits](#repair) are the same.** If the whole site is off, nothing is
+  turned on: have the servers' firmware do that when the power is back.
+
+Before you turn a server off for maintenance, set `spec.paused`, or the operator
+turns it on again.
+
+The user needs the right to control power and to set the boot device, which is
+`Operator` on most BMCs. Put the BMCs on a network that only the operator and
+your admins can reach.

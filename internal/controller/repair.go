@@ -79,6 +79,9 @@ const (
 	// the API when time runs out.
 	repairPoll = 15 * time.Second
 
+	// powerTimeout is how long a BMC may take. It holds up the other nodes.
+	powerTimeout = time.Minute
+
 	controlPlaneLabel = "node-role.kubernetes.io/control-plane"
 )
 
@@ -132,7 +135,21 @@ type verdict struct {
 	message string
 	// reboot is the node to order a reboot of, for the step in repair.
 	reboot *corev1.Node
+	// power says when to use the machine's BMC for that step.
+	power powerUse
 }
+
+// powerUse is when to use a BMC.
+type powerUse int
+
+const (
+	powerNever powerUse = iota
+	// powerIfOff turns the machine on. The node may still be rebooting, or
+	// about to.
+	powerIfOff
+	// powerAnyway restarts it as well, since the node isn't following orders.
+	powerAnyway
+)
 
 // Reconcile looks at every node and Machine.
 func (r *RepairReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.Result, error) {
@@ -180,6 +197,22 @@ func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdic
 			return fmt.Errorf("order a reboot of %s: %w", v.reboot.Name, err)
 		}
 	}
+	if v.power != powerNever {
+		did, err := r.usePower(ctx, now, v)
+		switch {
+		case err != nil:
+			v.message += "; its BMC can't help: " + err.Error()
+		case did:
+			v.message += ", and its BMC started it"
+		}
+	} else if isStep(v.reason) && v.repair.Power != nil {
+		v.message += ", and its BMC started it"
+	}
+	return r.record(ctx, v)
+}
+
+// record writes what was decided to the Machine's status.
+func (r *RepairReconciler) record(ctx context.Context, v verdict) error {
 	before := v.machine.DeepCopy()
 	m := v.machine
 	m.Status.NodeName, m.Status.Repair = v.node, v.repair
@@ -200,8 +233,38 @@ func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdic
 	if was := meta.FindStatusCondition(before.Status.Conditions, v1alpha1.ConditionHealthy); was == nil || was.Reason != v.reason {
 		logf.FromContext(ctx).Info("machine", "machine", m.Name, "node", v.node, "reason", v.reason, "message", v.message)
 	}
-	// The boot server writes the rest of the status, so only what changed.
-	return client.IgnoreNotFound(r.Client.Status().Patch(ctx, m, client.MergeFrom(before)))
+	// The boot server writes the rest of the status, so only what changed. The
+	// conditions are written whole, and one of them is the BMCReconciler's.
+	patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
+	return client.IgnoreNotFound(r.Client.Status().Patch(ctx, m, patch))
+}
+
+// usePower has the machine's BMC start it if that's needed, and returns whether
+// it did.
+func (r *RepairReconciler) usePower(ctx context.Context, now time.Time, v verdict) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, powerTimeout)
+	defer cancel()
+	system, err := bmcSystem(ctx, r.Reader, v.machine)
+	if err != nil {
+		return false, err
+	}
+	if !system.Off && v.power != powerAnyway {
+		return false, nil
+	}
+	// Recorded first, so that it's done once. If the operator stops in between,
+	// the next step follows.
+	v.repair.Power = &metav1.Time{Time: now}
+	if err := r.record(ctx, v); err != nil {
+		v.repair.Power = nil
+		return false, fmt.Errorf("record that it's used: %w", err)
+	}
+	if err := system.Start(ctx, v.repair.Step == v1alpha1.RepairReinstall); err != nil {
+		v.repair.Power = nil
+		return false, err
+	}
+	logf.FromContext(ctx).Info("started a machine through its BMC", "machine", v.machine.Name, "node", v.node,
+		"step", v.repair.Step, "wasOff", system.Off)
+	return true, nil
 }
 
 func (o RepairOptions) wait() time.Duration { return cmp.Or(o.Wait, DefaultRepairWait) }
@@ -248,6 +311,7 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 		}
 		node := found[0]
 		ready, changed := readiness(node)
+		dead := v.repair != nil && v.repair.Power != nil && unanswered(node)
 		if v.machine.Spec.Paused {
 			v.repair = nil
 		}
@@ -287,9 +351,34 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 				}
 			}
 		}
+		v.power = o.power(now, node, v, dead)
 		verdicts = append(verdicts, v)
 	}
 	return verdicts
+}
+
+// power says when to use the BMC for a step that's under way. A node is dead if
+// it didn't answer after the last step used it.
+func (o RepairOptions) power(now time.Time, node *corev1.Node, v verdict, dead bool) powerUse {
+	if o.Mode != RepairAutomatic || v.machine.Spec.BMC == nil || !isStep(v.reason) || v.repair.Power != nil {
+		return powerNever
+	}
+	// A node takes up to a minute to see its order, and then minutes to shut
+	// down and through its firmware.
+	if dead || unanswered(node) && now.Sub(v.repair.Since.Time) >= o.wait()/3 {
+		return powerAnyway
+	}
+	return powerIfOff
+}
+
+// isStep says whether a repair is under way.
+func isStep(reason string) bool { return reason == reasonRebooting || reason == reasonReinstalling }
+
+// unanswered says whether the node is still in the boot that it was ordered to
+// end, as far as it has said.
+func unanswered(n *corev1.Node) bool {
+	order := n.Annotations[v1alpha1.AnnotationReboot]
+	return order != "" && order == n.Annotations[v1alpha1.AnnotationBoot]
 }
 
 // nextStep is what to try after the last step, which didn't help for long.
@@ -329,7 +418,14 @@ func would(step v1alpha1.RepairStep) (reason, message string) {
 // isUnderWay says whether the last step still has time to help.
 func (o RepairOptions) isUnderWay(now time.Time, m *v1alpha1.Machine) bool {
 	r := m.Status.Repair
-	return r != nil && r.Step != v1alpha1.RepairSetAside && now.Sub(r.Since.Time) < o.wait()
+	if r == nil || r.Step == v1alpha1.RepairSetAside {
+		return false
+	}
+	since := r.Since
+	if r.Power != nil {
+		since = *r.Power
+	}
+	return now.Sub(since.Time) < o.wait()
 }
 
 func tooManyBroken(nodes []corev1.Node) bool {

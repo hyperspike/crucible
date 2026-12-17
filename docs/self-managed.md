@@ -337,7 +337,9 @@ controller) to set a one-time network boot and power-cycle it. Replace
 rollouts, reprovisioning and health-check remediation on bare metal all
 depend on this.
 
-- **Redfish** is the API crucible uses: a DMTF standard, over HTTPS.
+- **Redfish** is the API crucible uses: a DMTF standard, over HTTPS. [Repair
+  uses it](resources.md#power) to turn a machine on, restart it, or boot it from
+  the network. The rest of this section isn't built.
 - **IPMI over the network** is the fallback for older BMCs. Its
   authentication is weak (RAKP lets an attacker recover password hashes,
   and some BMCs allow cipher 0), so BMCs belong on an isolated management
@@ -373,7 +375,7 @@ what decides who gets secrets.
   accepted machine that has just attested. It is never in the boot image.
 
 The [`Machine`](resources.md#machine) kind is the inventory. A person accepting
-a machine, the TPM's certificate and the facts are built; the pool, the BMC and
+a machine, the TPM's certificate, the facts and the BMC are built; the pool and
 the policy aren't. This is what it will become:
 
 ```yaml
@@ -383,7 +385,7 @@ spec:
   accepted: true
   bmc:
     address: https://10.0.0.21
-    credentialsSecretRef: {name: bmc-r1-u21}   # written by the agent's enrolment
+    credentialsSecretRef: {name: bmc-r1-u21}   # to be written by the agent's enrolment
   installDisk: {minSize: 400Gi, model: "SAMSUNG*"}
 status:
   phase: Provisioned       # Pending | Accepted | Installing | Provisioned
