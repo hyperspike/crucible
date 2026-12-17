@@ -60,7 +60,7 @@ func Handler(dir, machines string, log *slog.Logger) (http.Handler, error) {
 		}
 		// Before a machine is known, this line is where its ID is found.
 		log := log.With("machine", strings.TrimSuffix(file, ".json"), "to", r.RemoteAddr)
-		contents, err := os.ReadFile(filepath.Join(machines, file))
+		contents, err := os.ReadFile(filepath.Join(machines, file)) //nolint:gosec // machineFile allows no separators
 		if err != nil {
 			log.Error("no config for this machine", "error", err)
 			http.NotFound(w, r)
@@ -68,7 +68,7 @@ func Handler(dir, machines string, log *slog.Logger) (http.Handler, error) {
 		}
 		log.Info("serving a machine config")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(contents)
+		_, _ = w.Write(contents) //nolint:gosec // it's served as JSON, not HTML
 	})
 	return mux, nil
 }

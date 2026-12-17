@@ -58,6 +58,10 @@ func accountInitAWS(ctx context.Context, args []string) error {
 	if opts.Region == "" || opts.Image == "" || opts.HubRole == "" {
 		return errors.New("--region, --image and --hub-role are required")
 	}
+	// Lambda's limits.
+	if *memory < 128 || *memory > 10240 {
+		return fmt.Errorf("--memory must be from 128 to 10240, not %d", *memory)
+	}
 	opts.MemoryMB = int32(*memory)
 	res, err := aws.InitAccount(ctx, opts)
 	if err != nil {

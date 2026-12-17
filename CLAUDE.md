@@ -86,7 +86,7 @@ another cluster's cloud resources.
   it exits, the kernel panics. Nothing in it may read from the network.
 - `test/integration/` — a hub and a workload API server (envtest): the
   hub's Seed controller runs a whole seed into the workload. Part of
-  `make test`.
+  `make test`; alone, `make test-integration`.
 - `examples/` — `hub-<cloud>/`, `workload-<cloud>/` (the Seed side and the
   cluster's own resources, for AWS, GCP, Azure and DigitalOcean), `fake/`.
   Tests parse them, so keep them valid.
@@ -102,8 +102,11 @@ make build           # manifests, generate, fmt, vet, then bin/manager
 make crucible        # bin/crucible, the CLI
 make seed-manifests  # dist/seed: what the seed image carries (needs helm, network)
 make helm-chart      # regenerate the Helm chart in dist/chart (needs kubebuilder)
-make test            # envtest + unit tests
-make lint            # golangci-lint
+make test            # both of the next two
+make test-unit       # unit tests, the controllers' against envtest
+make test-integration   # test/integration: a whole seed between two envtest API servers
+make lint            # golangci-lint, with gosec
+make gosec           # only gosec
 make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
 make node-test       # build the node image and boot it in a VM (needs Docker)
 make node-test-install  # install a blank VM over the network (needs Docker)

@@ -19,7 +19,7 @@ const (
 	federatedCredentialName = "kubernetes"
 	// tokenAudience is the audience Azure workload identity's projected
 	// ServiceAccount tokens carry.
-	tokenAudience = "api://AzureADTokenExchange"
+	tokenAudience = "api://AzureADTokenExchange" //nolint:gosec // not a credential
 
 	// Annotations Azure workload identity's webhook reads from a
 	// ServiceAccount to give its pods the managed identity's credentials.

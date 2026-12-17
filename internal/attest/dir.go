@@ -49,7 +49,7 @@ func (d Dir) Announce(_ context.Context, id Identity, facts Facts) error {
 	}
 	path := filepath.Join(string(d), id.ID+announcedSuffix)
 	m := v1alpha1.Machine{}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(path) //nolint:gosec // the ID is only hex digits
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		known, err := filepath.Glob(filepath.Join(string(d), "*"+announcedSuffix))
@@ -117,7 +117,7 @@ func (d Dir) Made(_ context.Context, machine Identity, cluster NewCluster) error
 		return err
 	}
 	ca := filepath.Join(string(d), machine.ID+caSuffix)
-	known, err := os.ReadFile(ca)
+	known, err := os.ReadFile(ca) //nolint:gosec // read checked the ID
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		if err := replace(ca, cluster.CA); err != nil {
@@ -132,6 +132,8 @@ func (d Dir) Made(_ context.Context, machine Identity, cluster NewCluster) error
 }
 
 // replace writes a file whole or not at all.
+//
+//nolint:gosec // The callers check the IDs in the path: they're only hex digits.
 func replace(path, text string) error {
 	f, err := os.CreateTemp(filepath.Dir(path), ".new-*")
 	if err != nil {
@@ -157,7 +159,7 @@ func (d Dir) read(machine string) (*dirFile, error) {
 	if !machineID.MatchString(machine) {
 		return nil, ErrNotAccepted
 	}
-	raw, err := os.ReadFile(filepath.Join(string(d), machine+".json"))
+	raw, err := os.ReadFile(filepath.Join(string(d), machine+".json")) //nolint:gosec // the ID is only hex digits
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, ErrNotAccepted
 	}

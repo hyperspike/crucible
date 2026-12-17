@@ -11,6 +11,7 @@ linters:
     - ginkgolinter
     - goconst
     - gocyclo
+    - gosec
     - govet
     - ineffassign
     - lll
@@ -35,6 +36,11 @@ linters:
           deny:
             - pkg: sort
               desc: Should be replaced with slices package
+    gosec:
+      excludes:
+        # Reading a file whose path isn't a constant: the CLI's flags, mostly.
+        # G703 still reports paths that come from a request.
+        - G304
     revive:
       rules:
         - name: comment-spacings
@@ -56,6 +62,10 @@ linters:
           - dupl
           - lll
         path: pkg/*
+      # Tests have fixed credentials, loose file modes and small numbers.
+      - linters:
+          - gosec
+        path: (_test\.go$|^test/)
     paths:
       - third_party$
       - builtin$

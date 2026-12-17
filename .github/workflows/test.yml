@@ -28,8 +28,18 @@ jobs:
         uses: actions/setup-go@4b73464bb391d4059bd26b0524d20df3927bd417 # v6.3.0
         with:
           go-version-file: go.mod
+          # With this file in the key, the cache is this workflow's own: the
+          # others' don't have what it compiles.
+          cache-dependency-path: |
+            go.mod
+            .github/workflows/test.yml
 
-      - name: Running Tests
+      - name: Unit tests
         run: |
           go mod tidy
-          make test
+          make test-unit
+
+      # Also when the unit tests fail, to see everything that's broken at once.
+      - name: Integration tests
+        if: ${{ !cancelled() }}
+        run: make test-integration
