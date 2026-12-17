@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -176,7 +177,12 @@ func (r *RepairReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 			brokenMachines.WithLabelValues(v.reason).Inc()
 			poll = repairPoll
 		}
-		errs = append(errs, r.carryOut(ctx, now(), v))
+		err := r.carryOut(ctx, now(), v)
+		if apierrors.IsConflict(err) {
+			// Something else wrote to it just now, which starts this again.
+			poll, err = time.Second, nil
+		}
+		errs = append(errs, err)
 	}
 	return ctrl.Result{RequeueAfter: poll}, errors.Join(errs...)
 }

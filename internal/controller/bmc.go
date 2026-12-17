@@ -8,6 +8,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -65,7 +66,11 @@ func (r *BMCReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.R
 	}
 	// The conditions are written whole, and one of them is the RepairReconciler's.
 	patch := client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})
-	return result, client.IgnoreNotFound(r.Client.Status().Patch(ctx, m, patch))
+	err := r.Client.Status().Patch(ctx, m, patch)
+	if apierrors.IsConflict(err) {
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
+	return result, client.IgnoreNotFound(err)
 }
 
 func (r *BMCReconciler) check(ctx context.Context, m *v1alpha1.Machine) error {
