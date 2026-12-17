@@ -310,6 +310,11 @@ def repairs(program, cluster, checks, nodes, step):
     def ordered(node):
         return "crucible.hyperspike.io/reboot" in cluster.get(f"/api/v1/nodes/{node.name}")["metadata"]["annotations"]
 
+    def broken(node):
+        conditions = cluster.get(f"/api/v1/nodes/{node.name}")["status"]["conditions"]
+        ready = next(c["status"] for c in conditions if c["type"] == "Ready")
+        assert ready != "True", f"{node.name} is still Ready"
+
     cluster.ask(nodes[0].name)
     operator = Operator(program, cluster, "Observe")
     try:
@@ -323,6 +328,8 @@ def repairs(program, cluster, checks, nodes, step):
 
         if len(nodes) > 3:
             freeze_kubelet(cluster, other.name)
+            # Before that only one is broken, and rebooting it would be right.
+            eventually("the API server knows that it's broken", lambda: broken(other), nodes)
             operator = Operator(program, cluster, "Automatic")
             eventually("both are noticed", lambda: [health(n, "TooManyBroken") for n in (other, worker)], nodes)
             time.sleep(60)
