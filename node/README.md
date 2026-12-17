@@ -77,6 +77,7 @@ kernel; after that a change to the Rust code only relinks it.
 - `test/cluster.py` — checks that four blank VMs become a cluster, the last three
   through its own `Machine`s, that pods on
   different nodes reach each other over Cilium and over a macvlan interface,
+  that a BGP router learns the API server's address,
   that a pod in another namespace can't have that interface, and that all of
   it comes back after every node reboots at once. Then it powers off each of the
   three control-plane nodes in turn.
@@ -148,6 +149,51 @@ answers. kubeadm's `controlPlaneEndpoint` (on the first node) and
 A control-plane node gives a new one the cluster's keys over port 7444; see
 [how it decides](../docs/self-managed.md#more-control-plane-nodes). The nodes'
 network has to let them reach that port, 6443, and etcd's 2379 and 2380.
+
+### An address for people
+
+With a router that speaks BGP, the API server gets one address that leads to
+whichever control-plane nodes work. Choose an address outside the nodes' network
+and a DNS name for it, and put both in the `ClusterConfiguration` in the first
+node's machine config. The other control-plane nodes get them from the cluster:
+
+```yaml
+apiServer:
+  certSANs: ["10.20.0.1", "k8s.example.com"]
+```
+
+Adding them later means making each API server's certificate anew.
+
+Then fill in
+[`api-address.yaml`](../config/addons/baremetal/api-address.yaml) and apply it
+after Cilium:
+
+| Placeholder | What it is |
+| --- | --- |
+| `CRUCIBLE_API_ADDRESS` | The address, IPv4 |
+| `CRUCIBLE_BGP_ASN` | The cluster's AS number, such as 64512. Private ones are 64512 to 65534 |
+| `CRUCIBLE_BGP_ROUTER` | The router's address on the nodes' network |
+| `CRUCIBLE_BGP_ROUTER_ASN` | The router's AS number, another one |
+
+Give the router the control-plane nodes as peers, and let it take nothing but
+that address from them. A node's word is all BGP has, and a node that announced
+another address would otherwise get its traffic.
+
+On a MikroTik router, for nodes 10.0.0.11 to 13 and the router at 10.0.0.1. This
+follows the manual for RouterOS 7.26 and **hasn't been tried on a device**. The
+test uses BIRD:
+
+```
+/routing/filter/rule/add chain=k8s-in rule="if (dst in 10.20.0.1/32) { accept }"
+/routing/bgp/instance/add name=k8s as=64513 router-id=10.0.0.1 multipath=3
+/routing/bgp/connection/add name=cp1 instance=k8s remote.address=10.0.0.11 remote.as=64512 local.role=ebgp input.filter=k8s-in
+/routing/bgp/connection/add name=cp2 instance=k8s remote.address=10.0.0.12 remote.as=64512 local.role=ebgp input.filter=k8s-in
+/routing/bgp/connection/add name=cp3 instance=k8s remote.address=10.0.0.13 remote.as=64512 local.role=ebgp input.filter=k8s-in
+```
+
+A route that reaches the end of a filter chain is rejected. The router's
+firewall has to let the nodes reach TCP port 179, and people port 6443 of the
+address. RouterOS 6 sets BGP up differently.
 
 ## /var
 

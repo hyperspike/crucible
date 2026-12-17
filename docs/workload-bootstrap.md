@@ -87,7 +87,46 @@ The principal still has to accept the agent: pivot, or whoever set up the
 principal, must allow the agent's namespace (`principal.allowed-namespaces`)
 for a Managed agent, or turn on namespace creation for Autonomous ones.
 
-### Renewing the agent's certificate
+## Git access
+
+argocd-agent doesn't carry git, so the workload's own Argo CD reads the
+cluster's repo, from the hub's Gitea for example. The Seed's `git` says
+which repo, and how to read it:
+
+```yaml
+spec:
+  git:
+    url: https://workloads.example.com/workloads/prod-use1.git
+    credentials:
+      name: prod-use1-git      # a Secret with the keys username and token
+    ca:
+      name: workload-git-ca    # a ConfigMap with the key ca.crt
+```
+
+Both are in the Seed's namespace, so a Seed can't hand out a Secret from
+another one. Leave `ca` out if the server's certificate is publicly trusted.
+On a hub [pivot](https://github.com/hyperspike/pivot) set up, `pivot workload
+add prod-use1` makes the repo, the Secret and its user, in the namespace
+`workloads`. Use a credential that can only read this cluster's repo: anyone
+who administers the workload can read it.
+
+The hub seals the token to the seed like the agent's key, and a Seed without
+a `publicKey` passes it in the clear in the same way. The seed writes it to
+the repository Secret `argocd/crucible-workload-repo` on the workload, and the
+CA to `argocd/argocd-tls-certs-cm`. It doesn't create an Application: add one
+that syncs the repo. A Seed whose Secret or ConfigMap is missing stays
+`Pending`, with reason `GitCredentials`.
+
+When the URL, the Secret or the ConfigMap changes, the hub launches the seed
+again, as it does to [renew the agent's
+certificate](#renewing-the-agents-certificate), which it renews too. It looks
+every ten minutes, and the workload can't pull with a revoked token until the
+seed has run, so let an old token live on for an hour or so when you rotate
+it. That works for a cluster that was bootstrapped without `git` as well, but
+update its seed function first: an older one ignores `git`, and the Seed would
+still say it was delivered.
+
+## Renewing the agent's certificate
 
 The agent's certificate lasts a year, and the hub renews it the same way
 it issued it: it launches the account's seed again. A hub never holds

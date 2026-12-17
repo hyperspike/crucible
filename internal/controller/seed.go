@@ -14,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/seed"
@@ -54,6 +55,10 @@ const (
 	// maxRequeue bounds how long a Complete Seed sleeps, so a changed
 	// RenewBefore takes effect within a day.
 	maxRequeue = 24 * time.Hour
+	// gitPoll is how often a Complete Seed with spec.git checks whether
+	// its credentials changed. The hub doesn't watch Secrets, so that it
+	// never caches them.
+	gitPoll = 10 * time.Minute
 )
 
 func (r *SeedReconciler) clock() time.Time {
@@ -77,7 +82,7 @@ func (r *SeedReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.
 		return ctrl.Result{}, nil
 	case v1alpha1.SeedComplete:
 		wait := r.untilRenewal(s)
-		if wait > 0 {
+		if wait > 0 && !r.gitChanged(ctx, s) {
 			return ctrl.Result{RequeueAfter: wait}, nil
 		}
 		// Recorded before anything is launched, so a launch is never made
@@ -161,6 +166,10 @@ func (r *SeedReconciler) untilRenewal(s *v1alpha1.Seed) time.Duration {
 	if cert == nil || cert.NotAfter == nil {
 		return maxRequeue
 	}
+	longest := maxRequeue
+	if s.Spec.Git != nil {
+		longest = gitPoll
+	}
 	if req := s.Annotations[v1alpha1.AnnotationRenewAgent]; req != "" && req != cert.RenewRequest {
 		return 0
 	}
@@ -174,7 +183,77 @@ func (r *SeedReconciler) untilRenewal(s *v1alpha1.Seed) time.Duration {
 	if wait <= 0 {
 		return 0
 	}
-	return min(wait, maxRequeue)
+	return min(wait, longest)
+}
+
+// gitChanged reports whether a Complete Seed's spec.git, or what it names,
+// isn't what a seed last delivered, so the seed has to deliver it again.
+// After a launch that failed it waits for RenewRetry. Credentials that
+// can't be read aren't a change: the workload keeps the ones it has.
+func (r *SeedReconciler) gitChanged(ctx context.Context, s *v1alpha1.Seed) bool {
+	cert := s.Status.AgentCertificate
+	if s.Spec.Git == nil || cert == nil || cert.NotAfter == nil {
+		return false
+	}
+	if cert.LastAttempt != nil && meta.IsStatusConditionFalse(s.Status.Conditions, v1alpha1.ConditionAgentCertificateReady) &&
+		cert.LastAttempt.Add(orDefault(r.RenewRetry, DefaultRenewRetry)).After(r.clock()) {
+		return false
+	}
+	_, source, err := r.gitAccess(ctx, s)
+	if err != nil {
+		logf.FromContext(ctx).Error(err, "can't read spec.git's credentials; the workload keeps the ones it has")
+		return false
+	}
+	return s.Status.Git == nil || s.Status.Git.Source != source
+}
+
+// gitAccess reads what the Seed's spec.git names, and returns it with what
+// identifies it: see SeedGitStatus.Source.
+func (r *SeedReconciler) gitAccess(ctx context.Context, s *v1alpha1.Seed) (*seed.GitAccess, string, error) {
+	g := s.Spec.Git
+	secret := &corev1.Secret{}
+	key := types.NamespacedName{Namespace: s.Namespace, Name: g.Credentials.Name}
+	if err := r.Providers.Reader.Get(ctx, key, secret); err != nil {
+		return nil, "", fmt.Errorf("spec.git.credentials: secret %s: %w", key, err)
+	}
+	access := &seed.GitAccess{URL: g.URL, Username: string(secret.Data["username"]), Token: secret.Data["token"]}
+	if access.Username == "" || len(access.Token) == 0 {
+		return nil, "", fmt.Errorf("spec.git.credentials: secret %s needs the keys username and token", key)
+	}
+	source := fmt.Sprintf("%s secret/%s@%s", g.URL, secret.UID, secret.ResourceVersion)
+	if g.CA != nil {
+		cm := &corev1.ConfigMap{}
+		key := types.NamespacedName{Namespace: s.Namespace, Name: g.CA.Name}
+		if err := r.Providers.Reader.Get(ctx, key, cm); err != nil {
+			return nil, "", fmt.Errorf("spec.git.ca: configMap %s: %w", key, err)
+		}
+		if access.CA = []byte(cm.Data["ca.crt"]); len(access.CA) == 0 {
+			return nil, "", fmt.Errorf("spec.git.ca: configMap %s has no key ca.crt", key)
+		}
+		source += fmt.Sprintf(" configmap/%s@%s", cm.UID, cm.ResourceVersion)
+	}
+	return access, source, nil
+}
+
+// git seals the Seed's git access to the seed, and records it as pending.
+// It returns nil for a Seed without spec.git.
+func (r *SeedReconciler) git(ctx context.Context, s *v1alpha1.Seed) (*seed.GitPayload, error) {
+	if s.Spec.Git == nil {
+		return nil, nil
+	}
+	access, source, err := r.gitAccess(ctx, s)
+	if err != nil {
+		return nil, err
+	}
+	sealed, err := access.Seal(s.Spec.Cluster, s.Spec.PublicKey)
+	if err != nil {
+		return nil, fmt.Errorf("spec.git: %w", err)
+	}
+	if s.Status.Git == nil {
+		s.Status.Git = &v1alpha1.SeedGitStatus{}
+	}
+	s.Status.Git.PendingSource = source
+	return sealed, nil
 }
 
 // renew launches the seed in renewal mode, and follows it back to
@@ -209,6 +288,9 @@ func (r *SeedReconciler) renew(ctx context.Context, s *v1alpha1.Seed, launcher s
 	if payload.Agent, err = r.agent(ctx, s); err != nil {
 		return r.renewalFailed(ctx, s, launcher, "AgentCredentials", err.Error())
 	}
+	if payload.Git, err = r.git(ctx, s); err != nil {
+		return r.renewalFailed(ctx, s, launcher, "GitCredentials", err.Error())
+	}
 	id, err := launcher.Launch(ctx, s, payload)
 	if err != nil {
 		return r.renewalFailed(ctx, s, launcher, "LaunchFailed", err.Error())
@@ -229,14 +311,20 @@ func (r *SeedReconciler) renewalFailed(ctx context.Context, s *v1alpha1.Seed, la
 	if cert := s.Status.AgentCertificate; cert != nil {
 		cert.PendingNotAfter = nil
 	}
+	if s.Status.Git != nil {
+		s.Status.Git.PendingSource = ""
+	}
 	return r.finishRenewal(ctx, s, metav1.ConditionFalse, reason, msg)
 }
 
-// promote records the certificate the launch that just succeeded
-// delivered.
+// promote records the certificate and git access the launch that just
+// succeeded delivered.
 func promote(s *v1alpha1.Seed) {
 	if cert := s.Status.AgentCertificate; cert != nil && cert.PendingNotAfter != nil {
 		cert.NotAfter, cert.PendingNotAfter = cert.PendingNotAfter, nil
+	}
+	if git := s.Status.Git; git != nil && git.PendingSource != "" {
+		git.Source, git.PendingSource = git.PendingSource, ""
 	}
 }
 
@@ -265,6 +353,9 @@ func (r *SeedReconciler) launch(ctx context.Context, s *v1alpha1.Seed, launcher 
 	}
 	if payload.Agent, err = r.agent(ctx, s); err != nil {
 		return r.finish(ctx, s, metav1.ConditionFalse, "AgentCredentials", err.Error())
+	}
+	if payload.Git, err = r.git(ctx, s); err != nil {
+		return r.finish(ctx, s, metav1.ConditionFalse, "GitCredentials", err.Error())
 	}
 	launchID, err := launcher.Launch(ctx, s, payload)
 	if err != nil {

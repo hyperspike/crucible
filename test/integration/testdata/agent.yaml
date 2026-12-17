@@ -30,3 +30,12 @@ spec:
     metadata: {labels: {app: argocd-agent-agent}}
     spec:
       containers: [{name: agent, image: argocd-agent}]
+---
+# Argo CD's, which the seed adds the CA of the workload's git server to.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: argocd-tls-certs-cm
+  namespace: argocd
+  labels:
+    app.kubernetes.io/part-of: argocd

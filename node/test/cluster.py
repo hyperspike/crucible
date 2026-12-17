@@ -46,7 +46,12 @@ BOOT = f"{NETWORK}.2"  # crucible netboot's address
 MACHINES = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/machines"
 POD_SUBNET = "10.244.0.0/16"
 STORAGE = "192.168.200."  # the range in storage.yaml
-ADDONS = {"CRUCIBLE_API_HOST": "127.0.0.1", "CRUCIBLE_API_PORT": "7443", "CRUCIBLE_DNS_SERVICE_IP": "10.96.0.10"}
+# For people, who know nothing of 127.0.0.1:7443. Only BGP leads there.
+ADDRESS, ADDRESS_NAME = "10.20.0.1", "k8s.site.test"
+NODES_ASN, ROUTER_ASN = 64512, 64513
+ADDONS = {"CRUCIBLE_API_ADDRESS": ADDRESS, "CRUCIBLE_BGP_ASN": str(NODES_ASN),
+          "CRUCIBLE_BGP_ROUTER": f"{NETWORK}.1", "CRUCIBLE_BGP_ROUTER_ASN": str(ROUTER_ASN),
+          "CRUCIBLE_API_HOST": "127.0.0.1", "CRUCIBLE_API_PORT": "7443", "CRUCIBLE_DNS_SERVICE_IP": "10.96.0.10"}
 CONTROL_PLANE = [f"{pod}-{name}" for name in CONTROL_PLANES
                  for pod in ("etcd", "kube-apiserver", "kube-controller-manager", "kube-scheduler")]
 
@@ -64,6 +69,23 @@ def make_networks():
     leases = {MAC[name]: address for name, address in NODES.items()}
     threading.Thread(target=site_dhcp, args=("node", f"{NETWORK}.1", leases), daemon=True).start()
     run("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NETWORK}.0/24", "!", "-o", "node", "-j", "MASQUERADE")
+
+
+def start_router(work):
+    """The site's router. It takes one address from the nodes, and nothing
+    else."""
+    (work / "bird.conf").write_text(f"""
+        router id {NETWORK}.1;
+        protocol device {{ }}
+        protocol kernel {{ ipv4 {{ import none; export all; }}; merge paths on; }}
+        protocol bgp nodes {{
+            local {NETWORK}.1 as {ROUTER_ASN};
+            neighbor range {NETWORK}.0/24 as {NODES_ASN};
+            direct;
+            ipv4 {{ import where net = {ADDRESS}/32; export none; }};
+        }}
+        """)
+    return subprocess.Popen(["bird", "-f", "-c", str(work / "bird.conf"), "-s", str(work / "bird.ctl")])
 
 
 def tap(bridge, index):
@@ -134,7 +156,8 @@ class Cluster:
                 # CoreDNS is an add-on the seed installs, and Cilium
                 # replaces kube-proxy.
                 {"apiVersion": api, "kind": "ClusterConfiguration", "kubernetesVersion": KUBERNETES,
-                 "controlPlaneEndpoint": API, "networking": {"podSubnet": POD_SUBNET},
+                 "controlPlaneEndpoint": API,
+                 "apiServer": {"certSANs": [ADDRESS, ADDRESS_NAME]}, "networking": {"podSubnet": POD_SUBNET},
                  "proxy": {"disabled": True}, "dns": {"disabled": True}},
                 kubelet,
             ]
@@ -293,6 +316,15 @@ class Checks:
             healthy = [e["endpoint"] for e in json.loads(shown) if e["health"]]
             assert len(healthy) == len(CONTROL_PLANES), f"{name} sees only {healthy}"
 
+    def address(self, names=tuple(CONTROL_PLANES)):
+        """The address leads to these nodes and no others, and an API server
+        answers there with a certificate for it."""
+        routes = set(re.findall(r"via ([\d.]+)", run("ip", "route", "show", ADDRESS).decode()))
+        assert routes == {NODES[name] for name in names}, f"{ADDRESS} leads to {routes}"
+        for host in (ADDRESS, ADDRESS_NAME):
+            with socket.create_connection((ADDRESS, 6443), timeout=5) as s:
+                self.cluster.tls.wrap_socket(s, server_hostname=host).close()
+
     def write(self, value):
         self.cluster.apply(json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "data": {"lost": value},
                                        "metadata": {"name": "written", "namespace": "default"}}))
@@ -396,6 +428,7 @@ def main():
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
         make_networks()
+        router = start_router(Path(tmp))
         cp1, *others = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
         makers = Path(tmp) / "makers"
         certify_tpm(others[0].work / "tpm", makers)  # the rest have no certificate
@@ -465,6 +498,9 @@ def main():
             ca = eventually("Hubble has its certificates", checks.certificates, nodes)
             step("Hubble serves certificates this cluster made")
 
+            eventually("the API server's address is announced", checks.address, nodes)
+            step("the router sends the API server's address to every control-plane node")
+
             storage = (Path(__file__).parent / "storage.yaml").read_text()
             eventually("apply storage.yaml", lambda: cluster.apply(storage), nodes)
             eventually("pods reach each other", checks.network, nodes)
@@ -498,10 +534,12 @@ def main():
                 lost.vm.stop()  # as a power cut would
                 off = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
                 eventually("the API server takes writes", lambda n=lost: checks.write(n.name), rest)
+                eventually("the address leads to the other control-plane nodes",
+                           lambda up=[n for n in CONTROL_PLANES if n != lost.name]: checks.address(up), rest)
                 # Each kubelet only knows its own node's proxy.
                 eventually("the other nodes still report",
                            lambda since=off, up=[n.name for n in rest]: checks.renewed(since, up), rest)
-                step(f"the API server and the other nodes work without {lost.name}")
+                step(f"the API server, its address and the other nodes work without {lost.name}")
                 if lost is cp1:
                     # The only one in its config.
                     worker = nodes[-1]
@@ -515,6 +553,7 @@ def main():
                 eventually(f"{lost.name} returns", lambda since=back: checks.renewed(since), nodes)
                 cluster.ask(lost.name)
                 eventually(f"{lost.name} has what it missed", lambda n=lost: checks.written(n.name), nodes)
+                eventually("the address leads to it again", checks.address, nodes)
             step("each came back with what was written meanwhile")
         except AssertionError as e:
             print(f"FAIL: {e}")
@@ -530,6 +569,7 @@ def main():
                 if n.vm:
                     n.vm.stop()
             cluster.server.stop()
+            router.kill()
 
 
 if __name__ == "__main__":

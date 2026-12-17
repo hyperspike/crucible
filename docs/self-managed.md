@@ -478,6 +478,10 @@ key that would have to reach the node some other way.
   also gone when Cilium is down, so whoever repairs the cluster uses a
   control-plane node's address.
 
+  Only control-plane nodes whose own API server is ready announce it, so the
+  router stops using one that's lost within nine seconds. See [how to set it
+  up](../node/README.md#an-address-for-people).
+
 The API server's certificate has to have that address, and a DNS name for it,
 in `certSANs` from the start. `controlPlaneEndpoint` can't easily be changed
 later, because every kubeconfig has it.

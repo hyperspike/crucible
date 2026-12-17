@@ -242,7 +242,7 @@ COPY --from=udev /udev/usr/bin/udevadm /
 # What signs the kernel, makes a disk of the image and boots it in a VM.
 FROM ${DEBIAN} AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
+        bird2 dosfstools e2fsprogs gdisk iproute2 iptables mtools openssl ovmf python3 python3-virt-firmware \
         qemu-system-x86 sbsigntool swtpm tpm2-tools \
     && rm -rf /var/lib/apt/lists/*
 # For the cluster test.

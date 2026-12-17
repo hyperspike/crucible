@@ -92,6 +92,8 @@ if [ -n "${BAREMETAL:-}" ]; then
 
 	echo "baremetal: CoreDNS chart $COREDNS_CHART_VERSION"
 	coredns "$values" >"$OUT/40-coredns.yaml"
+	# Only for a site with a BGP router.
+	cp "$values/api-address.yaml" "$OUT/50-api-address.yaml"
 	check_no_private_keys
 	echo "wrote $OUT"
 	exit
