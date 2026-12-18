@@ -570,8 +570,5 @@ attacking it:
 - **Who holds the keys.** The firmware keys sign revocations, and a leaked
   site key can configure any node at the site. Whether the operator holds the
   site key itself or asks an HSM or KMS to sign.
-- **Losing every control-plane node.** The CA key is on their `/var`. A
-  backup has to be encrypted to the site's offline recovery key, with the
-  etcd snapshots.
 - **Firmware that measures oddly.** PCR 7 has to be the same after every
   boot. Only real hardware will show whether it is.

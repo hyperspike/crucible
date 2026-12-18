@@ -964,13 +964,11 @@ behind the user's back.
 A managed cloud does these for crucible. Self-managed, the cluster's own
 operator must, or the cluster fails in a way nothing above prevents.
 
-- **etcd backup and restore.** The operator takes etcd snapshots on a
-  schedule to object storage the cluster's identity can write, and the
-  design needs a restore: from losing one member (replace it), and from
-  losing every control-plane node (a new control plane restored from the
-  latest snapshot, driven from outside the dead cluster). Kine moves this
-  to the SQL database's own backups. A
-  [separate events store](#a-separate-store-for-events) isn't backed up.
+- **etcd backup and restore.** Snapshots on a schedule, off the cluster,
+  and a restore driven from outside it. See [Backup and
+  restore](#backup-and-restore). Kine moves this to the SQL database's own
+  backups. A [separate events store](#a-separate-store-for-events) isn't
+  backed up.
 - **Certificate expiry.** kubeadm's certificates last a year and are
   renewed on upgrade, so a cluster that isn't upgraded for a year stops.
   The operator renews them ahead of expiry (`kubeadm certs renew`, then a
@@ -1003,6 +1001,190 @@ operator must, or the cluster fails in a way nothing above prevents.
     from the network, runs `fwupdtool` once and boots it back.
   - fwupd's UEFI capsule path uses `BootNext`, as A/B upgrades do, so a
     node never has a firmware update and an OS upgrade in flight together.
+
+## Backup and restore
+
+Status: proposal. Item 5 of
+[#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
+cluster comes back after losing one control-plane node, and after losing
+all of them.
+
+**Losing one control-plane node of three** needs no backup. A person
+[retires](node-trust.md#replacing-a-control-plane-node) it, and a new
+machine joins and gets etcd's data from the other members. That's built.
+A snapshot is for when too few are left: no majority, or nothing at all. A
+cluster with one control-plane node is in that state as soon as it loses
+it.
+
+### What's in a snapshot
+
+- **etcd's data**, from etcd's snapshot API, with the hash etcd appends to
+  it.
+- **The cluster's keys**, the same ones a [new control-plane
+  node](#more-control-plane-nodes) gets: the keys of the cluster's CA, of
+  etcd's and of the front proxy's, and the one that signs service account
+  tokens. Without them, a restored cluster would need new certificates on
+  every node and new kubeconfigs for everyone.
+- **Where it came from**: the cluster, the node, etcd's revision, the time,
+  and the CA's hash.
+
+A [separate events store](#a-separate-store-for-events) isn't in it.
+
+**It's sealed to the site's recovery key,** with the hybrid HPKE suite
+that seals a disk's key (`internal/recovery`), in chunks so that a large
+snapshot never has to be in memory at once. Only that key's offline
+private half opens it. It's the same trust as now: whoever holds that key
+can already open every node's `/var`, where the same keys are. A cluster
+whose machine configs have no `recoveryKey` takes no snapshots, and its
+`Cluster` says so in a condition.
+
+### Who takes it
+
+**A control-plane node's agent,** on the operator's order, as it [removes
+an etcd member](node-trust.md#replacing-a-control-plane-node). Only
+control-plane nodes hold etcd's CA, and the operator doesn't get a
+certificate for it.
+
+1. On the schedule, the operator picks a control-plane node that's Ready
+   and whose member isn't a learner, and puts an order on its `Node`: an
+   ID, where to send it, and a deadline. One node at a time, so there's
+   one snapshot for each run, not one per member.
+2. The agent asks its own member for a snapshot through etcd's HTTP
+   gateway, checks etcd's hash, seals it, and sends it to each target.
+3. It says on its `Node` which targets have it, its revision and its size.
+   The operator writes that to the `Cluster`'s status.
+
+The `Cluster`'s `BackedUp` condition turns false when the latest snapshot
+that reached every target is older than twice the schedule, so someone is
+told before it matters.
+
+### Where it goes
+
+Off the cluster, to one target or both. Snapshots kept only in the
+cluster's own Ceph would be lost with it.
+
+**An S3 bucket**, from any S3-compatible store: MinIO, a NAS or a cloud.
+The operator holds the bucket's credentials, in a `Secret` or through the
+cluster's identity on a cloud. The agent doesn't. The operator puts a
+presigned `PUT` URL for one new object in the order, which lasts as long
+as the order does.
+
+**The [site servers](#site-servers)**, with a backup service of its own,
+apart from the others, as the key server is. The agent sends a snapshot
+over an [attestation](node-attestation.md), as it asks for its boot key, so
+the server knows which machine sent it. It takes snapshots only from
+machines that the cluster's list says are control-plane nodes, and keeps
+each cluster's apart. The site servers hold no cluster's credentials, so
+this needs none. Each server gets every snapshot, and neither needs the
+other.
+
+**The cluster can add snapshots but not remove them.** A cluster that's
+been taken over mustn't be able to destroy its own backups:
+
+- The operator's S3 credentials may only write. The bucket should have
+  object lock and versioning, and its lifecycle rules, not the cluster,
+  delete old snapshots. crucible checks neither, and says so in the docs.
+- A site server never overwrites a snapshot, and deletes them only by its
+  own rule: the last 48 and one a day for 30 days, per cluster, by
+  default.
+
+**Integrity.** Anyone who can write to a target can put something there
+that opens with the recovery key: the seal hides what's in it, but doesn't
+say who made it. On the site servers, attestation says which machine sent
+a snapshot. In a bucket, the restore shows each snapshot's source, and a
+person chooses. A snapshot from another cluster is refused, because its
+CA's hash isn't the one in the restore's machine config.
+
+### Restoring
+
+When too few control-plane nodes are left, nothing in the cluster can
+drive a restore. So a [seed](#who-serves-the-boot) does it, at the site, as
+it booted the first cluster. The private half of the recovery key never
+leaves the place it's kept.
+
+1. **A person picks a snapshot.** `crucible backup list` reads the targets
+   and shows each snapshot's cluster, node, revision and time.
+2. **They open it where the recovery key is.** `crucible backup open`
+   checks it and seals it again, to the seed's public key, as the hub
+   seals the agent's credentials to a seed. The clear snapshot is only in
+   that program's memory.
+3. **The seed is launched with the restore action** and that file. It
+   serves the boot as for a new cluster. The machine to restore onto gets a
+   signed config with `"action": "Restore"` and `controlPlane`, and the old
+   CA's hash. It may be the config of an old control-plane node, signed for
+   the new machine, so it gets that node's name and address.
+4. **The machine installs and attests to the seed.** The seed checks that
+   its config says `Restore` and that the CA in the snapshot is the one in
+   the config, then seals the snapshot to the machine's TPM and sends it,
+   as a control-plane node sends a new one the cluster's keys.
+5. **The machine restores.** It puts the cluster's keys in place, restores
+   etcd's data as a new cluster of one member, and starts the control plane
+   with the certificates it makes from those keys.
+6. **The rest comes back by itself.** Workers trust the same CA, and their
+   [proxies](#more-control-plane-nodes) find the API server at an address
+   they know, so they return without being touched. The operator, Argo CD
+   and the add-ons are in the snapshot. More control-plane nodes join as
+   they did before, once a person retires the lost ones' `Machine`s.
+
+The seed's work ends once the API server answers and the operator is
+Ready. Anything written after the snapshot is lost, apart from what Argo
+CD writes again from git.
+
+**What a restore brings back that it shouldn't.** The cluster's state goes
+back to the time of the snapshot:
+
+- **Orders** to nodes have deadlines, so the old ones have run out by then,
+  and no node reboots or wipes on an order from before.
+- **A machine retired after the snapshot** is back in its `Machine`, but
+  stays [withdrawn](node-trust.md#withdrawing-a-machine) from the key
+  servers, because only a person on a key server can undo that. A person
+  retires it again.
+- **Machines accepted after the snapshot** have to be accepted again.
+
+### The API
+
+```yaml
+kind: Cluster
+spec:
+  selfManaged:
+    backup:
+      every: 1h               # 0 takes no snapshots
+      targets:
+        - s3:
+            endpoint: https://minio.site.example
+            bucket: crucible-backups
+            prefix: hub/
+            credentialsSecretRef: {name: backup-s3}
+        - siteServers: {}
+status:
+  backup:
+    latest: {time: ..., revision: ..., size: ..., node: ..., targets: [s3, siteServers]}
+```
+
+### How it's tested
+
+- **VM tests** take snapshots to MinIO and to a site server in a cluster of
+  three control-plane nodes, write objects, and then power off all three.
+  A seed restores onto a new machine. The test checks that the objects
+  written before the snapshot are there and the workers come back without
+  being touched. It does the same with one control-plane node.
+- They also check that a snapshot is unreadable without the recovery key,
+  that the operator's credentials can't delete one, and that a snapshot
+  from another cluster is refused.
+- **envtest** runs the operator's schedule, its orders and the `BackedUp`
+  condition against agents that a test plays.
+
+### Not in this
+
+- **Starting again from a member that's left.** When some control-plane
+  nodes survive, but too few for a majority, their data is newer than any
+  snapshot. etcd's `--force-new-cluster` would keep it. That's later; for
+  now the restore uses a snapshot.
+- **Signing snapshots** with the node's TPM, so a bucket can't hold a
+  forgery that a person might pick.
+- **Persistent volumes.** Ceph's data isn't etcd's, and backing it up is
+  Rook's and Velero's job.
+- **Clouds.** A managed control plane is backed up by its cloud.
 
 ## Init
 
@@ -1386,9 +1568,6 @@ leaked token from reaching any other cluster.
 - **The boot server's availability.** One DaemonSet pod per control-plane
   node answering proxyDHCP, and what happens when a site's network blocks
   it.
-- **Restoring a dead control plane.** Who runs the restore when nothing in
-  the cluster is running: the `crucible node` CLI, or a seed launched with
-  a restore action.
 - **Addresses across clusters at a site.** The site survey stops a cluster
   from taking an address already in use, but two clusters installing at
   once can still race for the same free range. Either the site declares a
