@@ -8,6 +8,7 @@ keyserver` on the node's network.
 """
 
 import base64
+import json
 import re
 import shutil
 import socket
@@ -15,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 from install import BOOT, MAC, NODE, Machine, network, sh
@@ -96,12 +99,33 @@ def main():
         recovery = subprocess.run([crucible, "recovery", "keygen", "--private-key-out", work / "recovery.key"],
                                   check=True, capture_output=True, text=True).stdout.strip()
 
+        # What crucible-operator signs withdrawals with.
+        sh("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", work / "withdraw")
+        sh("openssl", "ec", "-in", work / "withdraw", "-pubout", "-out", work / "withdraw.pub")
+
         def accept(*machines):
             out = subprocess.run(
                 [crucible, "keyserver", "cluster-file", "--site-key", work / "site.pub", "--kernel-certificate",
-                 keys / "db.crt", "--kernel", image / "kernel.signed.efi",
+                 keys / "db.crt", "--kernel", image / "kernel.signed.efi", "--withdraw-key", work / "withdraw.pub",
                  *[a for m in machines for a in ("--machine", m)]], check=True, capture_output=True).stdout
             (clusters / "test.json").write_bytes(out)
+
+        def withdraw(server, key=work / "withdraw"):
+            """Withdraws the machine as crucible-operator does, and returns the
+            server's answer's status."""
+            what = json.dumps({"cluster": "test", "machine": machine.id, "time": int(time.time())}).encode()
+            signature = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key],
+                                       input=b"crucible keyserver v1 withdraw\n" + what,
+                                       check=True, capture_output=True).stdout
+            body = json.dumps({"withdrawal": base64.b64encode(what).decode(),
+                               "signature": base64.b64encode(signature).decode()}).encode()
+            request = urllib.request.Request(server.url + "/v1/withdraw", body,
+                                             {"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(request, timeout=10) as answer:
+                    return answer.status
+            except urllib.error.HTTPError as e:
+                return e.code
 
         accept(machine.id)
         one, two = (KeyServer(crucible, work, clusters, port) for port in (8081, 8082))
@@ -207,6 +231,18 @@ def main():
             assert "403" in vm.output(), "no server refused it"
         machine.run("stays shut once it's withdrawn", False, refused)
         accept(machine.id)
+
+        # The cluster withdraws it, which it can only do with its key, and only
+        # a person on each key server undoes.
+        assert withdraw(one, key=work / "site") == 403, "a key that isn't the cluster's withdrew it"
+        assert withdraw(one) == 200
+        two.start()
+        assert withdraw(two) == 200
+        assert withdraw(two) == 200, "saying it again isn't fine"
+        machine.run("stays shut once its cluster withdraws it", False, refused)
+        for server in (one, two):
+            sh(crucible, "keyserver", "restore", "--keys", server.keys, machine.id)
+        two.stop()
 
         put(config(3))
         machine.run("refuses a config that names no server", False,

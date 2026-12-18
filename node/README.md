@@ -284,6 +284,9 @@ that isn't one of those nodes. In the machine config:
 - **Turning it off.** Set `"required": false` and keep the servers. Once the
   node has started with that, `bootKey` can go. A node that still needs a
   server refuses a config that names none.
+- **Withdrawing a node.** Retiring its `Machine` has every key server refuse it,
+  so a stolen one stays shut. See [Withdrawing from the key
+  servers](../docs/resources.md#withdrawing-from-the-key-servers).
 - **Replacing a server.** Add the new one beside the old one, wait until every
   node says that it `has this node's boot key`, then remove the old one. A node
   refuses a config if none of its servers has the key. One that lost its keys

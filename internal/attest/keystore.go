@@ -47,6 +47,10 @@ type ClusterFile struct {
 	Kernels []string `json:"kernels"`
 	// Machines are the IDs of the machines it has accepted.
 	Machines []string `json:"machines"`
+	// WithdrawKey is the public half of the key that the cluster's operator
+	// signs withdrawals with, in DER. It can only take machines away. Without
+	// it, the cluster can't withdraw any.
+	WithdrawKey []byte `json:"withdrawKey,omitempty"`
 }
 
 // Policy is what the cluster's nodes must have booted.
@@ -57,6 +61,11 @@ func (c ClusterFile) Policy() (Policy, error) {
 	certificate, err := x509.ParseCertificate(c.KernelCertificate)
 	if err != nil {
 		return Policy{}, fmt.Errorf("kernelCertificate: %w", err)
+	}
+	if len(c.WithdrawKey) > 0 {
+		if _, err := parseP256(c.WithdrawKey); err != nil {
+			return Policy{}, fmt.Errorf("withdrawKey: %w", err)
+		}
 	}
 	p := Policy{Certificate: certificate, Site: c.SiteKey}
 	for _, k := range c.Kernels {
@@ -87,6 +96,13 @@ func (k *KeyStore) Check() error {
 
 // For implements Policies.
 func (k *KeyStore) For(_ context.Context, machine Identity) (Policy, error) {
+	switch withdrawn, err := k.Withdrawn(machine.ID); {
+	case err != nil:
+		return Policy{}, err
+	case withdrawn:
+		k.Log.Warn("a withdrawn machine asked", "machine", machine.ID)
+		return Policy{}, ErrNotAccepted
+	}
 	files, err := filepath.Glob(filepath.Join(k.Clusters, "*.json"))
 	if err != nil {
 		return Policy{}, err

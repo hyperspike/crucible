@@ -19,8 +19,13 @@ import (
 )
 
 func runKeyServer(ctx context.Context, args []string, stdout io.Writer) error {
-	if len(args) > 0 && args[0] == "cluster-file" {
-		return runClusterFile(args[1:], stdout)
+	if len(args) > 0 {
+		switch args[0] {
+		case "cluster-file":
+			return runClusterFile(args[1:], stdout)
+		case "restore":
+			return runRestore(args[1:])
+		}
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	store := &attest.KeyStore{Log: log}
@@ -64,6 +69,7 @@ func runKeyServer(ctx context.Context, args []string, stdout io.Writer) error {
 	}
 	mux := http.NewServeMux()
 	server.RegisterNodes(mux)
+	(&attest.Withdrawals{Store: store, Key: key}).Register(mux)
 	h := &http.Server{
 		Handler: mux, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: time.Minute, WriteTimeout: time.Minute,
 	}
@@ -103,6 +109,9 @@ func runClusterFile(args []string, stdout io.Writer) error {
 		c.Machines = append(c.Machines, id)
 		return nil
 	})
+	withdraw := fs.String("withdraw-key", "",
+		"the public key that the cluster's operator signs withdrawals with, in PEM. Without it the cluster can't "+
+			"withdraw machines here")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -119,10 +128,30 @@ func runClusterFile(args []string, stdout io.Writer) error {
 	if _, err := x509.ParseCertificate(c.KernelCertificate); err != nil {
 		return err
 	}
+	if *withdraw != "" {
+		if c.WithdrawKey, err = readPEM(*withdraw, "PUBLIC KEY"); err != nil {
+			return err
+		}
+	}
 	if _, err := c.Policy(); err != nil {
 		return err
 	}
 	out := json.NewEncoder(stdout)
 	out.SetIndent("", "  ")
 	return out.Encode(c)
+}
+
+// runRestore undoes a withdrawal. It's done only here, on the key server, so
+// that nobody who takes over a cluster can give a machine its key back.
+func runRestore(args []string) error {
+	store := &attest.KeyStore{Log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
+	fs := flag.NewFlagSet("keyserver restore", flag.ExitOnError)
+	fs.StringVar(&store.Keys, "keys", "", "the key server's --keys directory (required)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if store.Keys == "" || fs.NArg() != 1 {
+		return errors.New("usage: crucible keyserver restore --keys <directory> <machine ID>")
+	}
+	return store.Restore(fs.Arg(0))
 }

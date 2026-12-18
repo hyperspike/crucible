@@ -61,11 +61,13 @@ type MachineSpec struct {
 	Paused bool `json:"paused,omitempty"`
 
 	// retired takes the machine out of the cluster for good, such as when it's
-	// broken beyond repair or about to be replaced. The operator removes its
-	// node, and for a control-plane node its etcd member first, so that a
-	// replacement can join. That's only done once the node isn't Ready, so turn
-	// the machine off first. A retired machine gets nothing from the boot
-	// server.
+	// broken beyond repair, about to be replaced, or stolen. The operator
+	// removes its node, and for a control-plane node its etcd member first, so
+	// that a replacement can join. That's only done once the node isn't Ready,
+	// so turn the machine off first. A retired machine gets nothing from the
+	// boot server, and the operator has every key server it knows withdraw it
+	// at once, which only a person on each key server can undo: setting this
+	// back to false doesn't.
 	// +optional
 	Retired bool `json:"retired,omitempty"`
 
@@ -158,6 +160,10 @@ const ConditionHealthy = "Healthy"
 
 // ConditionPowerControl says whether the operator can use the machine's BMC.
 const ConditionPowerControl = "PowerControl"
+
+// ConditionWithdrawn says whether every key server the operator knows has
+// stopped giving a retired machine its boot key.
+const ConditionWithdrawn = "Withdrawn"
 
 // RepairStep is something done to a broken node.
 // +kubebuilder:validation:Enum=Reboot;Reinstall;Wipe;SetAside
@@ -263,7 +269,8 @@ type MachineStatus struct {
 	BMC *BMCStatus `json:"bmc,omitempty"`
 
 	// conditions has Healthy, which says what's done about a node that isn't
-	// Ready, and PowerControl, which says whether the BMC can be used.
+	// Ready, PowerControl, which says whether the BMC can be used, and
+	// Withdrawn, which says whether the key servers refuse a retired machine.
 	// +listType=map
 	// +listMapKey=type
 	// +optional

@@ -195,7 +195,8 @@ nodes:
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out server.key
 mkdir -p clusters && mkdir -m 700 keys
 crucible keyserver cluster-file --site-key site.pub --kernel-certificate db.crt \
-  --kernel kernel.signed.efi --machine <machine ID> > clusters/prod.json
+  --kernel kernel.signed.efi --withdraw-key withdraw.pub \
+  --machine <machine ID> > clusters/prod.json
 crucible keyserver --address 10.0.0.6:8081 --key server.key \
   --clusters clusters --keys keys
 ```
@@ -209,8 +210,32 @@ crucible keyserver --address 10.0.0.6:8081 --key server.key \
 - **`keys/`** has the boot keys, unencrypted, so encrypt that machine's own
   disk. Back it up: if every server has lost a machine's key, only the site's
   recovery key opens its `/var`.
-- To withdraw a machine, take it out of its cluster's file. It gets no key the
-  next time it boots; until then it keeps running.
+- **Withdrawing a machine.** Its cluster does that when its `Machine` is
+  [retired](resources.md#withdrawing-from-the-key-servers), and so can a person,
+  by taking it out of the cluster's file. Either way it gets no key the next
+  time it boots; until then it keeps running.
+- **`keys/`** also has `<machine ID>.withdrawn` for each machine that a cluster
+  withdrew. Only `crucible keyserver restore --keys keys <machine ID>` undoes
+  it.
+
+### Withdrawing a machine
+
+`POST /v1/withdraw` is how a cluster takes one of its machines away. The cluster
+can't add one, so its withdraw key is no use for getting a disk's key. The
+request has:
+
+| Field | What it is |
+| --- | --- |
+| `withdrawal` | JSON, in base64: `cluster`, the name of the cluster's file without `.json`, `machine`, the machine's ID, and `time`, when it was made, in Unix time |
+| `signature` | ECDSA P-256 in ASN.1, with SHA-256, over `"crucible keyserver v1 withdraw\n" \|\| withdrawal`, by the key in the cluster file's `withdrawKey` |
+
+The server refuses a withdrawal more than five minutes from its own clock.
+If the cluster's file lists the machine, the server writes the withdrawal to its
+disk, and from then on refuses the machine, whatever the files say. A machine
+that the file doesn't list is no business of that cluster's, and nothing is
+written. Either way the answer, once that's done, has `signature`, the server's,
+over `"crucible keyserver v1 withdrawn\n" || withdrawal`, so only the server
+can say that it's done. Saying it again is fine.
 
 ## A new cluster
 
