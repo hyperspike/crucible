@@ -112,7 +112,7 @@ make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
 make node-test       # build the node image and boot it in a VM (needs Docker)
 make node-test-install  # install a blank VM over the network (needs Docker)
 make node-addons     # dist/node/addons: the add-ons of self-managed nodes (needs helm, network)
-make node-test-cluster   # make a cluster of four node VMs and break it; CLUSTER_TESTS picks parts (slow without KVM)
+make node-test-cluster   # make a cluster of four node VMs and break it; CLUSTER_TESTS picks parts, CLUSTER_SITE servers or router (slow without KVM)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```

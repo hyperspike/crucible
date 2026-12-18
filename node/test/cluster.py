@@ -3,9 +3,11 @@
 the loss of any one of its three control-plane nodes, and that broken nodes are
 repaired.
 
-    cluster.py <image dir> <key dir> [outages] [repairs] [powers]
+    cluster.py <image dir> <key dir> [servers | router] [outages] [repairs] [powers] [replacements]
 
-Without a part it runs all three, one after the other, on one cluster.
+Without a part it runs them all, one after the other, on one cluster. The
+site's DHCP and DNS are crucible's own, on a site server (servers, the
+default), or a RouterOS router's (router).
 
 Runs in the tools container (`make node-test-cluster`). Each VM has a NIC on
 the node network, 10.10.0.0/24, which reaches the internet through the
@@ -21,22 +23,26 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
-import threading
+import textwrap
 import time
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
+from cryptography.hazmat.primitives import serialization
+
 import bmc
 from attest import TOKEN, CrucibleServer
-from install import INSTALLED, NO_PXE, REFUSED, site_dhcp
-from vm import KVM, PANIC, VM, Site, certify_tpm, firmware_variables
+from install import INSTALLED, NO_PXE, REFUSED
+from vm import KVM, PANIC, TIMEOUT, VM, Site, certify_tpm, firmware_variables
 
 KUBERNETES = "v1.37.4"
 RUNTIME = "cri-o://1.37.5"
@@ -47,12 +53,17 @@ CONTROL_PLANES = [name for name in NODES if name.startswith("cp")]
 # The proxy in each node's agent.
 API = "127.0.0.1:7443"
 MAC = {name: f"52:54:00:10:10:{i:02x}" for i, name in enumerate(NODES, 1)}
-BOOT = f"{NETWORK}.2"  # crucible netboot's address
+BOOT = f"{NETWORK}.2"  # crucible netboot's address, and the site server's
 MACHINES = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/machines"
 POD_SUBNET = "10.244.0.0/16"
 STORAGE = "192.168.200."  # the range in storage.yaml
 # For people, who know nothing of 127.0.0.1:7443. Only BGP leads there.
-ADDRESS, ADDRESS_NAME = "10.20.0.1", "k8s.site.test"
+DOMAIN = "site.test"
+ADDRESS, ADDRESS_NAME = "10.20.0.1", f"k8s.{DOMAIN}"
+# Addresses for machines nobody knows yet, until they're installed.
+RANGE = (f"{NETWORK}.100", f"{NETWORK}.149")
+# The crucible Cluster whose tags the router's entries carry.
+CLUSTER_NAME = "test"
 NODES_ASN, ROUTER_ASN = 64512, 64513
 ADDONS = {"CRUCIBLE_API_ADDRESS": ADDRESS, "CRUCIBLE_BGP_ASN": str(NODES_ASN),
           "CRUCIBLE_BGP_ROUTER": f"{NETWORK}.1", "CRUCIBLE_BGP_ROUTER_ASN": str(ROUTER_ASN),
@@ -66,14 +77,244 @@ def run(*args, **kwargs):
 
 
 def make_networks():
+    """The node network, whose gateway is here, and the storage network. The
+    site's DHCP and DNS are added to them."""
     for bridge in ("node", "storage"):
         run("ip", "link", "add", bridge, "type", "bridge")
         run("ip", "link", "set", bridge, "up")
     run("ip", "addr", "add", f"{NETWORK}.1/24", "dev", "node")
-    run("ip", "addr", "add", f"{BOOT}/24", "dev", "node")
-    leases = {MAC[name]: address for name, address in NODES.items()}
-    threading.Thread(target=site_dhcp, args=("node", f"{NETWORK}.1", leases), daemon=True).start()
     run("iptables", "-t", "nat", "-A", "POSTROUTING", "-s", f"{NETWORK}.0/24", "!", "-o", "node", "-j", "MASQUERADE")
+
+
+def upstream():
+    """The container's resolvers, which stand for the site's own."""
+    return re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
+
+
+def resolve(server, name):
+    """The addresses a DNS server gives for a name, over UDP."""
+    question = b"".join(bytes([len(l)]) + l.encode() for l in name.split(".")) + b"\0" + struct.pack("!HH", 1, 1)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.settimeout(5)
+        s.sendto(struct.pack("!6H", 0x5e7e, 0x0100, 1, 0, 0, 0) + question, (server, 53))
+        reply = s.recv(4096)
+    found, at = [], 12 + len(question)
+    for _ in range(struct.unpack("!H", reply[6:8])[0]):
+        # A name is labels, then a 0 or a pointer to the rest.
+        while reply[at] and reply[at] < 0xc0:
+            at += reply[at] + 1
+        at += 2 if reply[at] else 1
+        kind, _, _, size = struct.unpack("!HHIH", reply[at:at + 10])
+        if kind == 1:
+            found.append(socket.inet_ntoa(reply[at + 10:at + 10 + size]))
+        at += 10 + size
+    return found
+
+
+def names(server, nodes):
+    """A DNS server has each node's name and the API server's, and other names
+    from the site's resolvers."""
+    for n in nodes:
+        assert resolve(server, f"{n.name}.{DOMAIN}") == [n.address], f"{n.name}.{DOMAIN} on {server}"
+    assert resolve(server, ADDRESS_NAME) == [ADDRESS], f"{ADDRESS_NAME} on {server}"
+    assert resolve(server, "dl.k8s.io"), f"{server} doesn't forward other names"
+
+
+class SiteServer:
+    """A site server does the site's DHCP and DNS, with crucible's own:
+    `crucible netboot --dhcp=serve`, and `crucible dns`. Both read the machine
+    configs it serves, and there's no other DHCP server on the network."""
+
+    def __init__(self, cluster, image):
+        self.interface, self.boot, self.nameservers = "node", BOOT, [BOOT]
+        self.machines = cluster.work / "machines"
+        self.machines.mkdir()
+        run("ip", "addr", "add", f"{BOOT}/24", "dev", "node")
+        self.dhcp = ["--dhcp=serve", "--dhcp-range", "-".join(RANGE), "--dhcp-router", f"{NETWORK}.1",
+                     "--dhcp-dns", BOOT, "--dhcp-domain", DOMAIN, "--dhcp-leases", cluster.work / "dhcp-leases.json"]
+        self.log = cluster.work / "dns.log"
+        self.dns = subprocess.Popen(
+            [image / "crucible", "dns", "--listen", f"{BOOT}:53", "--machines", self.machines,
+             "--site-key", cluster.site_key, "--domain", DOMAIN, "--api-name", ADDRESS_NAME.split(".")[0],
+             "--api-address", ADDRESS, "--forward", ",".join(f"{a}:53" for a in upstream())],
+            stderr=open(self.log, "wb"))
+        for _ in range(100):
+            if "serving DNS" in self.log.read_text():
+                return
+            assert self.dns.poll() is None, self.log.read_text()
+            time.sleep(0.1)
+        raise AssertionError("crucible dns didn't start")
+
+    def served(self):
+        """The servers take a new machine config at once."""
+
+    def installed(self, node, server):
+        """The machine had an address from the range while nobody knew it, and
+        then its own."""
+        log = server.log.read_text()
+        given = re.findall(rf"msg=answered mac={node.mac['node']} request=\w+ reply=ACK address=([\d.]+)", log)
+        first, last = (struct.unpack("!I", socket.inet_aton(a))[0] for a in RANGE)
+        assert any(first <= struct.unpack("!I", socket.inet_aton(a))[0] <= last for a in given), \
+            f"{node.name} had no address from the range, only {given}"
+        assert given and given[-1] == node.address, f"{node.name} was given {given}"
+
+    def check(self, program, cluster, nodes, step):
+        eventually("the site server names the nodes", lambda: names(BOOT, nodes), nodes)
+        step("crucible dns names each node and the API server, and forwards other names")
+
+    def describe(self):
+        print("--- crucible dns ---", self.log.read_text()[-3000:], sep="\n")
+
+    def stop(self):
+        self.dns.terminate()
+        self.dns.wait()
+
+
+class RouterOS:
+    """MikroTik's Cloud Hosted Router does the site's DHCP and DNS. The boot
+    server is on a subnet of its own, behind the gateway, so only the router
+    answers DHCP, and machines boot from another subnet. Until the cluster runs,
+    `crucible site routeros` writes the router's entries from the machine
+    configs; then the cluster's NetworkDevice takes them over."""
+
+    IMAGE = Path("/usr/local/share/routeros/chr.img")
+    ADDRESS = f"{NETWORK}.3"
+    REST = "127.0.0.1:18728"  # its first NIC's port 80, until it has an address of ours
+    SERVER = "site"  # its DHCP server's name
+
+    def __init__(self, cluster, image):
+        self.cluster, self.program = cluster, image / "crucible"
+        self.interface, self.boot, self.nameservers = "site", "10.11.0.2", [self.ADDRESS]
+        self.dhcp = ["--dhcp=off"]
+        self.machines = cluster.work / "machines"
+        self.machines.mkdir()
+        self.handed_over = False
+        run("ip", "link", "add", "site", "type", "dummy")
+        run("ip", "addr", "add", f"{self.boot}/24", "dev", "site")
+        run("ip", "link", "set", "site", "up")
+        disk, self.console = cluster.work / "routeros.img", cluster.work / "routeros.console"
+        shutil.copy(self.IMAGE, disk)
+        # Its first NIC is QEMU's own network, where it gets a resolver to
+        # forward to, and the way in before it has an address on the node
+        # network.
+        self.process = subprocess.Popen([
+            "qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", "kvm" if KVM else "tcg",
+            "-cpu", "host" if KVM else "max", "-m", "256", "-drive", f"if=virtio,format=raw,file={disk}",
+            "-netdev", f"user,id=user,hostfwd=tcp:{self.REST}-:80", "-device", "virtio-net-pci,netdev=user",
+            "-netdev", f"tap,id=node,ifname={tap('node', 0)},script=no,downscript=no",
+            "-device", "virtio-net-pci,netdev=node", "-serial", f"file:{self.console}"])
+        deadline = time.monotonic() + TIMEOUT
+        while True:
+            assert self.process.poll() is None, "the router's VM stopped"
+            try:
+                assert self.rest("GET", "/system/resource")["version"].startswith("7.")
+                break
+            except OSError:
+                assert time.monotonic() < deadline, "the router's REST API never answered"
+                time.sleep(1)
+        self.password = secrets.token_hex(16)
+        self.execute(textwrap.dedent(f"""
+            /ip address add address={self.ADDRESS}/24 interface=ether2
+            /ip pool add name={self.SERVER} ranges={'-'.join(RANGE)}
+            /ip dhcp-server add name={self.SERVER} interface=ether2 address-pool={self.SERVER} lease-time=1h
+            /ip dhcp-server network add address={NETWORK}.0/24 gateway={NETWORK}.1 dns-server={self.ADDRESS} domain={DOMAIN}
+            /ip dns set allow-remote-requests=yes
+            /user add name={CLUSTER_NAME} group=full password={self.password}
+            /certificate add name=https common-name={self.ADDRESS} subject-alt-name=IP:{self.ADDRESS} days-valid=30
+            /certificate sign https
+            """))
+        while (certificate := self.rest("GET", "/certificate?name=https")[0]).get("private-key") != "true":
+            assert time.monotonic() < deadline, f"the router didn't sign its certificate: {certificate}"
+            time.sleep(1)
+        # The SHA-256 of its DER, which the NetworkDevice pins.
+        self.fingerprint = certificate["fingerprint"]
+        self.execute("/ip service set www-ssl certificate=https disabled=no")
+        # Before any machine has a config: the boot options, so blank
+        # machines can announce themselves.
+        self.served()
+
+    def rest(self, method, path, body=None, timeout=10):
+        """The router's REST API, as its admin, who has no password yet."""
+        request = urllib.request.Request(
+            f"http://{self.REST}/rest{path}", method=method, data=json.dumps(body).encode() if body else None,
+            headers={"Content-Type": "application/json", "Authorization": "Basic " + base64.b64encode(b"admin:").decode()})
+        with urllib.request.urlopen(request, timeout=timeout) as r:
+            return json.load(r)
+
+    def execute(self, script):
+        """Runs a script and waits for it. One that fails says so in what it
+        returns."""
+        said = self.rest("POST", "/execute", {"script": script, "as-string": ""}, timeout=300).get("ret", "")
+        assert not re.search(r"failure|error", said), f"{said}\n--- script ---\n{script}"
+
+    def served(self):
+        """Writes the router's entries again from the machine configs, as a
+        site does until its cluster runs."""
+        if self.handed_over:
+            return
+        self.execute(run(self.program, "site", "routeros", "--machines", self.machines,
+                         "--site-key", self.cluster.site_key, "--cluster", CLUSTER_NAME, "--server", self.SERVER,
+                         "--boot-server", f"http://{self.boot}", "--domain", DOMAIN,
+                         "--api-name", ADDRESS_NAME.split(".")[0], "--api-address", ADDRESS).decode())
+
+    def installed(self, node, server):
+        """The machine had its own address from the router. Once the cluster
+        runs, a new machine has one only after it's a node."""
+        if self.handed_over:
+            return
+        leases = [l for l in self.rest("GET", "/ip/dhcp-server/lease")
+                  if l.get("mac-address", "").lower() == node.mac["node"]]
+        assert [(l.get("status"), l.get("active-address"), l.get("dynamic")) for l in leases] == \
+            [("bound", node.address, "false")], f"{node.name}'s leases on the router: {leases}"
+
+    def check(self, program, cluster, nodes, step):
+        eventually("the router names the nodes", lambda: names(self.ADDRESS, nodes), nodes)
+        step("the router names each node and the API server, from what crucible site routeros wrote")
+
+        cluster.apply(json.dumps({
+            "apiVersion": "v1", "kind": "Secret", "type": "kubernetes.io/basic-auth",
+            "metadata": {"name": "router", "namespace": "default"},
+            "stringData": {"username": CLUSTER_NAME, "password": self.password}}))
+        cluster.apply(json.dumps({
+            "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "NetworkDevice",
+            "metadata": {"name": "router", "namespace": "default"},
+            "spec": {"platform": "RouterOS", "clusterRef": {"name": CLUSTER_NAME}, "mode": "Apply",
+                     "address": f"https://{self.ADDRESS}", "credentialsSecretRef": {"name": "router"},
+                     "certificateSHA256": self.fingerprint,
+                     "dhcp": {"server": self.SERVER, "bootServer": f"http://{self.boot}"},
+                     "dns": {"domain": DOMAIN, "apiName": ADDRESS_NAME.split(".")[0], "apiAddress": ADDRESS}}}))
+        self.handed_over = True
+
+        def applied():
+            device = cluster.get("/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/networkdevices/router")
+            status = device.get("status", {})
+            ready = [c for c in status.get("conditions", []) if c["type"] == "Ready"]
+            assert ready and ready[0]["status"] == "True", status
+            assert status.get("leases") == len(nodes) and status.get("version", "").startswith("7."), status
+
+        operator = Operator(program, cluster, "Off")
+        try:
+            eventually("the NetworkDevice applies", applied, nodes)
+            # It found what the script made, by the cluster's tags.
+            changed = re.findall(r".*changed the network device.*", operator.log.read_text())
+            assert not changed, "it changed what the script made:\n" + "\n".join(changed)
+        except AssertionError:
+            print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
+            raise
+        finally:
+            operator.stop()
+        names(self.ADDRESS, nodes)
+        step("the cluster's NetworkDevice took the router's entries over, and changed none")
+
+    def describe(self):
+        print("--- the router ---", self.console.read_text(errors="replace")[-2000:], sep="\n")
+
+    def stop(self):
+        self.process.terminate()
+        self.process.wait()
+
+
+SITES = {"servers": SiteServer, "router": RouterOS}
 
 
 def start_router(work):
@@ -107,6 +348,9 @@ class Cluster:
     def __init__(self, work):
         self.work = work
         self.site = Site(work / "site.key")
+        self.site_key = work / "site.pub"
+        self.site_key.write_bytes(serialization.load_der_public_key(self.site.public).public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo))
         self.key, self.kubeconfig = work / "admin.key", work / "kubeconfig"
         run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", self.key)
         self.admin = base64.b64encode(run("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")).decode()
@@ -205,8 +449,7 @@ class Node:
         firmware_variables(self.keys, self.variables)
 
     def config(self):
-        nameservers = re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
-        server = self.cluster.server
+        server, network = self.cluster.server, self.cluster.network
         return {
             "hostname": self.name,
             "network": {
@@ -216,7 +459,7 @@ class Node:
                     # Only pods have addresses here.
                     {"name": "storage0", "mac": self.mac["storage"], "addresses": []},
                 ],
-                "nameservers": nameservers,
+                "nameservers": network.nameservers,
             },
             "kubeadm": {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
                         "admin": self.cluster.admin if self.name == "cp1" else None,
@@ -224,7 +467,7 @@ class Node:
             # They learn of the others from the cluster.
             "apiServers": [f"{NODES['cp1']}:6443"],
             "wipe": self.name not in CONTROL_PLANES,
-            "secrets": {"url": f"http://{BOOT}:{server.port}", "key": server.public()},
+            "secrets": {"url": f"http://{network.boot}:{server.port}", "key": server.public()},
         }
 
     def start(self, network=False, installer=False):
@@ -248,8 +491,10 @@ class Node:
 
     def install(self, machine):
         self.cluster.server.serve(machine, self.cluster.site.sign(machine, 1, self.config()))
+        self.cluster.network.served()
         self.start(network=True)
         self.installed()
+        self.cluster.network.installed(self, self.cluster.server)
 
     def installed(self):
         """Waits for the installer, and starts what it installed."""
@@ -628,6 +873,8 @@ def replacements(program, cluster, checks, nodes, step):
         step("a retired control-plane node's etcd member and node were removed")
 
         cluster.kubectl("delete", "machines.crucible.hyperspike.io", old)
+        # Its config claims the MAC that the new machine has.
+        cluster.server.withdraw(old)
         lost.blank()
         lost.announce()
         new = checks.machine(lost.name)["metadata"]["name"]
@@ -813,19 +1060,24 @@ def describe(cluster):
 
 def main():
     image, keys = Path(sys.argv[1]), Path(sys.argv[2])
-    parts = sys.argv[3:] or list(PARTS)
+    sites = [a for a in sys.argv[3:] if a in SITES] or ["servers"]
+    parts = [a for a in sys.argv[3:] if a not in SITES] or list(PARTS)
     if unknown := set(parts) - PARTS.keys():
         sys.exit(f"no such part: {', '.join(sorted(unknown))}; there are {', '.join(PARTS)}")
+    if len(sites) > 1:
+        sys.exit(f"one site at a time: {' or '.join(SITES)}")
     with tempfile.TemporaryDirectory() as tmp:
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
         make_networks()
         router = start_router(Path(tmp))
+        network = cluster.network = SITES[sites[0]](cluster, image)
         cp1, *others = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
         makers = Path(tmp) / "makers"
         certify_tpm(others[0].work / "tpm", makers)  # the rest have no certificate
         # A site's first machine has no cluster to be recorded in.
-        cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", BOOT, 80)
+        cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, network.interface,
+                                        network.boot, 80, machines=network.machines, dhcp=network.dhcp)
         start = time.monotonic()
 
         def step(message):
@@ -851,8 +1103,9 @@ def main():
 
             # From here on the cluster takes its machines in.
             cluster.server.stop()
-            cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, "node", BOOT, 80, makers,
-                                            cluster.kubeconfig)
+            cluster.server = CrucibleServer(image / "crucible", image, keys, cluster.site, network.interface,
+                                            network.boot, 80, makers, cluster.kubeconfig, network.machines,
+                                            network.dhcp)
             machines = {}
             for n, certificate in zip(others, ("Verified", "Missing", "Missing")):
                 n.announce()
@@ -885,12 +1138,14 @@ def main():
             eventually("nodes are Ready", checks.nodes, nodes)
             eventually("kube-system is ready", checks.system, nodes)
             step("the add-ons run and every node is Ready")
+            network.check(image / "manager", cluster, nodes, step)
 
             for part in parts:
                 PARTS[part](image / "manager", cluster, checks, nodes, step)
         except AssertionError as e:
             print(f"FAIL: {e}")
             describe(cluster)
+            network.describe()
             print("--- crucible netboot ---", cluster.server.log.read_text()[-4000:], sep="\n")
             for n in nodes:
                 # CRI-O logs its whole configuration each time it starts.
@@ -902,6 +1157,7 @@ def main():
                 if n.vm:
                     n.vm.stop()
             cluster.server.stop()
+            network.stop()
             router.kill()
 
 
