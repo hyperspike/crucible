@@ -1,0 +1,18 @@
+# The site's router, and what the cluster's nodes need of it. In Render mode,
+# the default, the operator writes a script into the ConfigMap
+# router-routeros, and an administrator runs it.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NetworkDevice
+metadata:
+  name: router
+spec:
+  platform: RouterOS
+  clusterRef:
+    name: prod
+  dhcp:
+    server: site
+    bootServer: http://10.0.0.5
+  dns:
+    domain: site.example.com
+    apiName: prod
+    apiAddress: 10.0.0.100

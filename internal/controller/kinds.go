@@ -135,6 +135,8 @@ type Options struct {
 	RenewRetry time.Duration
 	// Repair is what's done about broken bare metal nodes.
 	Repair RepairOptions
+	// NetworkDevices runs the NetworkDevice controller.
+	NetworkDevices bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -171,6 +173,11 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 			return err
 		}
 		if err := (&BMCReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.NetworkDevices {
+		if err := (&NetworkDeviceReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}

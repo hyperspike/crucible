@@ -104,7 +104,8 @@ fn main() {
     if let Some(servers) = servers {
         retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
         let control_plane = machine.kubeadm.action == Action::Init || machine.kubeadm.control_plane;
-        retry("listen for orders", || orders::start(&machine.hostname, machine.wipe, control_plane));
+        let mac = machine.primary_mac();
+        retry("listen for orders", || orders::start(&machine.hostname, machine.wipe, control_plane, mac.clone()));
     }
     watch();
 }

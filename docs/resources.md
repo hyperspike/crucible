@@ -297,3 +297,56 @@ turns it on again.
 The user needs the right to control power and to set the boot device, which is
 `Operator` on most BMCs. Put the BMCs on a network that only the operator and
 your admins can reach.
+
+## NetworkDevice
+
+On a bare metal cluster only. A `NetworkDevice` is a router at the site that
+the cluster's nodes depend on: MikroTik RouterOS v7 for now. The operator
+keeps its DHCP and DNS entries for the cluster's nodes: a static lease for
+each node, the boot options that send machines to the installer, and an A
+record for each node and the API server. See [the
+design](self-managed.md#the-router-does-them).
+
+```yaml
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NetworkDevice
+metadata:
+  name: router
+spec:
+  platform: RouterOS
+  clusterRef: {name: prod}
+  dhcp:
+    server: site                   # the router's DHCP server on the nodes' network
+    bootServer: http://10.0.0.5
+  dns:
+    domain: site.example.com
+    apiName: prod
+    apiAddress: 10.0.0.100
+```
+
+| Field | Meaning |
+| --- | --- |
+| `spec.platform` | `RouterOS` |
+| `spec.clusterRef` | The crucible Cluster whose entries these are. Its name is in every entry's tags, so the entries [`crucible site routeros`](../node/README.md#through-the-router) wrote for it are taken over. |
+| `spec.mode` | `Render`, the default: the operator writes a script into the ConfigMap `<name>-routeros`, under `script.rsc`, for someone to run on the router. `Apply`: the operator makes the changes itself. |
+| `spec.address`, `spec.credentialsSecretRef` | For `Apply`: the router's REST API, `https://` only, and a `kubernetes.io/basic-auth` Secret with a RouterOS user of this cluster's own |
+| `spec.certificateSHA256` | Pins the router's certificate, by the SHA-256 of its DER in hex. Without it, the certificate must be from a CA the operator trusts. |
+| `spec.dhcp.server`, `pool` | The router's DHCP server for the nodes, and its address pool, which is looked up if it's not given |
+| `spec.dhcp.bootServer` | Where the installer is served. Only one cluster on a DHCP server should set it. |
+| `spec.dns` | The domain, and the API server's name and address |
+| `spec.deletionPolicy` | `Orphan`, the default, leaves the entries when the NetworkDevice is deleted. `Delete` removes them, or in `Render` mode leaves a script in the ConfigMap that does. |
+| `status.leases` | How many nodes have a lease |
+| `status.version` | The router's RouterOS version, in `Apply` mode |
+| `status.renderedRef` | The ConfigMap with the script, in `Render` mode |
+| `status.conditions` | `Ready` and `Synced` |
+
+A node is in it once its agent has written the MAC of the NIC with its
+address on its `Node`, as `crucible.hyperspike.io/mac`, and its lease and
+record are for its `InternalIP` and its name. The operator changes and
+removes only entries with this cluster's tags in their comment. A RouterOS
+user can change the whole router, so `Apply` is for a site that trusts the
+cluster with that. In `Apply` mode the router is looked at every ten minutes,
+and what someone changed in the cluster's entries is put back.
+
+crucible-operator runs the controller unless it's started with
+`--network-devices=false`.

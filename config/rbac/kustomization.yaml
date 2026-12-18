@@ -25,6 +25,9 @@ resources:
 - machine_admin_role.yaml
 - machine_editor_role.yaml
 - machine_viewer_role.yaml
+- networkdevice_admin_role.yaml
+- networkdevice_editor_role.yaml
+- networkdevice_viewer_role.yaml
 - seed_admin_role.yaml
 - seed_editor_role.yaml
 - seed_viewer_role.yaml

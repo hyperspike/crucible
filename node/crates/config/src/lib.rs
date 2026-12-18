@@ -184,6 +184,14 @@ impl Machine {
         }
         Ok(m)
     }
+
+    /// The MAC of the first interface with an IPv4 address: the NIC the site's
+    /// DHCP server gives the node's address to, and its name in DNS is for
+    /// (internal/site's Lease.Primary).
+    pub fn primary_mac(&self) -> Option<String> {
+        let first = self.network.interfaces.iter().find(|i| i.addresses.iter().any(|a| a.address.is_ipv4()))?;
+        Some(first.mac.to_ascii_lowercase())
+    }
 }
 
 /// Key servers (docs/node-trust.md, "A key from the network"). The node asks
@@ -294,6 +302,16 @@ mod tests {
     }
 
     const NODE0: &str = r#"{"name": "node0", "mac": "52:54:00:00:00:01", "addresses": ["10.0.0.11/24"]}"#;
+
+    #[test]
+    fn the_primary_mac_is_the_first_with_an_ipv4_address() {
+        let interfaces = r#"{"name": "v6", "mac": "52:54:00:00:00:0A", "addresses": ["fd00::11/64"]},
+            {"name": "node0", "mac": "52:54:00:00:00:0B", "addresses": ["fd00::12/64", "10.0.0.11/24"]},
+            {"name": "storage0", "mac": "52:54:00:00:00:0C", "addresses": ["10.1.0.11/24"]}"#;
+        let m = Machine::parse(&json("n1", interfaces)).unwrap();
+        assert_eq!(m.primary_mac().as_deref(), Some("52:54:00:00:00:0b"));
+        assert_eq!(Machine::parse(&json("n1", "")).unwrap().primary_mac(), None);
+    }
 
     #[test]
     fn parses() {

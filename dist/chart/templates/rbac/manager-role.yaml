@@ -14,9 +14,11 @@ rules:
   - ""
   resources:
   - configmaps
-  - secrets
   verbs:
+  - create
   - get
+  - patch
+  - update
 - apiGroups:
   - ""
   resources:
@@ -37,6 +39,12 @@ rules:
 - apiGroups:
   - ""
   resources:
+  - secrets
+  verbs:
+  - get
+- apiGroups:
+  - ""
+  resources:
   - serviceaccounts
   verbs:
   - get
@@ -46,6 +54,7 @@ rules:
   resources:
   - clusters
   - identities
+  - networkdevices
   - networks
   - nodepools
   - seeds
@@ -60,6 +69,7 @@ rules:
   resources:
   - clusters/finalizers
   - identities/finalizers
+  - networkdevices/finalizers
   - networks/finalizers
   - nodepools/finalizers
   verbs:
@@ -70,6 +80,7 @@ rules:
   - clusters/status
   - identities/status
   - machines/status
+  - networkdevices/status
   - networks/status
   - nodepools/status
   - providerconfigs/status

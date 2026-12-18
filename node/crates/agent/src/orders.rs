@@ -25,6 +25,8 @@ const REBOOT_TO: &str = "crucible.hyperspike.io/reboot-to";
 const REMOVE_MEMBER: &str = "crucible.hyperspike.io/remove-etcd-member";
 const REMOVE_MEMBER_BEFORE: &str = "crucible.hyperspike.io/remove-etcd-member-before";
 const REMOVED_MEMBER: &str = "crucible.hyperspike.io/removed-etcd-member";
+/// internal/controller/networkdevice.go reads it, for the node's DHCP lease.
+const MAC: &str = "crucible.hyperspike.io/mac";
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 
@@ -42,12 +44,15 @@ struct Metadata {
 /// Looks for orders until the agent exits. `wipe` is what the machine config
 /// says. The operator only needs it to know what's worth trying: the installer
 /// looks in the config itself. Only a control-plane node removes etcd members.
-pub fn start(node: &str, wipe: bool, control_plane: bool) -> Result<()> {
+/// `mac` is the NIC with the node's address, which the operator can't tell
+/// from the Machine's list of them.
+pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
     let node = node.to_string();
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_string();
-    let facts = [(MACHINE, Some(machine)), (BOOT, Some(boot.clone())), (MAY_WIPE, wipe.then(|| "true".into()))];
+    let facts =
+        [(MACHINE, Some(machine)), (BOOT, Some(boot.clone())), (MAY_WIPE, wipe.then(|| "true".into())), (MAC, mac)];
     thread::Builder::new().name("orders".into()).spawn(move || {
         let mut problem = String::new();
         let mut report = |result: Result<()>, what: &str| match result {

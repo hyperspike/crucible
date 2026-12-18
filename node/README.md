@@ -419,8 +419,9 @@ machines that ask for UEFI HTTP Boot are sent to the installer on
 
 Every entry has the cluster's tags in its comment, and the script changes and
 removes only entries with them: run it again after a change, and it adds what's
-new and removes what's gone. The cluster's `NetworkDevice`, still to be
-built, takes the entries over by the same tags.
+new and removes what's gone. Once the cluster is up, its
+[`NetworkDevice`](../docs/resources.md#networkdevice) takes the entries over by
+the same tags.
 
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release

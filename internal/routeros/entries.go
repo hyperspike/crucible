@@ -87,6 +87,7 @@ func (o Owner) key(comment string) (string, bool) {
 // Want is what a cluster wants of the router.
 type Want struct {
 	// Server is the name of the router's DHCP server for the nodes' network.
+	// Empty is DNS alone: no leases and no boot options.
 	Server string
 	// Pool is that server's address pool, for machines nobody knows. Empty
 	// is looked up on the router.
@@ -135,7 +136,12 @@ func Entries(o Owner, w Want) ([]Entry, error) {
 	if err := o.check(); err != nil {
 		return nil, err
 	}
-	if !routerArg.MatchString(w.Server) || (w.Pool != "" && w.Pool != serverPool && !routerArg.MatchString(w.Pool)) {
+	if w.Server == "" {
+		// DNS alone.
+		if w.BootServer != nil || w.Pool != "" {
+			return nil, errors.New("boot options and a pool need a DHCP server")
+		}
+	} else if !routerArg.MatchString(w.Server) || (w.Pool != "" && w.Pool != serverPool && !routerArg.MatchString(w.Pool)) {
 		return nil, fmt.Errorf("DHCP server %q or pool %q isn't a RouterOS name", w.Server, w.Pool)
 	}
 	var entries []Entry
@@ -162,7 +168,7 @@ func Entries(o Owner, w Want) ([]Entry, error) {
 		)
 	}
 	for _, l := range w.Leases {
-		if !l.Primary || !l.Address.Addr().Is4() || len(l.MAC) != 6 {
+		if w.Server == "" || !l.Primary || !l.Address.Addr().Is4() || len(l.MAC) != 6 {
 			continue
 		}
 		mac := strings.ToUpper(l.MAC.String())

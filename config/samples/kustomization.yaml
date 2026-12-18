@@ -7,4 +7,5 @@ resources:
 - crucible_v1alpha1_identity.yaml
 - crucible_v1alpha1_seed.yaml
 - crucible_v1alpha1_machine.yaml
+- crucible_v1alpha1_networkdevice.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples
