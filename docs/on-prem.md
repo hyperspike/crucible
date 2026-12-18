@@ -288,5 +288,6 @@ to reinstall one machine at a time without running short of replicas.
   `/var` and the OSDs are on separate disks. The test site runs both on the
   control-plane nodes, so it can measure whether that's enough.
 - **Object storage for etcd snapshots.** Snapshots kept only in the
-  cluster's own Ceph are lost with it. An on-prem site needs a target
-  outside the cluster.
+  cluster's own Ceph are lost with it, so they go to an S3 bucket outside
+  the cluster or to the site servers. See [Backup and
+  restore](self-managed.md#backup-and-restore).
