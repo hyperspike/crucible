@@ -41,6 +41,10 @@ linters:
         # Reading a file whose path isn't a constant: the CLI's flags, mostly.
         # G703 still reports paths that come from a request.
         - G304
+    misspell:
+      ignore-rules:
+        # MikroTik's RouterOS.
+        - routeros
     revive:
       rules:
         - name: comment-spacings

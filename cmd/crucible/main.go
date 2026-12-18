@@ -64,6 +64,9 @@ Usage:
   crucible dns --domain <domain> [flags]                      answer for a site's nodes and its API server by
                                                              name, from their machine configs, and forward the
                                                              rest to the site's resolvers
+  crucible site routeros [flags]                              write a RouterOS script that gives a first cluster's
+                                                             nodes their DHCP leases, boot options and DNS
+                                                             records, before its operator can
   crucible keyserver [cluster-file|restore] [flags]           keep the keys that nodes need from the network to
                                                              open their disk, on a machine apart from them, or
                                                              undo a cluster's withdrawal of one
@@ -98,6 +101,8 @@ func main() {
 		err = runNetboot(ctx, os.Args[2:])
 	case "dns":
 		err = runDNS(ctx, os.Args[2:])
+	case "site":
+		err = runSite(os.Args[2:], os.Stdout)
 	case "keyserver":
 		err = runKeyServer(ctx, os.Args[2:], os.Stdout)
 	case "recovery":

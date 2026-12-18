@@ -526,7 +526,7 @@ even with a `Machine` that claims it.
 
 ### DHCP and DNS
 
-Status: being built; the site servers' DHCP and DNS are done. Item 4 of
+Status: being built; the site servers' DHCP and DNS, and the router's script, are done. Item 4 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a cluster
 can be installed both ways below.
 
@@ -599,7 +599,14 @@ spec:
   RouterOS user can change the whole router.
 - **The boot options are a matcher.** `/ip dhcp-server matcher` on code 60,
   with a substring of `HTTPClient`, sends an option set with options 60 and 67.
-  Other machines on the same server get ordinary answers.
+  Other machines on the same server get ordinary answers. The matcher names
+  the server's own address pool, because its default, `static-only`, would
+  give machines nobody knows no address. RouterOS takes a second matcher for
+  the same code, but only one can answer, so only one cluster on a DHCP
+  server should set `bootServer`.
+- **A record that's already there is refused.** RouterOS won't add a second
+  DNS record with the same name and address, the administrator's or another
+  cluster's, and the operator reports it rather than taking it over.
 - **Deleting the `NetworkDevice` follows `deletionPolicy`**, `Orphan` by
   default, as every other managed kind does.
 
@@ -632,7 +639,8 @@ Before any cluster runs, nothing can reconcile a `NetworkDevice`, and a site
 without site servers needs the router's entries to install the first one.
 `crucible site routeros` writes the same script from the machine configs the
 seed serves, with the tags of the cluster they're for. Once the cluster is up,
-its operator finds the entries by those tags, and takes them over.
+its operator finds the entries by those tags, and takes them over. Built; see
+[node/README.md](../node/README.md#through-the-router).
 
 #### How it's tested
 
@@ -642,8 +650,14 @@ its operator finds the entries by those tags, and takes them over.
   licence is enough for DHCP and DNS. A machine on another subnet installs
   through the router, without proxyDHCP.
 - **Against the Cloud Hosted Router,** what the RouterOS documentation leaves
-  open is checked before it's relied on: whether option 67 can hold an
-  `http://` URL, and whether the REST API can find entries by `comment`.
+  open is checked before it's relied on. On RouterOS 7.25.3: option 67 holds
+  an `http://` URL as it is; the REST API adds with `PUT`, sets with `PATCH`,
+  removes with `DELETE` and finds entries by `comment` in the query, with
+  spaces as `%20`, not `+`; an entry's ID, such as `*1F`, goes in the path
+  unescaped; and `/rest/execute` runs a script, waiting for it only with
+  `as-string`. In a script, `{}` is a syntax error, not an empty array. The
+  `routeros` package's tests run against one when `ROUTEROS_TEST_URL` is set,
+  and check that the script and the REST API leave the router the same.
 - **envtest** runs the operator against a fake RouterOS, in both modes.
 - **Unit tests** check the DHCP and DNS servers' answers, including to
   malformed packets, and fuzz their parsing.
