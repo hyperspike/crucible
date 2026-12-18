@@ -81,6 +81,11 @@ func (r *ManagedReconciler[T]) Reconcile(ctx context.Context, req ctrl.Request) 
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	spec := obj.Managed()
+	if spec.ProviderConfigRef.Name == "" {
+		// A self-managed Cluster on bare metal: nothing of it is in a
+		// cloud, and other controllers act on its settings.
+		return ctrl.Result{}, nil
+	}
 	_, prov, provErr := r.Providers.Resolve(ctx, spec.ProviderConfigRef.Name)
 
 	if !obj.GetDeletionTimestamp().IsZero() {

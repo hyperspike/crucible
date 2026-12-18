@@ -1,6 +1,8 @@
 package v1alpha1
 
 import (
+	"time"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
@@ -57,6 +59,7 @@ type HubReference struct {
 
 // ClusterSpec defines a managed Kubernetes control plane.
 // +kubebuilder:validation:XValidation:rule="self.role != 'Workload' || has(self.hub)",message="hub is required for a Workload cluster"
+// +kubebuilder:validation:XValidation:rule="has(self.selfManaged) || (has(self.providerConfigRef) && has(self.networkRef))",message="providerConfigRef and networkRef are required, unless the cluster is selfManaged"
 type ClusterSpec struct {
 	ManagedSpec `json:",inline"`
 
@@ -70,9 +73,10 @@ type ClusterSpec struct {
 	// +required
 	Version string `json:"version"`
 
-	// networkRef names the Network the cluster runs in.
-	// +required
-	NetworkRef LocalReference `json:"networkRef"`
+	// networkRef names the Network the cluster runs in. A self-managed
+	// cluster on bare metal has none.
+	// +optional
+	NetworkRef LocalReference `json:"networkRef,omitzero"`
 
 	// endpointAccess says where the API server can be reached from.
 	// +kubebuilder:default=Public
@@ -90,6 +94,165 @@ type ClusterSpec struct {
 	// azure settings, for a Cluster on Azure.
 	// +optional
 	Azure *AzureCluster `json:"azure,omitempty"`
+
+	// selfManaged settings, for a cluster whose control plane runs on its
+	// own nodes, as on bare metal. Such a Cluster needs no
+	// providerConfigRef: on bare metal there's no cloud resource for it, and
+	// it only carries these settings.
+	// +optional
+	SelfManaged *SelfManagedCluster `json:"selfManaged,omitempty"`
+}
+
+// SelfManagedCluster holds what a self-managed cluster's operator does
+// that a managed cloud would otherwise do for it.
+type SelfManagedCluster struct {
+	// backup takes snapshots of etcd and keeps them off the cluster.
+	// Unset, none are taken.
+	// +optional
+	Backup *EtcdBackup `json:"backup,omitempty"`
+}
+
+// EtcdBackup is where and how often etcd's snapshots go. A snapshot holds
+// etcd's data and the cluster's keys, sealed to the site's recovery key,
+// which the control-plane nodes' machine configs name: a node whose config
+// has no recoveryKey takes none.
+type EtcdBackup struct {
+	// every is how often a snapshot is taken. 0 takes none.
+	// +kubebuilder:default="1h"
+	// +optional
+	Every *metav1.Duration `json:"every,omitempty"`
+
+	// targets are where each snapshot goes. It goes to all of them.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=4
+	// +required
+	Targets []BackupTarget `json:"targets"`
+}
+
+// BackupTarget is one place snapshots go.
+// +kubebuilder:validation:XValidation:rule="has(self.s3)",message="a target needs s3"
+type BackupTarget struct {
+	// s3 is a bucket of any S3-compatible store.
+	// +optional
+	S3 *S3BackupTarget `json:"s3,omitempty"`
+}
+
+// S3BackupTarget is a bucket. The operator presigns an upload of each
+// snapshot for the node that takes it, so only the operator has the
+// bucket's credentials. They should be allowed only to write: the bucket's
+// object lock and lifecycle rules, not the cluster, should decide when a
+// snapshot is deleted, so that a cluster that's been taken over can't
+// destroy its own backups.
+type S3BackupTarget struct {
+	// endpoint is the store's URL, such as https://minio.example:9000.
+	// Unset, it's AWS's S3. Set, buckets are addressed by path.
+	// +kubebuilder:validation:Pattern=`^https?://`
+	// +optional
+	Endpoint string `json:"endpoint,omitempty"`
+
+	// region of the bucket.
+	// +kubebuilder:default="us-east-1"
+	// +optional
+	Region string `json:"region,omitempty"`
+
+	// bucket the snapshots go to.
+	// +kubebuilder:validation:MinLength=3
+	// +required
+	Bucket string `json:"bucket"`
+
+	// prefix of the snapshots' keys, such as "hub/".
+	// +optional
+	Prefix string `json:"prefix,omitempty"`
+
+	// caBundle is PEM certificates that the store's certificate is
+	// checked against, instead of the usual ones, for a store with a
+	// private CA.
+	// +optional
+	CABundle string `json:"caBundle,omitempty"`
+
+	// credentialsSecretRef names a Secret in the Cluster's namespace with
+	// the keys accessKeyID and secretAccessKey, and optionally
+	// sessionToken.
+	// +required
+	CredentialsSecretRef LocalReference `json:"credentialsSecretRef"`
+}
+
+// EveryOrDefault is how often snapshots are taken; 0 means never.
+func (b *EtcdBackup) EveryOrDefault() time.Duration {
+	if b.Every == nil {
+		return time.Hour
+	}
+	return b.Every.Duration
+}
+
+// EtcdBackupStatus is what the operator knows of a cluster's snapshots.
+type EtcdBackupStatus struct {
+	// latest is the latest snapshot that reached every target.
+	// +optional
+	Latest *EtcdSnapshot `json:"latest,omitempty"`
+
+	// ordered is a snapshot a node has been told to take, and hasn't
+	// reported yet.
+	// +optional
+	Ordered *EtcdSnapshotOrder `json:"ordered,omitempty"`
+
+	// lastOrdered is when a snapshot was last ordered, whether or not it
+	// was taken. One that fails is tried again a few minutes later, not at
+	// once.
+	// +optional
+	LastOrdered *metav1.Time `json:"lastOrdered,omitempty"`
+
+	// lastFailure says why the latest snapshot that was ordered didn't
+	// reach every target. It's cleared by one that does.
+	// +optional
+	LastFailure string `json:"lastFailure,omitempty"`
+}
+
+// EtcdSnapshot is one snapshot.
+type EtcdSnapshot struct {
+	// id of the snapshot, also part of its name in each target.
+	// +required
+	ID string `json:"id"`
+
+	// time it was ordered.
+	// +required
+	Time metav1.Time `json:"time"`
+
+	// node that took it.
+	// +required
+	Node string `json:"node"`
+
+	// revision is etcd's revision just before the snapshot: it has at
+	// least this one.
+	// +optional
+	Revision int64 `json:"revision,omitempty"`
+
+	// size of the sealed snapshot, in bytes.
+	// +optional
+	Size int64 `json:"size,omitempty"`
+
+	// locations are where it is, such as s3://bucket/hub/20270101T000000Z.backup.
+	// +optional
+	Locations []string `json:"locations,omitempty"`
+}
+
+// EtcdSnapshotOrder is an order to take a snapshot.
+type EtcdSnapshotOrder struct {
+	// id of the snapshot.
+	// +required
+	ID string `json:"id"`
+
+	// time it was ordered.
+	// +required
+	Time metav1.Time `json:"time"`
+
+	// node that's to take it.
+	// +required
+	Node string `json:"node"`
+
+	// before is when the order runs out.
+	// +required
+	Before metav1.Time `json:"before"`
 }
 
 // AWSCluster holds EKS-specific settings.
@@ -251,6 +414,11 @@ type ClusterStatus struct {
 	// azure is what the AKS cluster's workloads need to know about it.
 	// +optional
 	Azure *AzureClusterStatus `json:"azure,omitempty"`
+
+	// backup is what the operator knows of etcd's snapshots, for a
+	// selfManaged cluster with a backup.
+	// +optional
+	Backup *EtcdBackupStatus `json:"backup,omitempty"`
 }
 
 // +kubebuilder:object:root=true

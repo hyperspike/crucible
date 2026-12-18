@@ -152,7 +152,52 @@ const (
 	// AnnotationRemovedMember is the node's answer: the name of the member that
 	// it removed, or found already gone.
 	AnnotationRemovedMember = "crucible.hyperspike.io/removed-etcd-member"
+	// AnnotationBackup orders a control-plane node to take a snapshot of
+	// etcd: a BackupOrder, as JSON.
+	AnnotationBackup = "crucible.hyperspike.io/backup"
+	// AnnotationBackedUp is the node's answer: a BackupReport, as JSON.
+	AnnotationBackedUp = "crucible.hyperspike.io/backed-up"
 )
+
+// BackupOrder is what AnnotationBackup holds.
+type BackupOrder struct {
+	// ID names the snapshot.
+	ID string `json:"id"`
+	// Cluster is the name of the Cluster object, for the snapshot's header.
+	Cluster string `json:"cluster"`
+	// Time it was ordered, in RFC 3339, for the snapshot's header.
+	Time string `json:"time"`
+	// Before is when the order runs out, in Unix time.
+	Before int64 `json:"before"`
+	// Targets are where the snapshot goes.
+	Targets []BackupOrderTarget `json:"targets"`
+}
+
+// BackupOrderTarget is one place a snapshot goes.
+type BackupOrderTarget struct {
+	// Location names it, as in a Cluster's status.
+	Location string `json:"location"`
+	// URL takes one upload with PUT, until the order runs out.
+	URL string `json:"url"`
+	// CABundle, PEM, is what the server's certificate is checked against,
+	// instead of the usual ones.
+	CABundle string `json:"caBundle,omitempty"`
+}
+
+// BackupReport is what AnnotationBackedUp holds.
+type BackupReport struct {
+	// ID is the order's.
+	ID string `json:"id"`
+	// Revision is etcd's just before the snapshot.
+	Revision int64 `json:"revision,omitempty"`
+	// Size is the sealed snapshot's, in bytes.
+	Size int64 `json:"size,omitempty"`
+	// Error says why no snapshot was taken.
+	Error string `json:"error,omitempty"`
+	// Targets are each target's Location, and why it doesn't have the
+	// snapshot, or "" if it does.
+	Targets map[string]string `json:"targets,omitempty"`
+}
 
 // ConditionHealthy says whether the machine's node is Ready, and if not, what
 // is done about it.

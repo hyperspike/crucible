@@ -44,7 +44,7 @@ use crate::{Result, config, log};
 const PORT: u16 = 7444;
 pub const PKI: &str = "/etc/kubernetes/pki";
 /// What every control-plane node needs the same of. kubeadm makes the rest.
-const FILES: [&str; 8] =
+pub(crate) const FILES: [&str; 8] =
     ["ca.crt", "ca.key", "sa.pub", "sa.key", "front-proxy-ca.crt", "front-proxy-ca.key", "etcd/ca.crt", "etcd/ca.key"];
 const MAGIC: &[u8] = b"crucible-control-plane 1\n";
 const CONNECT: Duration = Duration::from_secs(3);
@@ -225,7 +225,7 @@ fn check(keys: &Keys, kubeadm: &str) -> Result<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 

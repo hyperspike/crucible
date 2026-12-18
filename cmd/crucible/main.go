@@ -73,6 +73,8 @@ Usage:
   crucible recovery keygen|open|transfer [flags]              make the site's offline recovery key, and with it
                                                              open the disk of a node whose TPM is lost, or
                                                              give it to a new machine
+  crucible backup list|open [flags]                           list a cluster's snapshots of etcd, and seal one
+                                                             to a seed that restores it, with the recovery key
   crucible version
 
 Run "crucible <command> -h" for a command's flags.
@@ -107,6 +109,8 @@ func main() {
 		err = runKeyServer(ctx, os.Args[2:], os.Stdout)
 	case "recovery":
 		err = runRecovery(os.Args[2:])
+	case "backup":
+		err = runBackup(ctx, os.Args[2:], os.Stdout)
 	case "version":
 		fmt.Println(version)
 	case "-h", "--help", "help":

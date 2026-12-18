@@ -7,6 +7,7 @@ import (
 
 // NetworkSpec defines the private network a cluster runs in: a VPC on
 // AWS, GCP and DigitalOcean, a virtual network on Azure.
+// +kubebuilder:validation:XValidation:rule="has(self.providerConfigRef)",message="providerConfigRef is required"
 type NetworkSpec struct {
 	ManagedSpec `json:",inline"`
 

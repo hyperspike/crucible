@@ -83,6 +83,10 @@ func (k *Key) Private() (string, error) {
 	return privateKeyPrefix + base64.RawURLEncoding.EncodeToString(b), nil
 }
 
+// HPKE is the key itself, which also opens etcd's snapshots
+// (internal/backup).
+func (k *Key) HPKE() hpke.PrivateKey { return k.k }
+
 // Public encodes the public key, for recoveryKey in machine configs.
 func (k *Key) Public() string {
 	return publicKeyPrefix + base64.RawURLEncoding.EncodeToString(k.k.PublicKey().Bytes())

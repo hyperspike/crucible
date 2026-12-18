@@ -1004,7 +1004,8 @@ operator must, or the cluster fails in a way nothing above prevents.
 
 ## Backup and restore
 
-Status: proposal. Item 5 of
+Status: snapshots to S3 are built; the site servers as a target, and the
+restore, are not yet. Item 5 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster comes back after losing one control-plane node, and after losing
 all of them.
@@ -1143,9 +1144,17 @@ back to the time of the snapshot:
 
 ### The API
 
+A bare metal cluster has no cloud, so its `Cluster` needs no
+`providerConfigRef` or `networkRef` once it has `selfManaged`, and nothing
+reconciles it as a managed resource: it only carries these settings until
+the bare metal provider comes. [Resources](resources.md#backups-of-etcd)
+says how to set it up.
+
 ```yaml
 kind: Cluster
 spec:
+  role: Hub
+  version: "1.35"
   selfManaged:
     backup:
       every: 1h               # 0 takes no snapshots
@@ -1154,12 +1163,28 @@ spec:
             endpoint: https://minio.site.example
             bucket: crucible-backups
             prefix: hub/
+            caBundle: |       # optional: the store's private CA
+              -----BEGIN CERTIFICATE-----
             credentialsSecretRef: {name: backup-s3}
-        - siteServers: {}
+        # - siteServers: {}   # not yet
 status:
   backup:
-    latest: {time: ..., revision: ..., size: ..., node: ..., targets: [s3, siteServers]}
+    latest: {id: ..., time: ..., node: ..., revision: ..., size: ..., locations: [s3://...]}
+    ordered: {id: ..., node: ..., before: ...}
+    lastOrdered: ...
+    lastFailure: ...
+  conditions:
+    - type: BackedUp
 ```
+
+**What the operator and the agent say to each other**, on the `Node`:
+`crucible.hyperspike.io/backup` is the order, as JSON: the ID, the
+cluster's name and the time for the header, when it runs out, and an
+upload URL for each target. `crucible.hyperspike.io/backed-up` is the
+agent's answer: the ID, etcd's revision, the size, and each target's error
+or `""`. The operator takes the order off once it's answered or runs out,
+after 30 minutes. One that fails is ordered again 5 minutes later, from the
+first control-plane node that's Ready.
 
 ### How it's tested
 

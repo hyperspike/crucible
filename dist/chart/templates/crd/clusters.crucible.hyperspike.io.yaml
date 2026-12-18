@@ -134,7 +134,9 @@ spec:
                 - principal
                 type: object
               networkRef:
-                description: networkRef names the Network the cluster runs in.
+                description: |-
+                  networkRef names the Network the cluster runs in. A self-managed
+                  cluster on bare metal has none.
                 properties:
                   name:
                     description: name of the object.
@@ -146,7 +148,8 @@ spec:
               providerConfigRef:
                 description: |-
                   providerConfigRef names the ProviderConfig whose cloud and
-                  credentials this resource is created with.
+                  credentials this resource is created with. Every kind needs one,
+                  apart from a self-managed Cluster on bare metal, which has no cloud.
                 properties:
                   name:
                     description: name of the object.
@@ -164,6 +167,84 @@ spec:
                 - Hub
                 - Workload
                 type: string
+              selfManaged:
+                description: |-
+                  selfManaged settings, for a cluster whose control plane runs on its
+                  own nodes, as on bare metal. Such a Cluster needs no
+                  providerConfigRef: on bare metal there's no cloud resource for it, and
+                  it only carries these settings.
+                properties:
+                  backup:
+                    description: |-
+                      backup takes snapshots of etcd and keeps them off the cluster.
+                      Unset, none are taken.
+                    properties:
+                      every:
+                        default: 1h
+                        description: every is how often a snapshot is taken. 0 takes
+                          none.
+                        type: string
+                      targets:
+                        description: targets are where each snapshot goes. It goes
+                          to all of them.
+                        items:
+                          description: BackupTarget is one place snapshots go.
+                          properties:
+                            s3:
+                              description: s3 is a bucket of any S3-compatible store.
+                              properties:
+                                bucket:
+                                  description: bucket the snapshots go to.
+                                  minLength: 3
+                                  type: string
+                                caBundle:
+                                  description: |-
+                                    caBundle is PEM certificates that the store's certificate is
+                                    checked against, instead of the usual ones, for a store with a
+                                    private CA.
+                                  type: string
+                                credentialsSecretRef:
+                                  description: |-
+                                    credentialsSecretRef names a Secret in the Cluster's namespace with
+                                    the keys accessKeyID and secretAccessKey, and optionally
+                                    sessionToken.
+                                  properties:
+                                    name:
+                                      description: name of the object.
+                                      minLength: 1
+                                      type: string
+                                  required:
+                                  - name
+                                  type: object
+                                endpoint:
+                                  description: |-
+                                    endpoint is the store's URL, such as https://minio.example:9000.
+                                    Unset, it's AWS's S3. Set, buckets are addressed by path.
+                                  pattern: ^https?://
+                                  type: string
+                                prefix:
+                                  description: prefix of the snapshots' keys, such
+                                    as "hub/".
+                                  type: string
+                                region:
+                                  default: us-east-1
+                                  description: region of the bucket.
+                                  type: string
+                              required:
+                              - bucket
+                              - credentialsSecretRef
+                              type: object
+                          type: object
+                          x-kubernetes-validations:
+                          - message: a target needs s3
+                            rule: has(self.s3)
+                        maxItems: 4
+                        minItems: 1
+                        type: array
+                    required:
+                    - targets
+                    type: object
+                type: object
               version:
                 description: |-
                   version is the Kubernetes minor version, such as "1.37". The provider
@@ -171,14 +252,15 @@ spec:
                 pattern: ^1\.[0-9]+$
                 type: string
             required:
-            - networkRef
-            - providerConfigRef
             - role
             - version
             type: object
             x-kubernetes-validations:
             - message: hub is required for a Workload cluster
               rule: self.role != 'Workload' || has(self.hub)
+            - message: providerConfigRef and networkRef are required, unless the cluster
+                is selfManaged
+              rule: has(self.selfManaged) || (has(self.providerConfigRef) && has(self.networkRef))
           status:
             description: status defines the observed state of Cluster
             properties:
@@ -221,6 +303,84 @@ spec:
                       oidcIssuerURL is the cluster's service account token issuer. Azure
                       workload identity federates managed identities with it.
                     type: string
+                type: object
+              backup:
+                description: |-
+                  backup is what the operator knows of etcd's snapshots, for a
+                  selfManaged cluster with a backup.
+                properties:
+                  lastFailure:
+                    description: |-
+                      lastFailure says why the latest snapshot that was ordered didn't
+                      reach every target. It's cleared by one that does.
+                    type: string
+                  lastOrdered:
+                    description: |-
+                      lastOrdered is when a snapshot was last ordered, whether or not it
+                      was taken. One that fails is tried again a few minutes later, not at
+                      once.
+                    format: date-time
+                    type: string
+                  latest:
+                    description: latest is the latest snapshot that reached every
+                      target.
+                    properties:
+                      id:
+                        description: id of the snapshot, also part of its name in
+                          each target.
+                        type: string
+                      locations:
+                        description: locations are where it is, such as s3://bucket/hub/20270101T000000Z.backup.
+                        items:
+                          type: string
+                        type: array
+                      node:
+                        description: node that took it.
+                        type: string
+                      revision:
+                        description: |-
+                          revision is etcd's revision just before the snapshot: it has at
+                          least this one.
+                        format: int64
+                        type: integer
+                      size:
+                        description: size of the sealed snapshot, in bytes.
+                        format: int64
+                        type: integer
+                      time:
+                        description: time it was ordered.
+                        format: date-time
+                        type: string
+                    required:
+                    - id
+                    - node
+                    - time
+                    type: object
+                  ordered:
+                    description: |-
+                      ordered is a snapshot a node has been told to take, and hasn't
+                      reported yet.
+                    properties:
+                      before:
+                        description: before is when the order runs out.
+                        format: date-time
+                        type: string
+                      id:
+                        description: id of the snapshot.
+                        type: string
+                      node:
+                        description: node that's to take it.
+                        type: string
+                      time:
+                        description: time it was ordered.
+                        format: date-time
+                        type: string
+                    required:
+                    - before
+                    - id
+                    - node
+                    - time
+                    type: object
                 type: object
               conditions:
                 description: 'conditions: Ready and Synced.'

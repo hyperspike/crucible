@@ -43,9 +43,66 @@ create.
 | Kind | Cloud resources | Notable fields |
 | --- | --- | --- |
 | `Network` | VPC (AWS, GCP, DigitalOcean), VNet (Azure), and subnets | `cidr`, `zones` |
-| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)) |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)) |
 | `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
 | `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies`: `Karpenter` or `CiliumENI`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure only). DigitalOcean reports it as unsupported. |
+
+### Backups of etcd
+
+A self-managed cluster's `Cluster` can say where its operator sends
+snapshots of etcd: `spec.selfManaged.backup`. On bare metal that's the only
+thing such a `Cluster` does, so it needs no `providerConfigRef` or
+`networkRef`. See [Backup and restore](self-managed.md#backup-and-restore)
+for the design.
+
+1. Give the control-plane nodes' machine configs a `recoveryKey`
+   (`crucible recovery keygen`). Snapshots are sealed to it, and a node
+   without one takes none.
+2. Make a bucket in any S3-compatible store, with versioning and object
+   lock, and lifecycle rules that delete old snapshots. Give the cluster
+   credentials that may only write to it (`s3:PutObject`), so a cluster
+   that's been taken over can't delete its backups. crucible checks
+   neither.
+3. Put them in a Secret beside the `Cluster`, with the keys `accessKeyID`
+   and `secretAccessKey`, and `sessionToken` if there is one.
+4. Add the target:
+
+   ```yaml
+   spec:
+     selfManaged:
+       backup:
+         every: 1h
+         targets:
+           - s3:
+               endpoint: https://minio.site.example:9000   # unset for AWS
+               region: us-east-1
+               bucket: crucible-backups
+               prefix: hub/
+               credentialsSecretRef: {name: backup-s3}
+   ```
+
+The operator orders each snapshot from a Ready control-plane node, which
+takes it, seals it and uploads it with a URL the operator presigned: the
+nodes never get the bucket's credentials. `status.backup.latest` is the
+latest that reached every target, and the `BackedUp` condition turns False
+when that's older than twice `every`. The metric
+`crucible_etcd_backup_last_success_timestamp_seconds` is when it was taken.
+`--etcd-backup=false` turns it off.
+
+To see what's there, with credentials that can read the bucket in
+`AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`:
+
+```sh
+crucible backup list --bucket s3://crucible-backups/hub/ --endpoint https://minio.site.example:9000
+```
+
+Where the recovery key is kept, `crucible backup open` seals one to the
+seed that will restore it, without writing it anywhere in the clear:
+
+```sh
+crucible backup open --private-key recovery.key --to crucible-seed-public-1:... \
+  --out restore.backup s3://crucible-backups/hub/20270101T000000Z.backup
+```
 
 ## Seed
 
