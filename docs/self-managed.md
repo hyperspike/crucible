@@ -458,7 +458,7 @@ can write any object in the cluster can get the keys sent elsewhere. Nothing is
 stored on the way. What remains:
 
 - A config that was once signed for a control-plane machine stays valid proof.
-  Until withdrawing a machine is built, that means a machine taken out of the
+  Until [withdrawing a machine](node-trust.md#withdrawing-a-machine) is built, that means a machine taken out of the
   control plane can ask for the keys again, if the server still accepts it.
 - Whoever has the server's key and a machine that the site chose can vouch for
   that machine whatever it runs.
