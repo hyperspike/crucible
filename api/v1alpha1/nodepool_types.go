@@ -11,6 +11,7 @@ import (
 // Karpenter. Workload nodes belong to Karpenter (or the provider's
 // autoscaler), so crucible and Karpenter never manage the same nodes.
 // +kubebuilder:validation:XValidation:rule="self.minSize <= self.maxSize",message="minSize must not exceed maxSize"
+// +kubebuilder:validation:XValidation:rule="has(self.providerConfigRef)",message="providerConfigRef is required"
 type NodePoolSpec struct {
 	ManagedSpec `json:",inline"`
 

@@ -74,6 +74,19 @@ test-unit: manifests generate fmt vet setup-envtest ## Run the unit tests, the c
 test-integration: manifests generate fmt vet setup-envtest ## Run a whole seed between a hub and a workload API server (envtest).
 	$(ENVTEST_ENV) go test ./test/integration/ -coverpkg=./... -coverprofile cover-integration.out
 
+# An S3 API for internal/backup's tests: SeaweedFS, as voucher's e2e tests
+# use, because MinIO no longer publishes images. It checks signatures.
+SEAWEEDFS_IMAGE ?= chrislusf/seaweedfs:4.53
+
+.PHONY: test-s3
+test-s3: ## Test the backups' S3 client against SeaweedFS (needs Docker).
+	$(CONTAINER_TOOL) run -d --rm --name crucible-s3-test -p 127.0.0.1:18333:8333 \
+		-v "$(CURDIR)/hack/s3-test:/etc/s3:ro" $(SEAWEEDFS_IMAGE) server -dir=/data -s3 -s3.config=/etc/s3/s3.json
+	trap '$(CONTAINER_TOOL) stop crucible-s3-test >/dev/null' EXIT; \
+	for i in $$(seq 60); do nc -z 127.0.0.1 18333 && break; sleep 1; done; sleep 3; \
+	BACKUP_TEST_S3=http://127.0.0.1:18333 AWS_ACCESS_KEY_ID=crucible AWS_SECRET_ACCESS_KEY=crucible-secret \
+		go test -count=1 -run TestAgainstAStore -v ./internal/backup/
+
 # TODO(user): To use a different vendor for e2e tests, modify the setup under 'tests/e2e'.
 # The default setup assumes Kind is pre-installed and builds/loads the Manager Docker image locally.
 # kubectl kuberc is disabled by default for test isolation; enable with:

@@ -45,6 +45,10 @@ const (
 	// ConditionAgentCertificateReady is on a Seed: False while renewing
 	// the workload argocd-agent's client certificate is failing.
 	ConditionAgentCertificateReady = "AgentCertificateReady"
+	// ConditionBackedUp is on a self-managed Cluster with a backup: False
+	// when the latest snapshot that reached every target is older than
+	// twice the schedule, or there's none.
+	ConditionBackedUp = "BackedUp"
 )
 
 // Labels and tags crucible puts on what it creates.
@@ -103,9 +107,10 @@ type LocalSecretKeyReference struct {
 // ManagedSpec is the part of the spec every cloud-backed kind shares.
 type ManagedSpec struct {
 	// providerConfigRef names the ProviderConfig whose cloud and
-	// credentials this resource is created with.
-	// +required
-	ProviderConfigRef LocalReference `json:"providerConfigRef"`
+	// credentials this resource is created with. Every kind needs one,
+	// apart from a self-managed Cluster on bare metal, which has no cloud.
+	// +optional
+	ProviderConfigRef LocalReference `json:"providerConfigRef,omitzero"`
 
 	// region overrides the ProviderConfig's default region.
 	// +optional

@@ -84,6 +84,7 @@ type AzureIdentity struct {
 }
 
 // IdentitySpec binds a cloud identity to a Kubernetes ServiceAccount.
+// +kubebuilder:validation:XValidation:rule="has(self.providerConfigRef)",message="providerConfigRef is required"
 type IdentitySpec struct {
 	ManagedSpec `json:",inline"`
 

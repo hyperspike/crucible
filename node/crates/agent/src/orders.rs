@@ -13,7 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crucible_tpm::Tpm;
 use serde::Deserialize;
 
-use crate::{Result, api_proxy, etcd, log, reboot};
+use crate::{Result, api_proxy, backup, etcd, log, reboot};
 
 /// internal/controller/repair.go writes and reads them.
 const MACHINE: &str = "crucible.hyperspike.io/machine";
@@ -25,6 +25,9 @@ const REBOOT_TO: &str = "crucible.hyperspike.io/reboot-to";
 const REMOVE_MEMBER: &str = "crucible.hyperspike.io/remove-etcd-member";
 const REMOVE_MEMBER_BEFORE: &str = "crucible.hyperspike.io/remove-etcd-member-before";
 const REMOVED_MEMBER: &str = "crucible.hyperspike.io/removed-etcd-member";
+/// internal/controller/backup.go writes the one and reads the other.
+const BACKUP: &str = "crucible.hyperspike.io/backup";
+const BACKED_UP: &str = "crucible.hyperspike.io/backed-up";
 /// internal/controller/networkdevice.go reads it, for the node's DHCP lease.
 const MAC: &str = "crucible.hyperspike.io/mac";
 
@@ -43,16 +46,27 @@ struct Metadata {
 
 /// Looks for orders until the agent exits. `wipe` is what the machine config
 /// says. The operator only needs it to know what's worth trying: the installer
-/// looks in the config itself. Only a control-plane node removes etcd members.
+/// looks in the config itself. Only a control-plane node removes etcd members
+/// and takes snapshots, which it seals to `recovery_key`, its config's.
 /// `mac` is the NIC with the node's address, which the operator can't tell
 /// from the Machine's list of them.
-pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>) -> Result<()> {
+pub fn start(
+    node: &str,
+    wipe: bool,
+    control_plane: bool,
+    mac: Option<String>,
+    recovery_key: Option<String>,
+) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
     let node = node.to_string();
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_string();
-    let facts =
-        [(MACHINE, Some(machine)), (BOOT, Some(boot.clone())), (MAY_WIPE, wipe.then(|| "true".into())), (MAC, mac)];
+    let facts = [
+        (MACHINE, Some(machine.clone())),
+        (BOOT, Some(boot.clone())),
+        (MAY_WIPE, wipe.then(|| "true".into())),
+        (MAC, mac),
+    ];
     thread::Builder::new().name("orders".into()).spawn(move || {
         let mut problem = String::new();
         let mut report = |result: Result<()>, what: &str| match result {
@@ -69,6 +83,19 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>) -
                 && control_plane
             {
                 report(remove(&path, name, &node), &format!("can't remove the etcd member of {name}"));
+            }
+            if let Ok(Orders { backup: Some(order), .. }) = &orders
+                && control_plane
+            {
+                let path = path.clone();
+                backup::start(order.clone(), recovery_key.clone(), node.clone(), machine.clone(), move |done| {
+                    let answer = serde_json::to_string(&done).map(Some);
+                    if let Err(e) =
+                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(BACKED_UP, a)])))
+                    {
+                        log(&format!("can't say how snapshot {} went: {e}", done.id));
+                    }
+                });
             }
             match orders.map(|o| o.start) {
                 Ok(Some(Start::Node)) => reboot("the operator ordered it"),
@@ -95,6 +122,8 @@ struct Orders {
     start: Option<Start>,
     /// The name of a retired control-plane node, whose etcd member to remove.
     remove_member: Option<String>,
+    /// A snapshot to take.
+    backup: Option<backup::Order>,
 }
 
 /// What to start with a reboot.
@@ -123,7 +152,7 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
     if facts.iter().any(|(name, value)| found.get(*name) != value.as_ref()) {
         annotate(path, facts.iter().cloned().collect())?;
     }
-    Ok(Orders { start: order(&found, boot, now), remove_member: removal(&found, now) })
+    Ok(Orders { start: order(&found, boot, now), remove_member: removal(&found, now), backup: snapshot(&found, now) })
 }
 
 fn annotate(path: &str, annotations: BTreeMap<&str, Option<String>>) -> Result<()> {
@@ -151,6 +180,17 @@ fn removal(annotations: &BTreeMap<String, String>, now: u64) -> Option<String> {
     let name = annotations.get(REMOVE_MEMBER).filter(|n| !n.is_empty())?;
     let before = annotations.get(REMOVE_MEMBER_BEFORE)?.parse::<u64>().ok()?;
     (annotations.get(REMOVED_MEMBER) != Some(name) && now < before).then(|| name.clone())
+}
+
+/// The snapshot to take, if the order hasn't been answered or run out.
+fn snapshot(annotations: &BTreeMap<String, String>, now: u64) -> Option<backup::Order> {
+    let order: backup::Order = serde_json::from_str(annotations.get(BACKUP)?).ok()?;
+    #[derive(Deserialize)]
+    struct Answered {
+        id: String,
+    }
+    let answered = annotations.get(BACKED_UP).and_then(|a| serde_json::from_str::<Answered>(a).ok());
+    (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
 }
 
 /// An order is for one boot and runs out, so it's followed once, and not by a
@@ -182,6 +222,22 @@ mod tests {
         assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "1000")]), None, "it ran out");
         assert_eq!(given(&[(REBOOT, "this")]), None);
         assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "soon")]), None);
+        assert_eq!(given(&[]), None);
+    }
+
+    #[test]
+    fn a_snapshot_is_taken_once_and_not_late() {
+        let given = |annotations: &[(&str, &str)]| {
+            let annotations = annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            snapshot(&annotations, 1000).map(|o| o.id)
+        };
+        let order = (BACKUP, r#"{"id":"b1","cluster":"hub","before":1001,"targets":[]}"#);
+        assert_eq!(given(&[order]), Some("b1".into()));
+        assert_eq!(given(&[order, (BACKED_UP, r#"{"id":"b1","size":1}"#)]), None, "it's done");
+        assert_eq!(given(&[order, (BACKED_UP, r#"{"id":"b0","size":1}"#)]), Some("b1".into()));
+        let late = (BACKUP, r#"{"id":"b1","cluster":"hub","before":1000,"targets":[]}"#);
+        assert_eq!(given(&[late]), None, "it ran out");
+        assert_eq!(given(&[(BACKUP, "{")]), None);
         assert_eq!(given(&[]), None);
     }
 

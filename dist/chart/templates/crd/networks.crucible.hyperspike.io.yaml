@@ -68,7 +68,8 @@ spec:
               providerConfigRef:
                 description: |-
                   providerConfigRef names the ProviderConfig whose cloud and
-                  credentials this resource is created with.
+                  credentials this resource is created with. Every kind needs one,
+                  apart from a self-managed Cluster on bare metal, which has no cloud.
                 properties:
                   name:
                     description: name of the object.
@@ -90,9 +91,10 @@ spec:
                 maxItems: 6
                 type: array
                 x-kubernetes-list-type: set
-            required:
-            - providerConfigRef
             type: object
+            x-kubernetes-validations:
+            - message: providerConfigRef is required
+              rule: has(self.providerConfigRef)
           status:
             description: status defines the observed state of Network
             properties:

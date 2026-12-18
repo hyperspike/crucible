@@ -5,6 +5,7 @@
 //! `crucible recovery` (internal/recovery) opens it, so the two have to agree
 //! on everything here.
 
+pub mod backup;
 mod transfer;
 
 pub use transfer::Transfer;
@@ -14,13 +15,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hpke::{Deserializable, Kem, OpModeS, Serializable};
 use sha2::{Digest, Sha256};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // The suite crucible seals a seed's credentials with: hybrid ML-KEM-768 and
 // X25519, because a disk copied today can wait for a quantum computer.
-type SealKem = hpke::kem::XWing;
-type SealKdf = hpke::kdf::HkdfSha256;
-type SealAead = hpke::aead::ChaCha20Poly1305;
+pub(crate) type SealKem = hpke::kem::XWing;
+pub(crate) type SealKdf = hpke::kdf::HkdfSha256;
+pub(crate) type SealAead = hpke::aead::ChaCha20Poly1305;
 
 pub const PUBLIC_PREFIX: &str = "crucible-recovery-public-1:";
 /// Where the record is in the partition, and the space it has.
@@ -68,7 +69,7 @@ fn head(public: &[u8], machine: &str) -> Result<Vec<u8>> {
     Ok(head)
 }
 
-fn decode(public: &str) -> Result<Vec<u8>> {
+pub(crate) fn decode(public: &str) -> Result<Vec<u8>> {
     let encoded = public.trim().strip_prefix(PUBLIC_PREFIX).ok_or("that isn't a crucible recovery public key")?;
     Ok(URL_SAFE_NO_PAD.decode(encoded).map_err(|e| format!("the recovery key: {e}"))?)
 }

@@ -137,6 +137,9 @@ type Options struct {
 	Repair RepairOptions
 	// NetworkDevices runs the NetworkDevice controller.
 	NetworkDevices bool
+	// Backup takes snapshots of etcd for self-managed Clusters that ask
+	// for them.
+	Backup bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -178,6 +181,11 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 	if opts.NetworkDevices {
 		if err := (&NetworkDeviceReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.Backup {
+		if err := (&BackupReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}

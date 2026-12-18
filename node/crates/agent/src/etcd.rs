@@ -17,7 +17,7 @@ use ureq::tls::{Certificate, ClientCert, PrivateKey, RootCerts, TlsConfig};
 use crate::Result;
 
 /// This node's own member, as kubeadm sets it up.
-const ETCD: &str = "https://127.0.0.1:2379";
+pub(crate) const ETCD: &str = "https://127.0.0.1:2379";
 const CA: &str = "/etc/kubernetes/pki/etcd/ca.crt";
 /// kubeadm makes it on every control-plane node. etcd has no roles of its own,
 /// so any certificate from its CA may change its members.
@@ -73,11 +73,11 @@ pub fn remove_member(name: &str, own: &str) -> Result<bool> {
     Ok(true)
 }
 
-fn post(agent: &ureq::Agent, url: &str, body: &Value) -> Result<ureq::http::Response<ureq::Body>> {
+pub(crate) fn post(agent: &ureq::Agent, url: &str, body: &Value) -> Result<ureq::http::Response<ureq::Body>> {
     Ok(agent.post(url).header("Content-Type", "application/json").send(serde_json::to_vec(body)?)?)
 }
 
-fn client(timeout: Duration) -> Result<ureq::Agent> {
+pub(crate) fn client(timeout: Duration) -> Result<ureq::Agent> {
     let read = |path: &str| fs::read(path).map_err(|e| format!("{path}: {e}"));
     let certificate =
         ClientCert::new_with_certs(&[Certificate::from_pem(&read(CERTIFICATE)?)?], PrivateKey::from_pem(&read(KEY)?)?);

@@ -105,6 +105,13 @@ func (k *SeedKey) PublicKey() string {
 	return publicKeyPrefix + base64.RawURLEncoding.EncodeToString(k.k.PublicKey().Bytes())
 }
 
+// ParsePublicKey reads a seed's public key, in the form PublicKey writes.
+func ParsePublicKey(s string) (hpke.PublicKey, error) { return parsePublicKey(s) }
+
+// HPKE is the key itself, which opens a snapshot of etcd sealed to the seed
+// for a restore.
+func (k *SeedKey) HPKE() hpke.PrivateKey { return k.k }
+
 func parsePublicKey(s string) (hpke.PublicKey, error) {
 	raw, ok := strings.CutPrefix(strings.TrimSpace(s), publicKeyPrefix)
 	if !ok {
