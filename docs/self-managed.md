@@ -208,7 +208,8 @@ single signed UEFI executable that firmware can fetch over the network.
 - **proxyDHCP.** The site's DHCP server keeps handing out addresses;
   crucible answers only the network-boot part of the request, so it never
   has to take over a site's DHCP. dnsmasq and Tinkerbell's boot server work
-  this way.
+  this way. A site can still have crucible or its router hand out addresses
+  and boot options instead; see [DHCP and DNS](#dhcp-and-dns).
 - **TFTP only where the firmware needs it.** A BMC may be able to ask for
   a `Pxe` boot and not an HTTP one (OpenBMC's Redfish server is like this),
   and what the firmware does with that varies. The boot server therefore
@@ -315,12 +316,12 @@ out that cluster's token.
 packets from anyone on the network. Each service is a process of its own with
 a user of its own, and only the key server's can read the boot keys.
 
-**Existing software does the standard parts.** dnsmasq covers DHCP, DNS and
-TFTP, and chrony NTP, with configuration that crucible writes. crucible has
-the boot files and the keys (`crucible netboot`). On these machines dnsmasq
-gives out the boot options too, and crucible's proxyDHCP is off, because both
-need port 67. The installer takes the boot server's address from option 67, so
-dnsmasq has to send the URL there and not only in the packet's header. A site that keeps its own DHCP server uses proxyDHCP as before.
+**crucible serves DHCP and DNS itself,** as [DHCP and DNS](#dhcp-and-dns)
+says, beside the boot files and the keys; chrony does NTP. `crucible netboot
+--dhcp=serve` hands out addresses and the boot options instead of answering
+proxyDHCP. The installer takes the boot server's address from option 67, so
+the URL goes there and not only in the packet's header. A site that keeps its
+own DHCP server uses proxyDHCP as before.
 
 They run an ordinary Linux distribution at first. They have fixed addresses,
 start without each other, and need no network service themselves. The node's
@@ -523,6 +524,136 @@ each in turn, the first included, and the API server still takes writes; and
 when a machine whose config doesn't say `controlPlane` can't get the keys,
 even with a `Machine` that claims it.
 
+### DHCP and DNS
+
+Status: proposal. Item 4 of
+[#53](https://github.com/hyperspike/crucible/issues/53): *done when* a cluster
+can be installed both ways below.
+
+A site's DHCP gives blank machines an address and tells their firmware where
+to boot from. Its DNS has names for the API server and the nodes, and resolves
+everything else for them. Either the site's router does both, and crucible
+configures it, or the [site servers](#site-servers) do, with crucible's own
+DHCP and DNS servers.
+
+**What's served is the same both ways.** crucible works out one list, and
+configures the router with it, or serves it from the site servers:
+
+| Entry | From | What for |
+| --- | --- | --- |
+| A static lease for each node: its MAC, address and hostname | The interface that has the node's address, with the MAC its machine config gives it | The DHCP server never gives a node's address to another machine |
+| The boot options: option 60 `HTTPClient` and option 67 the installer's URL, only to requests whose option 60 starts with `HTTPClient` | The boot server's address | Firmware boots the installer. It works across subnets, where proxyDHCP doesn't |
+| An A record for each node, `<hostname>.<domain>` | The same leases | People and tools reach nodes by name |
+| An A record for the API server, `<name>.<domain>` | The [API address](#more-control-plane-nodes) | People and programs outside the cluster |
+
+Installed nodes still need none of it to boot: their addresses are in their
+machine configs, and nothing that starts the control plane looks up a name. A
+node's resolvers are the `nameservers` in its machine config: the router, or
+both site servers.
+
+**`crucible netboot --dhcp` says which DHCP it does:** `proxy`, the default,
+answers only the boot part, as today; `serve` is a whole DHCP server, on the
+site servers; `off` is for a site whose router sends the boot options itself,
+because two answers would race. A site whose DHCP server can't be configured
+keeps proxyDHCP, on the machines' own layer-2 network.
+
+#### The router does them
+
+This is the DHCP and DNS part of [Network devices](#network-devices), on
+MikroTik RouterOS v7, and comes first; BGP peers and switch ports follow. Each
+cluster's operator reconciles its own entries on the router, through a
+`NetworkDevice` in the cluster:
+
+```yaml
+kind: NetworkDevice
+metadata: {name: router}
+spec:
+  platform: RouterOS
+  address: https://10.0.0.1
+  credentialsSecretRef: {name: router}   # this cluster's own RouterOS user
+  mode: Render                            # Render | Apply
+  roles: [DHCP, DNS]
+  dhcp:
+    server: site                          # the RouterOS DHCP server's name
+    bootServer: http://10.0.0.5           # where the installer is served
+  dns:
+    domain: site.example.com
+    apiName: prod                         # prod.site.example.com
+```
+
+- **Leases and records come from the cluster.** The operator has no machine
+  configs, and a `Machine` lists every NIC, so each node's agent writes the
+  MAC of the interface with its address on its `Node`, as an annotation, and
+  the operator pairs it with the node's address and hostname. The API
+  address comes from the `api-address` Service. A blank machine gets an
+  address from the router's own pool.
+- **Every entry is owned by tag**, in its `comment`: `managed-by`, `cluster`
+  and `resource`, as [Shared devices](#shared-devices-not-owned-ones) says.
+  The operator finds, changes and deletes only entries with its own
+  cluster's tags, never one by name, so the administrator's entries and
+  other clusters' are out of its reach.
+- **`Render` is the default.** The operator writes a RouterOS script with the
+  changes into a ConfigMap, and someone runs it. The script finds entries by
+  their tags too, so running it twice changes nothing. In `Apply` the
+  operator makes the changes itself, over RouterOS's REST API. A site chooses `Apply` knowing that a
+  RouterOS user can change the whole router.
+- **The boot options are a matcher.** `/ip dhcp-server matcher` on code 60,
+  with a substring of `HTTPClient`, sends an option set with options 60 and 67.
+  Other machines on the same server get ordinary answers.
+- **Deleting the `NetworkDevice` follows `deletionPolicy`**, `Orphan` by
+  default, as every other managed kind does.
+
+#### The site servers do them
+
+crucible serves DHCP and DNS on each site server itself, with no other
+software to configure. Both read the signed machine configs that the site
+server already serves, so they need nothing else and no cluster's credentials,
+and take a change at once.
+
+- **DHCP is `crucible netboot --dhcp=serve`.** It already answers proxyDHCP, in
+  Go; this hands out addresses as well: the static leases, and for machines
+  nobody knows, a range given as a flag. It keeps the leases it gave on disk,
+  so a restart doesn't give one address twice.
+- **DNS is `crucible dns`,** a process of its own with a user of its own, as
+  everything that parses packets from anyone is. It answers for the domain
+  from the same entries, and forwards every other name to the site's
+  resolvers. It's small: A records, and forwarding, over UDP and TCP.
+- **The two servers hand out the same leases,** and each its own half of the
+  range for machines nobody knows, so they never give one address twice. A
+  node lists both as `nameservers`.
+- **The API name and address** are flags, until clusters [push what site
+  servers serve](#site-servers).
+
+#### The first cluster
+
+Before any cluster runs, nothing can reconcile a `NetworkDevice`, and a site
+without site servers needs the router's entries to install the first one.
+`crucible site routeros` writes the same script from the machine configs the
+seed serves, with the tags of the cluster they're for. Once the cluster is up,
+its operator finds the entries by those tags, and takes them over.
+
+#### How it's tested
+
+- **VM tests** install a cluster both ways. One uses crucible's own DHCP and
+  DNS, with no other DHCP server on the network. The other uses
+  RouterOS itself: MikroTik's Cloud Hosted Router runs in QEMU, and its free
+  licence is enough for DHCP and DNS. A machine on another subnet installs
+  through the router, without proxyDHCP.
+- **Against the Cloud Hosted Router,** what the RouterOS documentation leaves
+  open is checked before it's relied on: whether option 67 can hold an
+  `http://` URL, and whether the REST API can find entries by `comment`.
+- **envtest** runs the operator against a fake RouterOS, in both modes.
+- **Unit tests** check the DHCP and DNS servers' answers, including to
+  malformed packets, and fuzz their parsing.
+
+#### Not in this
+
+- **BMCs.** Their DHCP leases need MACs that the cluster doesn't know yet, so
+  for now they keep the addresses the site gives them. Records for them can
+  follow from `spec.bmc`.
+- **BGP peers and switch ports** on the router, and **UniFi**.
+- **IPv6.**
+
 ### Site survey
 
 Several install decisions depend on the network, and getting them wrong
@@ -537,7 +668,7 @@ collects facts about its network in install mode and records them on the
 | Path MTU, and whether jumbo frames get through | Cilium's MTU, and whether a tunnel fits |
 | Whether nodes share a layer-2 network or are routed | L2 announcements and whether BGP is needed |
 | BGP routers and their ASN | Cilium's BGP peering, and whether native routing is possible |
-| DHCP servers seen, and whether boot requests cross subnets | proxyDHCP works only within one layer-2 network; across subnets the router needs a DHCP relay |
+| DHCP servers seen, and whether boot requests cross subnets | proxyDHCP works only within one layer-2 network; across subnets the router sends the boot options, or relays to a site server |
 | Free addresses for the API VIP and the LoadBalancer pool | An ARP sweep, so crucible never takes an address in use |
 | Gateway, DNS, NTP, and the route to image registries | Whether images can be pulled, or the site needs the airgap bundle |
 | Whether the BMC network is reachable | Redfish and IPMI |
