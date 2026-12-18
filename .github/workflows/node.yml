@@ -3,9 +3,9 @@ name: Node image
 on:
   push:
     branches: [main]
-    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
+    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, internal/site/**, internal/sitedns/**, internal/routeros/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
   pull_request:
-    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
+    paths: [node/**, internal/attest/**, api/v1alpha1/machine_types.go, internal/netboot/**, internal/site/**, internal/sitedns/**, internal/routeros/**, cmd/crucible/**, config/addons/baremetal/**, hack/seed-manifests.sh, Makefile, .github/workflows/node.yml, .github/actions/setup-go/**]
   # The cluster tests don't run on pull requests. This runs them on a branch:
   # gh workflow run node.yml --ref <branch>
   workflow_dispatch:
@@ -126,14 +126,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Each makes a cluster of four blank machines first, in eight minutes.
+        # Each makes a cluster of four blank machines first, in eight minutes,
+        # with the DHCP and DNS of a site server or of a RouterOS router. The
+        # router's go with the parts that install machines again.
         include:
           - name: Cluster, outages
             target: node-test-cluster CLUSTER_TESTS=outages
-          - name: Cluster, repairs
-            target: node-test-cluster CLUSTER_TESTS=repairs
+          - name: Cluster through a router, repairs
+            target: node-test-cluster CLUSTER_SITE=router CLUSTER_TESTS=repairs
           - name: Cluster, BMC power
             target: node-test-cluster CLUSTER_TESTS=powers
-          - name: Cluster, replacements
-            target: node-test-cluster CLUSTER_TESTS=replacements
+          - name: Cluster through a router, replacements
+            target: node-test-cluster CLUSTER_SITE=router CLUSTER_TESTS=replacements
     steps: *steps

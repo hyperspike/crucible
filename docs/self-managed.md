@@ -526,9 +526,9 @@ even with a `Machine` that claims it.
 
 ### DHCP and DNS
 
-Status: being built; the site servers' DHCP and DNS, and the router's, are done, short of the VM tests. Item 4 of
+Status: built. Item 4 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a cluster
-can be installed both ways below.
+can be installed both ways below, which the VM tests do.
 
 A site's DHCP gives blank machines an address and tells their firmware where
 to boot from. Its DNS has names for the API server and the nodes, and resolves
@@ -650,11 +650,19 @@ its operator finds the entries by those tags, and takes them over. Built; see
 
 #### How it's tested
 
-- **VM tests** install a cluster both ways. One uses crucible's own DHCP and
-  DNS, with no other DHCP server on the network. The other uses
-  RouterOS itself: MikroTik's Cloud Hosted Router runs in QEMU, and its free
-  licence is enough for DHCP and DNS. A machine on another subnet installs
-  through the router, without proxyDHCP.
+- **VM tests** install a cluster both ways (`make node-test-cluster
+  CLUSTER_SITE=servers` or `router`). One uses crucible's own DHCP and DNS,
+  with no other DHCP server on the network: each machine gets an address from
+  the range until it has a config, then its own. The other uses RouterOS
+  itself: MikroTik's Cloud Hosted Router runs in QEMU, and its free licence is
+  enough for DHCP and DNS. The boot server is on a subnet of its own, so
+  machines install through the router, without proxyDHCP. `crucible site
+  routeros` writes the router's entries until the cluster runs; then a
+  `NetworkDevice` in `Apply` mode, with the router's certificate pinned, takes
+  them over and changes none. Both check that the site's DNS has each node's
+  name and the API server's, and forwards other names. CI installs through
+  the router for the repairs and the replacements, which install machines
+  again, and through a site server for the rest.
 - **Against the Cloud Hosted Router,** what the RouterOS documentation leaves
   open is checked before it's relied on. On RouterOS 7.25.3: option 67 holds
   an `http://` URL as it is; the REST API adds with `PUT`, sets with `PATCH`,

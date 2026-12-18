@@ -239,6 +239,15 @@ FROM scratch AS slow
 COPY --from=kernel-objects /linux/System.map /
 COPY --from=udev /udev/usr/bin/udevadm /
 
+# MikroTik's Cloud Hosted Router, an x86 VM, for the cluster test through a
+# router. Its free licence is enough for DHCP and DNS.
+FROM --platform=$BUILDPLATFORM ${DEBIAN} AS routeros
+ARG ROUTEROS_VERSION=7.25.3
+ARG ROUTEROS_SHA256=ef2a64816834a4b178a7e21e2976377b3dd5c79dff4cba9d2e3deb3b0518b1d5
+ADD https://download.mikrotik.com/routeros/${ROUTEROS_VERSION}/chr-${ROUTEROS_VERSION}.img.zip /chr.zip
+RUN echo "$ROUTEROS_SHA256  /chr.zip" | sha256sum -c - && apt-get update && apt-get install -y --no-install-recommends unzip \
+    && unzip -p /chr.zip "chr-${ROUTEROS_VERSION}.img" >/chr.img
+
 # What signs the kernel, makes a disk of the image and boots it in a VM.
 FROM ${DEBIAN} AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -251,3 +260,4 @@ ARG KUBECTL_SHA256_amd64=dbb78632a3ce9f64c5dbe98bf4200d3063ef67f806745cdf95caf0e
 ARG KUBECTL_SHA256_arm64=266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a04784d871
 ADD --chmod=0755 https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/${TARGETARCH}/kubectl /usr/local/bin/
 RUN eval "echo \"\$KUBECTL_SHA256_$TARGETARCH  /usr/local/bin/kubectl\"" | sha256sum -c -
+COPY --from=routeros /chr.img /usr/local/share/routeros/

@@ -13,7 +13,14 @@ make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts and CoreDNS
 make node-test-install  # install a blank VM over the network
 make node-test-cluster  # make a cluster of four VMs, reboot it and break it
 make node-test-cluster CLUSTER_TESTS=repairs  # only a part: outages, repairs, powers or replacements
+make node-test-cluster CLUSTER_SITE=router     # with a RouterOS router's DHCP and DNS
 ```
+
+The cluster test's site has crucible's own DHCP and DNS on a site server, or
+with `CLUSTER_SITE=router`, MikroTik's Cloud Hosted Router's, configured by
+`crucible site routeros` and then by the cluster's `NetworkDevice`. There the
+boot server is on a subnet of its own, so machines install through the router
+and without proxyDHCP.
 
 They need only Docker, except that rendering the add-ons also needs Go and
 Helm. The cluster test needs the internet, for its images, and about 6 GiB
