@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	. "github.com/onsi/gomega"
 
@@ -72,6 +73,9 @@ func TestLeases(t *testing.T) {
 	g.Expect(leases[1].Hostname).To(Equal("cp2"))
 	g.Expect(leases[2].Address.String()).To(Equal("10.1.0.11/24"))
 	g.Expect(leases[2].Gateway.IsValid()).To(BeFalse())
+	g.Expect(leases[0].Primary).To(BeTrue())
+	g.Expect(leases[1].Primary).To(BeTrue())
+	g.Expect(leases[2].Primary).To(BeFalse())
 }
 
 func TestLeasesLeavesOutWhatItCantTrust(t *testing.T) {
@@ -123,4 +127,27 @@ func TestLeasesLeavesOutConflicts(t *testing.T) {
 	for _, s := range []string{"MAC 52:54:00:00:00:01", "address 10.0.0.13", "hostname e"} {
 		g.Expect(strings.Count(err.Error(), s)).To(Equal(1), s)
 	}
+}
+
+func TestCache(t *testing.T) {
+	g := NewWithT(t)
+	dir := t.TempDir()
+	key := newKey(g)
+	cache := &Cache{Dir: dir, SiteKey: &key.PublicKey, MaxAge: time.Hour}
+	leases, err := cache.Leases()
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(leases).To(BeEmpty())
+
+	// A new file changes the directory, so it counts at once.
+	writeConfig(g, dir, key, machineID(1), machineID(1), "a", iface{MAC: mac1, Addresses: []string{addr11}})
+	g.Expect(os.Chtimes(dir, time.Now().Add(time.Minute), time.Now().Add(time.Minute))).To(Succeed())
+	g.Expect(cache.Leases()).To(HaveLen(1))
+
+	// One written in place counts after MaxAge.
+	writeConfig(g, dir, key, machineID(1), machineID(1), "b", iface{MAC: mac1, Addresses: []string{addr11}})
+	leases, _ = cache.Leases()
+	g.Expect(leases[0].Hostname).To(Equal("a"))
+	cache.MaxAge = 0
+	leases, _ = cache.Leases()
+	g.Expect(leases[0].Hostname).To(Equal("b"))
 }

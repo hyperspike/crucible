@@ -112,23 +112,16 @@ func (d dhcpFlags) server(machines, siteKey string, log *slog.Logger) (*netboot.
 	if siteKey == "" || d.pool == "" {
 		return nil, errors.New("--dhcp=serve needs --dhcp-range, and --site-key to check machine configs with")
 	}
-	der, err := readPEM(siteKey, "PUBLIC KEY")
+	key, err := readSiteKey(siteKey)
 	if err != nil {
 		return nil, err
 	}
-	parsed, err := x509.ParsePKIXPublicKey(der)
-	if err != nil {
-		return nil, fmt.Errorf("%s: %w", siteKey, err)
-	}
-	key, ok := parsed.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, fmt.Errorf("%s isn't an ECDSA key", siteKey)
-	}
+	leases := &site.Cache{Dir: machines, SiteKey: key, MaxAge: leaseCacheAge}
 	server := &netboot.DHCP{
 		Domain:    d.domain,
 		LeaseTime: d.leaseTime,
 		LeaseFile: d.leases,
-		Nodes:     func() ([]site.Lease, error) { return site.Leases(machines, key) },
+		Nodes:     leases.Leases,
 		Log:       log,
 	}
 	first, last, ok := strings.Cut(d.pool, "-")
@@ -159,6 +152,27 @@ func (d dhcpFlags) server(machines, siteKey string, log *slog.Logger) (*netboot.
 		server.DNS = append(server.DNS, parsed)
 	}
 	return server, nil
+}
+
+// leaseCacheAge is how long a machine config written in place may take to
+// count; a new one counts at once.
+const leaseCacheAge = 10 * time.Second
+
+// readSiteKey reads the public key that machine configs are signed with.
+func readSiteKey(path string) (*ecdsa.PublicKey, error) {
+	der, err := readPEM(path, "PUBLIC KEY")
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	key, ok := parsed.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("%s isn't an ECDSA key", path)
+	}
+	return key, nil
 }
 
 type attestFlags struct{ secrets, namespace, makers, key, site, certificate, previous string }

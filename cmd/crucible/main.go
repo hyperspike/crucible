@@ -61,6 +61,9 @@ Usage:
   crucible netboot --interface <name> [flags]                 install bare-metal machines that boot from the
                                                              network (experimental: machines aren't
                                                              authenticated yet)
+  crucible dns --domain <domain> [flags]                      answer for a site's nodes and its API server by
+                                                             name, from their machine configs, and forward the
+                                                             rest to the site's resolvers
   crucible keyserver [cluster-file|restore] [flags]           keep the keys that nodes need from the network to
                                                              open their disk, on a machine apart from them, or
                                                              undo a cluster's withdrawal of one
@@ -93,6 +96,8 @@ func main() {
 		err = runKeygen(os.Args[2:])
 	case "netboot":
 		err = runNetboot(ctx, os.Args[2:])
+	case "dns":
+		err = runDNS(ctx, os.Args[2:])
 	case "keyserver":
 		err = runKeyServer(ctx, os.Args[2:], os.Stdout)
 	case "recovery":
