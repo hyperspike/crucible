@@ -315,12 +315,12 @@ out that cluster's token.
 packets from anyone on the network. Each service is a process of its own with
 a user of its own, and only the key server's can read the boot keys.
 
-**Existing software does the standard parts.** dnsmasq covers DHCP, DNS and
-TFTP, and chrony NTP, with configuration that crucible writes. crucible has
-the boot files and the keys (`crucible netboot`). On these machines dnsmasq
-gives out the boot options too, and crucible's proxyDHCP is off, because both
-need port 67. The installer takes the boot server's address from option 67, so
-dnsmasq has to send the URL there and not only in the packet's header. A site that keeps its own DHCP server uses proxyDHCP as before.
+**crucible serves DHCP and DNS itself,** as [DHCP and DNS](#dhcp-and-dns)
+says, beside the boot files and the keys; chrony does NTP. `crucible netboot`
+hands out addresses and the boot options instead of answering proxyDHCP. The
+installer takes the boot server's address from option 67, so the URL goes
+there and not only in the packet's header. A site that keeps its own DHCP
+server uses proxyDHCP as before.
 
 They run an ordinary Linux distribution at first. They have fixed addresses,
 start without each other, and need no network service themselves. The node's
@@ -532,10 +532,11 @@ can be installed both ways below.
 A site's DHCP gives blank machines an address and tells their firmware where
 to boot from. Its DNS has names for the API server and the nodes, and resolves
 everything else for them. Either the site's router does both, and crucible
-configures it, or the [site servers](#site-servers) do, with dnsmasq.
+configures it, or the [site servers](#site-servers) do, with crucible's own
+DHCP and DNS servers.
 
 **What's served is the same both ways.** crucible works out one list, and
-writes it for the router or for dnsmasq:
+configures the router with it, or serves it from the site servers:
 
 | Entry | From | What for |
 | --- | --- | --- |
@@ -598,29 +599,36 @@ spec:
 
 #### The site servers do them
 
-dnsmasq does DHCP and DNS on each site server, with configuration that crucible
-writes, and forwards other names to the site's resolvers.
+crucible serves DHCP and DNS on each site server itself, with no other
+software to configure. Both read the signed machine configs that the site
+server already serves, so they need nothing else and no cluster's credentials,
+and take a change at once.
 
-- **`crucible site dnsmasq`** writes it from the signed machine configs that
-  `crucible netboot` serves there, so the site server needs nothing else and
-  no cluster's credentials. Run again when the configs change, it rewrites the
-  file only if it differs and has dnsmasq reload it.
+- **DHCP is `crucible netboot --dhcp=serve`.** It already answers proxyDHCP, in
+  Go; this hands out addresses as well: the static leases, and for machines
+  nobody knows, a range given as a flag. It keeps the leases it gave on disk,
+  so a restart doesn't give one address twice.
+- **DNS is `crucible dns`,** a process of its own with a user of its own, as
+  everything that parses packets from anyone is. It answers for the domain
+  from the same entries, and forwards every other name to the site's
+  resolvers. It's small: A records, and forwarding, over UDP and TCP.
 - **The two servers hand out the same leases,** and each its own half of the
   range for machines nobody knows, so they never give one address twice. A
   node lists both as `nameservers`.
-- **The API name** is a flag, until clusters [push what site servers
-  serve](#site-servers).
+- **The API name and address** are flags, until clusters [push what site
+  servers serve](#site-servers).
 
 #### The first cluster
 
 Before any cluster runs, nothing can reconcile a `NetworkDevice`.
 `crucible site routeros` writes the same script from the first cluster's
-machine configs, as `crucible site dnsmasq` does for dnsmasq. Once the cluster
+machine configs that `crucible netboot` serves. Once the cluster
 is up, its operator finds the entries by their tags, and takes them over.
 
 #### How it's tested
 
-- **VM tests** install a cluster both ways. One uses dnsmasq. The other uses
+- **VM tests** install a cluster both ways. One uses crucible's own DHCP and
+  DNS, with no other DHCP server on the network. The other uses
   RouterOS itself: MikroTik's Cloud Hosted Router runs in QEMU, and its free
   licence is enough for DHCP and DNS. A machine on another subnet installs
   through the router, without proxyDHCP.
@@ -628,6 +636,8 @@ is up, its operator finds the entries by their tags, and takes them over.
   open is checked before it's relied on: whether option 67 can hold an
   `http://` URL, and whether the REST API can find entries by `comment`.
 - **envtest** runs the operator against a fake RouterOS, in both modes.
+- **Unit tests** check the DHCP and DNS servers' answers, including to
+  malformed packets, and fuzz their parsing.
 
 #### Not in this
 
