@@ -45,8 +45,7 @@ func (p *ProxyDHCP) Reply(req *dhcpv4.DHCPv4) (*dhcpv4.DHCPv4, error) {
 	if req.OpCode != dhcpv4.OpcodeBootRequest || req.MessageType() != dhcpv4.MessageTypeDiscover {
 		return nil, nil
 	}
-	class, _, _ := strings.Cut(req.ClassIdentifier(), ":")
-	if class != httpClient || !slices.Contains(req.ClientArch(), iana.EFI_X86_64_HTTP) {
+	if !wantsInstaller(req) {
 		return nil, nil
 	}
 	// A server on another subnet is reached through a relay, whose address
@@ -60,6 +59,13 @@ func (p *ProxyDHCP) Reply(req *dhcpv4.DHCPv4) (*dhcpv4.DHCPv4, error) {
 		dhcpv4.WithOption(dhcpv4.OptClassIdentifier(httpClient)),
 		dhcpv4.WithOption(dhcpv4.OptBootFileName(p.Installer.String())),
 	)
+}
+
+// wantsInstaller is a request from UEFI HTTP Boot on x86_64, the only
+// firmware the installer is for.
+func wantsInstaller(req *dhcpv4.DHCPv4) bool {
+	class, _, _ := strings.Cut(req.ClassIdentifier(), ":")
+	return class == httpClient && slices.Contains(req.ClientArch(), iana.EFI_X86_64_HTTP)
 }
 
 // Serve answers requests on an interface until ctx is done.

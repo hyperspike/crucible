@@ -355,6 +355,28 @@ flags:
 | `--secrets` | For a first cluster, instead of `--namespace`: a directory with `<machine ID>.json`, `{"joinToken": "..."}`, for each accepted machine. One that announces itself is logged, and written to `<machine ID>.announced.json` |
 | `--tpm-makers` | The TPM makers' certificates, to tell a TPM from a program that pretends to be one |
 
+### Without the site's DHCP server
+
+`--dhcp` says which DHCP the server does. `proxy`, the default, answers only
+the boot part, beside the site's DHCP server. `off` answers none, for a site
+whose router sends the boot options itself. `serve` is a whole DHCP server, for
+a [site server](../docs/self-managed.md#site-servers) on a network with no other:
+
+```sh
+sudo crucible netboot --interface eth0 --images dist/node --machines machines/ \
+  --dhcp=serve --site-key site.pub --dhcp-range 10.0.0.100-10.0.0.149 \
+  --dhcp-router 10.0.0.1 --dhcp-dns 10.0.0.5,10.0.0.6 --dhcp-domain site.example.com
+```
+
+Each node gets the address, gateway and hostname in its machine config, on the
+NIC whose MAC the config gives. Only configs that `--site-key` signed count,
+and a change counts at once. Two configs that claim one MAC, address or
+hostname both get nothing, and the server logs why. Other machines get
+addresses from `--dhcp-range`, which a second site server gives a range of its
+own. They're kept in `--dhcp-leases`, `/var/lib/crucible/dhcp-leases.json` by
+default, so a restart doesn't give one twice. It serves one subnet, the
+interface's unless `--dhcp-subnet` says otherwise, and IPv4 only.
+
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release
 or nothing. It refuses a machine config the node would refuse. Only then does it write to the disk:

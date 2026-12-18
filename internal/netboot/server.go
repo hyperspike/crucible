@@ -14,7 +14,7 @@ import (
 	"hyperspike.io/crucible/internal/attest"
 )
 
-// Server is a boot server on one network: the proxyDHCP answers and the files
+// Server is a boot server on one network: the DHCP answers and the files
 // they lead to.
 type Server struct {
 	// Interface is the network interface the machines are on.
@@ -28,7 +28,12 @@ type Server struct {
 	Machines string
 	// Attest gives nodes their secrets, at the same address. Optional.
 	Attest *attest.Server
-	Log    *slog.Logger
+	// DHCP is which DHCP it does; empty is DHCPProxy.
+	DHCP DHCPMode
+	// Serve is the DHCP server for DHCPServe. Run fills in its Address and
+	// Installer.
+	Serve *DHCP
+	Log   *slog.Logger
 }
 
 // Run serves until ctx is done.
@@ -52,16 +57,42 @@ func (s *Server) Run(ctx context.Context) error {
 	}
 	// No limit on writing: a slow network may need minutes for a root.
 	files := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	proxy := &ProxyDHCP{
-		Address:   address.Addr(),
-		Installer: &url.URL{Scheme: "http", Host: address.String(), Path: InstallerPath},
-		Log:       s.Log,
+	installer := &url.URL{Scheme: "http", Host: address.String(), Path: InstallerPath}
+	var dhcp func(context.Context, string) error
+	switch s.DHCP {
+	case DHCPProxy, "":
+		dhcp = (&ProxyDHCP{Address: address.Addr(), Installer: installer, Log: s.Log}).Serve
+	case DHCPServe:
+		if s.Serve == nil {
+			return errors.New("DHCP serve needs its configuration")
+		}
+		s.Serve.Address, s.Serve.Installer = address.Addr(), installer
+		if !s.Serve.Subnet.IsValid() {
+			if s.Serve.Subnet, err = s.subnet(address.Addr()); err != nil {
+				return err
+			}
+		}
+		if err := s.Serve.Check(); err != nil {
+			return err
+		}
+		dhcp = s.Serve.Serve
+	case DHCPOff:
+	default:
+		return fmt.Errorf("DHCP mode %q isn't proxy, serve or off", s.DHCP)
 	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 2)
-	go func() { done <- proxy.Serve(ctx, s.Interface) }()
+	go func() {
+		if dhcp == nil {
+			// Nothing to answer, but the files still end with ctx.
+			<-ctx.Done()
+			done <- nil
+			return
+		}
+		done <- dhcp(ctx, s.Interface)
+	}()
 	go func() {
 		err := files.Serve(listener)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -69,7 +100,7 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 		done <- err
 	}()
-	s.Log.Info("serving network boots", "interface", s.Interface, "installer", proxy.Installer.String())
+	s.Log.Info("serving network boots", "interface", s.Interface, "installer", installer.String(), "dhcp", s.DHCP)
 
 	// Either one alone is of no use, so the first to end ends the other.
 	var first error
@@ -105,4 +136,22 @@ func (s *Server) address() (netip.AddrPort, error) {
 		}
 	}
 	return netip.AddrPort{}, fmt.Errorf("interface %s has no IPv4 address", s.Interface)
+}
+
+// subnet is the network of the interface's address.
+func (s *Server) subnet(address netip.Addr) (netip.Prefix, error) {
+	iface, err := net.InterfaceByName(s.Interface)
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("interface %s: %w", s.Interface, err)
+	}
+	addresses, err := iface.Addrs()
+	if err != nil {
+		return netip.Prefix{}, fmt.Errorf("interface %s: %w", s.Interface, err)
+	}
+	for _, a := range addresses {
+		if prefix, err := netip.ParsePrefix(a.String()); err == nil && prefix.Addr() == address {
+			return prefix.Masked(), nil
+		}
+	}
+	return netip.Prefix{}, fmt.Errorf("interface %s doesn't have %s, so its subnet isn't known", s.Interface, address)
 }
