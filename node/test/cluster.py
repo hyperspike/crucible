@@ -196,12 +196,14 @@ class RouterOS:
         shutil.copy(self.IMAGE, disk)
         # Its first NIC is QEMU's own network, where it gets a resolver to
         # forward to, and the way in before it has an address on the node
-        # network.
+        # network. Its second has no vnet_hdr, so the host finishes the UDP
+        # checksums that the nodes' virtio NICs leave to it: RouterOS drops a
+        # DHCP request without one.
         self.process = subprocess.Popen([
             "qemu-system-x86_64", "-nodefaults", "-display", "none", "-accel", "kvm" if KVM else "tcg",
             "-cpu", "host" if KVM else "max", "-m", "256", "-drive", f"if=virtio,format=raw,file={disk}",
             "-netdev", f"user,id=user,hostfwd=tcp:{self.REST}-:80", "-device", "virtio-net-pci,netdev=user",
-            "-netdev", f"tap,id=node,ifname={tap('node', 0)},script=no,downscript=no",
+            "-netdev", f"tap,id=node,ifname={tap('node', 0)},script=no,downscript=no,vnet_hdr=off",
             "-device", "virtio-net-pci,netdev=node", "-serial", f"file:{self.console}"])
         deadline = time.monotonic() + TIMEOUT
         while True:
