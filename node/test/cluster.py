@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -181,19 +182,27 @@ class Node:
     number."""
 
     def __init__(self, cluster, keys, index, name):
-        self.cluster, self.name, self.address = cluster, name, NODES[name]
+        self.cluster, self.keys, self.name, self.address = cluster, keys, name, NODES[name]
         self.work = cluster.work / name
         self.work.mkdir()
-        (self.work / "tpm").mkdir()
         self.mac = {"node": MAC[name], "storage": f"52:54:00:10:20:{index:02x}"}
         self.disk, self.variables = self.work / "disk", self.work / "vars"
-        with open(self.disk, "wb") as f:
-            f.truncate(8 << 30)
-        firmware_variables(keys, self.variables)
+        self.blank()
         # The storage NIC comes first, so a node that went by the kernel's
         # order would get them the wrong way round.
         self.taps = {bridge: tap(bridge, index) for bridge in ("storage", "node")}
         self.vm = None
+
+    def blank(self):
+        """An empty disk, a new TPM and the firmware's first variables: a new
+        machine, in this one's place."""
+        shutil.rmtree(self.work / "tpm", ignore_errors=True)
+        (self.work / "tpm").mkdir()
+        self.disk.unlink(missing_ok=True)
+        with open(self.disk, "wb") as f:
+            f.truncate(8 << 30)
+        self.variables.unlink(missing_ok=True)
+        firmware_variables(self.keys, self.variables)
 
     def config(self):
         nameservers = re.findall(r"^nameserver\s+([\d.]+)$", Path("/etc/resolv.conf").read_text(), re.M)
@@ -586,8 +595,61 @@ def powers(program, cluster, checks, nodes, step):
         controller.stop()
 
 
+def replacements(program, cluster, checks, nodes, step):
+    """A control-plane node that's lost for good is retired, which takes its etcd
+    member and its node out of the cluster, and a new machine takes its place."""
+    lost = nodes[len(CONTROL_PLANES) - 1]
+    rest = [n for n in nodes if n is not lost]
+    up = [n for n in CONTROL_PLANES if n != lost.name]
+    cluster.ask(nodes[0].name)
+    eventually("etcd is healthy everywhere", checks.members, nodes)
+    old = checks.machine(lost.name)["metadata"]["name"]
+
+    def health(machine, reason):
+        conditions = cluster.get(f"{MACHINES}/{machine}")["status"].get("conditions", [])
+        assert [c["reason"] for c in conditions if c["type"] == "Healthy"] == [reason], conditions
+
+    def gone():
+        names = [n["metadata"]["name"] for n in cluster.get("/api/v1/nodes")["items"]]
+        assert lost.name not in names, f"nodes are {names}"
+
+    # Retiring is a person's order, so an operator that only observes follows it.
+    operator = Operator(program, cluster, "Observe")
+    try:
+        lost.vm.stop()  # its mainboard died
+        cluster.kubectl("patch", "machines.crucible.hyperspike.io", old, "--type=merge",
+                        "-p", json.dumps({"spec": {"retired": True}}))
+        eventually("its node is removed", gone, rest)
+        assert checks.member_names(up[0]) == sorted(up), "its etcd member is still there"
+        eventually("the machine says so", lambda: health(old, "Retired"), rest)
+        said = "".join(n.vm.output() for n in rest)
+        assert f"removed the etcd member of {lost.name}, which is retired" in said, "no node removed it"
+        eventually("etcd is healthy without it", lambda: checks.members(up), rest)
+        step("a retired control-plane node's etcd member and node were removed")
+
+        cluster.kubectl("delete", "machines.crucible.hyperspike.io", old)
+        lost.blank()
+        lost.announce()
+        new = checks.machine(lost.name)["metadata"]["name"]
+        assert new != old, "the new machine has the old one's TPM"
+        cluster.kubectl("patch", "machines.crucible.hyperspike.io", new, "--type=merge",
+                        "-p", json.dumps({"spec": {"accepted": True, "acceptWithoutCertificate": True}}))
+        lost.install(new)
+        eventually(f"{lost.name} joins", lambda: lost.vm.wait(r"crucible-agent: kubeadm join is done", timeout=1), nodes)
+        assert "gave the cluster's keys to" in "".join(n.vm.output() for n in rest), "nobody gave it the keys"
+        eventually("nodes are Ready", checks.nodes, nodes)
+        eventually("etcd is healthy everywhere", checks.members, nodes)
+        eventually("the new machine knows its node", lambda: health(new, "Ready"), nodes)
+        step("a new machine took its place, and is a member of etcd")
+    except AssertionError:
+        print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
+        raise
+    finally:
+        operator.stop()
+
+
 # What to do to the cluster once it's made. None needs another.
-PARTS = {"outages": outages, "repairs": repairs, "powers": powers}
+PARTS = {"outages": outages, "repairs": repairs, "powers": powers, "replacements": replacements}
 
 
 class Checks:
@@ -626,16 +688,22 @@ class Checks:
         found = [n["metadata"]["name"] for n in self.cluster.get("/api/v1/nodes")["items"]]
         assert set(found) == NODES.keys(), f"nodes are {found}"
 
-    def members(self):
-        """etcd has every control-plane node for a member, and each one's is
+    def members(self, names=tuple(CONTROL_PLANES)):
+        """etcd has these control-plane nodes for members, and each one's is
         healthy. That's what it takes to lose one."""
-        for name in CONTROL_PLANES:
-            shown = self.cluster.kubectl(
-                "exec", "-n", "kube-system", f"etcd-{name}", "--", "etcdctl", "--cacert=/etc/kubernetes/pki/etcd/ca.crt",
-                "--cert=/etc/kubernetes/pki/etcd/peer.crt", "--key=/etc/kubernetes/pki/etcd/peer.key",
-                "endpoint", "health", "--cluster", "-w", "json")
-            healthy = [e["endpoint"] for e in json.loads(shown) if e["health"]]
-            assert len(healthy) == len(CONTROL_PLANES), f"{name} sees only {healthy}"
+        for name in names:
+            healthy = [e["endpoint"] for e in json.loads(self.etcdctl(name, "endpoint", "health", "--cluster"))
+                       if e["health"]]
+            assert len(healthy) == len(names), f"{name} sees only {healthy}"
+
+    def member_names(self, on):
+        """The names of etcd's members, as one control-plane node sees them."""
+        return sorted(m.get("name", "") for m in json.loads(self.etcdctl(on, "member", "list"))["members"])
+
+    def etcdctl(self, on, *args):
+        return self.cluster.kubectl(
+            "exec", "-n", "kube-system", f"etcd-{on}", "--", "etcdctl", "--cacert=/etc/kubernetes/pki/etcd/ca.crt",
+            "--cert=/etc/kubernetes/pki/etcd/peer.crt", "--key=/etc/kubernetes/pki/etcd/peer.key", *args, "-w", "json")
 
     def address(self, names=tuple(CONTROL_PLANES)):
         """The address leads to these nodes and no others, and an API server

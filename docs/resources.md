@@ -87,6 +87,7 @@ kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
 | `spec.varKey` | For a disk that came from another machine: its key, encrypted to this machine's TPM by `crucible recovery transfer`. Remove it once the node has started. |
 | `spec.reinstall` | Writes the OS again the next time the machine boots the installer, and keeps `/var`. Any new value, such as the date, orders it once more. Without it, the installer only writes to a machine that has a node if that node's OS is damaged. |
 | `spec.paused` | Keeps the operator from [repairing](#repair) the node, for maintenance. It also forgets earlier repairs. |
+| `spec.retired` | Takes the machine out of the cluster for good, see [Retiring a machine](#retiring-a-machine). It gets nothing more from the boot server. |
 | `spec.bmc` | Its management controller, see [Power](#power) |
 | `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
 | `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |
@@ -141,6 +142,7 @@ more:
 | `SetAside` | Repair didn't help. Look at the machine, then set `spec.paused` to true and back to false to have it repaired again |
 | `Paused` | It's broken, and `spec.paused` is set |
 | `NoNode`, `TwoNodes` | No node, or more than one, says that it runs on this machine |
+| `Retiring`, `Retired`, `RetiredButReady` | See [Retiring a machine](#retiring-a-machine) |
 
 For alerts, the metric `crucible_machines_broken` counts the broken ones by
 reason.
@@ -164,6 +166,36 @@ the 5, 15 and 10 minutes. A reinstalled node gets every image again, so allow
 more than 15 minutes if the site's link or its servers' firmware is slow. One
 that's set aside and comes back after all is `Ready` again, but if it breaks
 within a day, it isn't repaired.
+
+### Retiring a machine
+
+A machine that's broken beyond repair, or that's to be replaced, is retired:
+
+```sh
+kubectl patch machine <ID> --type merge -p '{"spec":{"retired":true}}'
+```
+
+The operator then removes its node from the cluster, in `Observe` mode too, as
+a person asked for it. A control-plane node's etcd member is removed first, or a
+replacement couldn't join, and only control-plane nodes can reach etcd: the
+operator has another one remove it, and removes the node once that one says it
+has. The `Healthy` condition says how far it got:
+
+| Reason | Meaning |
+| --- | --- |
+| `RetiredButReady` | The node still works. Turn the machine off: nothing is removed while it's Ready |
+| `Retiring` | Its etcd member or its node is being removed |
+| `NoMajority` | It's a control-plane node, and etcd has no majority without it, so its member can't be removed |
+| `Queued` | Another control-plane node's etcd member is being removed. It's one at a time |
+| `Retired` | It has no node any more |
+
+- **A member that still answers isn't removed,** whatever the operator says.
+  The node that's told to remove it asks it first.
+- **A replacement is a new machine**, with a `Machine` of its own, to accept as
+  any other. It may have the same machine config, apart from the machine it's
+  for, and the same name. Delete the retired `Machine` once you no longer need
+  its `recoveryRecord`.
+- **Retiring a machine doesn't wipe it.** Its `/var` stays encrypted to its TPM.
 
 ### Power
 

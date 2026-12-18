@@ -183,7 +183,7 @@ node-addons: kustomize ## Render Cilium, Multus, Whereabouts and CoreDNS for nod
 	BAREMETAL=1 OUT="$(NODE_IMAGE)/addons" KUSTOMIZE=$(KUSTOMIZE) ./hack/seed-manifests.sh
 
 # What to do to the cluster: CI runs each in a job of its own.
-CLUSTER_TESTS ?= outages repairs powers
+CLUSTER_TESTS ?= outages repairs powers replacements
 
 .PHONY: node-test-cluster
 node-test-cluster: node-image node-addons ## Make a Kubernetes cluster of four blank VMs, about 9 GB of memory (slow without KVM; needs the internet).

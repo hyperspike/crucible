@@ -134,4 +134,6 @@ jobs:
             target: node-test-cluster CLUSTER_TESTS=repairs
           - name: Cluster, BMC power
             target: node-test-cluster CLUSTER_TESTS=powers
+          - name: Cluster, replacements
+            target: node-test-cluster CLUSTER_TESTS=replacements
     steps: *steps

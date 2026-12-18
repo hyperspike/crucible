@@ -133,6 +133,15 @@ spec:
                 maxLength: 64
                 pattern: ^[A-Za-z0-9.:_-]*$
                 type: string
+              retired:
+                description: |-
+                  retired takes the machine out of the cluster for good, such as when it's
+                  broken beyond repair or about to be replaced. The operator removes its
+                  node, and for a control-plane node its etcd member first, so that a
+                  replacement can join. That's only done once the node isn't Ready, so turn
+                  the machine off first. A retired machine gets nothing from the boot
+                  server.
+                type: boolean
               varKey:
                 description: |-
                   varKey gives the machine the key of a /var that another machine made,

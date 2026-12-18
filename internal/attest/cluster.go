@@ -101,7 +101,7 @@ func (c Cluster) accepted(ctx context.Context, id Identity) (*v1alpha1.Machine, 
 	if err != nil {
 		return nil, err
 	}
-	if !m.Spec.Accepted || !m.DeletionTimestamp.IsZero() {
+	if !m.Spec.Accepted || m.Spec.Retired || !m.DeletionTimestamp.IsZero() {
 		return nil, ErrNotAccepted
 	}
 	// By the certificate it sent now, not the one in the status.

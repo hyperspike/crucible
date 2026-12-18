@@ -7,6 +7,7 @@
 mod api_proxy;
 mod boot_key;
 mod ca;
+mod etcd;
 mod handover;
 mod host;
 mod kubeadm;
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use crucible_attest::{NewCluster, Want};
-use crucible_config::{self as config, JOIN_TOKEN, Machine, Secrets};
+use crucible_config::{self as config, Action, JOIN_TOKEN, Machine, Secrets};
 use crucible_init_api::{Request, SOCKET, ServiceStatus, call, status};
 use crucible_tpm::Tpm;
 use crucible_trust::Attesting;
@@ -102,7 +103,8 @@ fn main() {
     retry("listen for new control-plane nodes", handover::start);
     if let Some(servers) = servers {
         retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
-        retry("listen for orders", || orders::start(&machine.hostname, machine.wipe));
+        let control_plane = machine.kubeadm.action == Action::Init || machine.kubeadm.control_plane;
+        retry("listen for orders", || orders::start(&machine.hostname, machine.wipe, control_plane));
     }
     watch();
 }
