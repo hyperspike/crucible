@@ -13,6 +13,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -22,6 +24,7 @@ import (
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/internal/attest"
 	"hyperspike.io/crucible/internal/netboot"
+	"hyperspike.io/crucible/internal/site"
 )
 
 func runNetboot(ctx context.Context, args []string) error {
@@ -50,11 +53,35 @@ func runNetboot(ctx context.Context, args []string) error {
 	fs.StringVar(&a.certificate, "kernel-certificate", "", "the certificate that the node image is signed with, in PEM")
 	fs.StringVar(&a.previous, "previous-kernel", "",
 		"the signed kernel of the release before, which nodes may still run during an upgrade")
+	var d dhcpFlags
+	fs.StringVar(&d.mode, "dhcp", string(netboot.DHCPProxy),
+		"which DHCP to do: proxy answers only the boot part, beside the site's DHCP server; serve is a whole DHCP "+
+			"server, for site servers; off is for a site whose DHCP server sends the boot options itself")
+	fs.StringVar(&d.pool, "dhcp-range", "",
+		"with --dhcp=serve: the addresses for machines without a machine config, as first-last. Two site servers "+
+			"each take their own half (required)")
+	fs.StringVar(&d.subnet, "dhcp-subnet", "", "with --dhcp=serve: the subnet served (default the interface's)")
+	fs.StringVar(&d.router, "dhcp-router", "",
+		"with --dhcp=serve: the default route for machines whose config gives none")
+	fs.StringVar(&d.dns, "dhcp-dns", "", "with --dhcp=serve: the resolvers machines are given, separated by commas")
+	fs.StringVar(&d.domain, "dhcp-domain", "", "with --dhcp=serve: the domain name machines are given")
+	fs.DurationVar(&d.leaseTime, "dhcp-lease-time", time.Hour,
+		"with --dhcp=serve: how long an address from the range is given for")
+	fs.StringVar(&d.leases, "dhcp-leases", "/var/lib/crucible/dhcp-leases.json",
+		"with --dhcp=serve: the file that keeps the leases given from the range")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if s.Interface == "" || s.Machines == "" {
 		return errors.New("netboot needs --interface and --machines")
+	}
+	s.DHCP = netboot.DHCPMode(d.mode)
+	if s.DHCP == netboot.DHCPServe {
+		serve, err := d.server(s.Machines, a.site, s.Log)
+		if err != nil {
+			return err
+		}
+		s.Serve = serve
 	}
 	if *address != "" {
 		parsed, err := netip.ParseAddrPort(*address)
@@ -63,7 +90,8 @@ func runNetboot(ctx context.Context, args []string) error {
 		}
 		s.Address = &parsed
 	}
-	if a != (attestFlags{}) {
+	// --site-key alone is for DHCP.
+	if alone := (attestFlags{site: a.site}); a != alone {
 		server, err := a.server(s.Images, s.Log)
 		if err != nil {
 			return err
@@ -71,6 +99,66 @@ func runNetboot(ctx context.Context, args []string) error {
 		s.Attest = server
 	}
 	return s.Run(ctx)
+}
+
+type dhcpFlags struct {
+	mode, pool, subnet, router, dns, domain, leases string
+	leaseTime                                       time.Duration
+}
+
+// server is the DHCP server the flags describe, without the boot server's
+// address, which netboot.Server fills in.
+func (d dhcpFlags) server(machines, siteKey string, log *slog.Logger) (*netboot.DHCP, error) {
+	if siteKey == "" || d.pool == "" {
+		return nil, errors.New("--dhcp=serve needs --dhcp-range, and --site-key to check machine configs with")
+	}
+	der, err := readPEM(siteKey, "PUBLIC KEY")
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", siteKey, err)
+	}
+	key, ok := parsed.(*ecdsa.PublicKey)
+	if !ok {
+		return nil, fmt.Errorf("%s isn't an ECDSA key", siteKey)
+	}
+	server := &netboot.DHCP{
+		Domain:    d.domain,
+		LeaseTime: d.leaseTime,
+		LeaseFile: d.leases,
+		Nodes:     func() ([]site.Lease, error) { return site.Leases(machines, key) },
+		Log:       log,
+	}
+	first, last, ok := strings.Cut(d.pool, "-")
+	if server.Range[0], err = netip.ParseAddr(first); err == nil && ok {
+		server.Range[1], err = netip.ParseAddr(last)
+	}
+	if err != nil || !ok {
+		return nil, fmt.Errorf("--dhcp-range %q isn't first-last", d.pool)
+	}
+	if d.subnet != "" {
+		if server.Subnet, err = netip.ParsePrefix(d.subnet); err != nil {
+			return nil, fmt.Errorf("--dhcp-subnet: %w", err)
+		}
+	}
+	if d.router != "" {
+		if server.Router, err = netip.ParseAddr(d.router); err != nil {
+			return nil, fmt.Errorf("--dhcp-router: %w", err)
+		}
+	}
+	for a := range strings.SplitSeq(d.dns, ",") {
+		if a = strings.TrimSpace(a); a == "" {
+			continue
+		}
+		parsed, err := netip.ParseAddr(a)
+		if err != nil {
+			return nil, fmt.Errorf("--dhcp-dns: %w", err)
+		}
+		server.DNS = append(server.DNS, parsed)
+	}
+	return server, nil
 }
 
 type attestFlags struct{ secrets, namespace, makers, key, site, certificate, previous string }

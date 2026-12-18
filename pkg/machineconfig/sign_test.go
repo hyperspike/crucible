@@ -77,3 +77,34 @@ func TestSignRefuses(t *testing.T) {
 		}
 	}
 }
+
+func TestVerify(t *testing.T) {
+	site := newKey(t)
+	envelope, err := Sign(site, machine, 3, map[string]string{"hostname": "n1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Verify(&site.PublicKey, envelope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Machine != machine || got.Serial != 3 || string(got.Config) != `{"hostname":"n1"}` {
+		t.Errorf("got %+v", got)
+	}
+
+	if _, err := Verify(&newKey(t).PublicKey, envelope); err == nil {
+		t.Error("took a config that another key signed")
+	}
+	var e Envelope
+	if err := json.Unmarshal(envelope, &e); err != nil {
+		t.Fatal(err)
+	}
+	e.Payload = []byte(strings.Replace(string(e.Payload), "n1", "n2", 1))
+	changed, err := json.Marshal(e)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Verify(&site.PublicKey, changed); err == nil {
+		t.Error("took a config that was changed after it was signed")
+	}
+}

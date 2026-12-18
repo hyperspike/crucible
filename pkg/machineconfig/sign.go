@@ -81,3 +81,42 @@ func Sign(site crypto.Signer, machine string, serial uint64, config any) ([]byte
 func signedBytes(body []byte) []byte {
 	return append(fmt.Appendf(nil, "DSSEv1 %d %s %d ", len(PayloadType), PayloadType, len(body)), body...)
 }
+
+// Config is a machine config whose signature checked out.
+type Config struct {
+	// Machine is the SHA-256 of the machine's endorsement key, in hex.
+	Machine string
+	Serial  uint64
+	// Config is the config itself, as JSON.
+	Config json.RawMessage
+}
+
+// Verify checks that the site's key signed a machine config, and returns
+// it. A node checks more (that the config is for it, and newer than its
+// last); this is for servers that read configs, such as a site's DHCP
+// server, and must not act on one that someone else wrote.
+func Verify(site *ecdsa.PublicKey, envelope []byte) (*Config, error) {
+	var e Envelope
+	if err := json.Unmarshal(envelope, &e); err != nil {
+		return nil, fmt.Errorf("decode the envelope: %w", err)
+	}
+	if e.PayloadType != PayloadType {
+		return nil, fmt.Errorf("it's a %q, not a machine config", e.PayloadType)
+	}
+	digest := sha256.Sum256(signedBytes(e.Payload))
+	signed := false
+	for _, s := range e.Signatures {
+		if ecdsa.VerifyASN1(site, digest[:], s.Sig) {
+			signed = true
+			break
+		}
+	}
+	if !signed {
+		return nil, errors.New("the site's key didn't sign it")
+	}
+	var p payload
+	if err := json.Unmarshal(e.Payload, &p); err != nil {
+		return nil, fmt.Errorf("decode the payload: %w", err)
+	}
+	return &Config{Machine: p.Machine, Serial: p.Serial, Config: p.Config}, nil
+}

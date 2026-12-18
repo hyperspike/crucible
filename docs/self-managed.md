@@ -526,7 +526,7 @@ even with a `Machine` that claims it.
 
 ### DHCP and DNS
 
-Status: proposal. Item 4 of
+Status: being built; the site servers' DHCP is done. Item 4 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a cluster
 can be installed both ways below.
 
@@ -613,7 +613,8 @@ and take a change at once.
 - **DHCP is `crucible netboot --dhcp=serve`.** It already answers proxyDHCP, in
   Go; this hands out addresses as well: the static leases, and for machines
   nobody knows, a range given as a flag. It keeps the leases it gave on disk,
-  so a restart doesn't give one address twice.
+  so a restart doesn't give one address twice. Built; see
+  [node/README.md](../node/README.md#without-the-sites-dhcp-server).
 - **DNS is `crucible dns`,** a process of its own with a user of its own, as
   everything that parses packets from anyone is. It answers for the domain
   from the same entries, and forwards every other name to the site's
