@@ -396,6 +396,32 @@ the key server, with only the right to bind port 53: in systemd,
 `AmbientCapabilities=CAP_NET_BIND_SERVICE`. It does A records, over UDP and
 TCP, and nothing else.
 
+### Through the router
+
+A site whose MikroTik router does DHCP and DNS can have it send the boot
+options and give the nodes their leases and names, with RouterOS v7. Before a
+cluster runs, `crucible site routeros` writes a script for it from the machine
+configs:
+
+```sh
+crucible site routeros --machines machines/ --site-key site.pub --cluster prod \
+  --server site --boot-server http://10.0.0.5 \
+  --domain site.example.com --api-name prod --api-address 10.0.0.100 > prod.rsc
+```
+
+Copy it to the router and run `/import prod.rsc`, or paste it into the
+terminal.
+`--server` is the name of the router's DHCP server on the nodes' network. Each
+node gets a static lease on the NIC with its first address, and an A record;
+machines that ask for UEFI HTTP Boot are sent to the installer on
+`--boot-server`, and get addresses from the server's own pool. Run
+`crucible netboot --dhcp=off` there, or two answers would race.
+
+Every entry has the cluster's tags in its comment, and the script changes and
+removes only entries with them: run it again after a change, and it adds what's
+new and removes what's gone. The cluster's `NetworkDevice`, still to be
+built, takes the entries over by the same tags.
+
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release
 or nothing. It refuses a machine config the node would refuse. Only then does it write to the disk:
