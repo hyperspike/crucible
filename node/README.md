@@ -377,6 +377,25 @@ own. They're kept in `--dhcp-leases`, `/var/lib/crucible/dhcp-leases.json` by
 default, so a restart doesn't give one twice. It serves one subnet, the
 interface's unless `--dhcp-subnet` says otherwise, and IPv4 only.
 
+### DNS on a site server
+
+`crucible dns` answers for the site's domain from the same machine configs:
+each node is `<hostname>.<domain>`, at the address of the first interface in
+its config, and `--api-name` is the API server's address. Every other name
+goes to `--forward`, but only for clients in `--clients`, private networks by
+default, so it's no open resolver. Names under the domain are never
+forwarded.
+
+```sh
+crucible dns --machines machines/ --site-key site.pub --domain site.example.com \
+  --api-name prod --api-address 10.0.0.100 --forward 10.0.0.1
+```
+
+It parses packets from anyone, so run it as a user of its own, apart from
+the key server, with only the right to bind port 53: in systemd,
+`AmbientCapabilities=CAP_NET_BIND_SERVICE`. It does A records, over UDP and
+TCP, and nothing else.
+
 The installer fetches the root and the kernel into memory, and checks both
 against hashes in its own signed command line, so it installs its own release
 or nothing. It refuses a machine config the node would refuse. Only then does it write to the disk:

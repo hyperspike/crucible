@@ -32,6 +32,9 @@ type Lease struct {
 	Address netip.Prefix
 	// Gateway is the interface's, if its config gives one.
 	Gateway netip.Addr
+	// Primary is the node's first lease in its config. Its name in DNS is
+	// for this address alone.
+	Primary bool
 }
 
 // The part of a machine config that matters here; node/crates/config has
@@ -124,6 +127,7 @@ func read(path, machine string, siteKey *ecdsa.PublicKey) ([]Lease, error) {
 			if prefix.Addr().Is4() {
 				leases = append(leases, Lease{
 					Machine: machine, Hostname: c.Hostname, MAC: mac, Address: prefix, Gateway: gateway,
+					Primary: len(leases) == 0,
 				})
 				break
 			}

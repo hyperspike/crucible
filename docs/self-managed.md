@@ -526,7 +526,7 @@ even with a `Machine` that claims it.
 
 ### DHCP and DNS
 
-Status: being built; the site servers' DHCP is done. Item 4 of
+Status: being built; the site servers' DHCP and DNS are done. Item 4 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a cluster
 can be installed both ways below.
 
@@ -618,7 +618,8 @@ and take a change at once.
 - **DNS is `crucible dns`,** a process of its own with a user of its own, as
   everything that parses packets from anyone is. It answers for the domain
   from the same entries, and forwards every other name to the site's
-  resolvers. It's small: A records, and forwarding, over UDP and TCP.
+  resolvers. It's small: A records, and forwarding, over UDP and TCP. Built;
+  see [node/README.md](../node/README.md#dns-on-a-site-server).
 - **The two servers hand out the same leases,** and each its own half of the
   range for machines nobody knows, so they never give one address twice. A
   node lists both as `nameservers`.
