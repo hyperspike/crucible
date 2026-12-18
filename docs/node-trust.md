@@ -178,11 +178,11 @@ mistake can be undone, but only on the server: `crucible keyserver restore
 machine out of the cluster's file afterwards is tidy, not needed.
 
 **Which servers.** The operator's config lists the key servers, each with its
-address and public key, as the machine configs do. Agents already report on
-their `Node` which servers have that node's boot key; the operator alerts on a
-server that a node reports and the list doesn't have, since a withdrawal
-wouldn't reach it. Whether the list should come from a store outside the
-cluster instead is an [open question](#open-questions).
+address and public key, as the machine configs do, and the name of the
+cluster's file on them. A server missing from it never hears of a withdrawal,
+so it has to be kept in step with the machine configs. Whether the list should
+come from a store outside the cluster instead is an [open
+question](#open-questions).
 
 **What was ruled out.**
 
