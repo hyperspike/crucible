@@ -13,9 +13,9 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 )
 
-// TestAgainstAStore runs against an S3-compatible store, such as MinIO, when
-// $BACKUP_TEST_S3 is its URL, with $AWS_ACCESS_KEY_ID and
-// $AWS_SECRET_ACCESS_KEY. It makes a bucket of its own.
+// TestAgainstAStore runs against an S3-compatible store when $BACKUP_TEST_S3
+// is its URL, with $AWS_ACCESS_KEY_ID and $AWS_SECRET_ACCESS_KEY. It makes a
+// bucket of its own. `make test-s3` runs it against SeaweedFS.
 func TestAgainstAStore(t *testing.T) {
 	endpoint := os.Getenv("BACKUP_TEST_S3")
 	if endpoint == "" {

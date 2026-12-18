@@ -106,6 +106,7 @@ make helm-chart      # regenerate the Helm chart in dist/chart (needs kubebuilde
 make test            # both of the next two
 make test-unit       # unit tests, the controllers' against envtest
 make test-integration   # test/integration: a whole seed between two envtest API servers
+make test-s3         # the backups' S3 client against SeaweedFS (needs Docker)
 make lint            # golangci-lint, without gosec
 make gosec           # gosec, the security linter, in golangci-lint
 make node-lint       # node/: rustfmt, clippy and unit tests (needs Docker)
