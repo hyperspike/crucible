@@ -108,9 +108,9 @@ Here the server knows each machine, and refuses a stolen one once it's told.
 
 **Withdrawing a machine isn't instant.** The key server can't ask the cluster
 at boot, because the cluster may be waiting for it. It has a list of its own,
-in a file that a person can edit on the server. Keeping that in step with the
-cluster's `Machine`s isn't built yet, so for now a machine has to be withdrawn
-in both places.
+in a file that a person can edit on the server. [Withdrawing a
+machine](#withdrawing-a-machine) is how the cluster keeps it in step; until
+that's built, a machine has to be withdrawn in both places.
 
 **The server has to know a release before the nodes run it.** It refuses a
 kernel it doesn't know, and firmware that logs something new, and then every
@@ -134,6 +134,69 @@ server](self-managed.md#site-servers), which can serve network boots, DHCP and
 DNS as well. It doesn't protect against someone who takes that machine as
 well, so it belongs in another room, or at least another rack. A boot key
 alone opens nothing.
+
+### Withdrawing a machine
+
+Proposed, not built. Tracked as item 3 of
+[#53](https://github.com/hyperspike/crucible/issues/53).
+
+**Retiring a machine withdraws it.** Setting `spec.retired` on its `Machine`
+takes it out of the cluster, [as now](#replacing-a-control-plane-node), and
+then has every key server refuse it its boot key. The second half doesn't wait
+for the node to stop being Ready: a stolen machine is usually off, and a running
+one doesn't need its boot key until it restarts. That's strict for a machine
+that's only being replaced, but nothing about it is manual, and its disk can
+still be [moved](#a-new-tpm-for-an-old-var) with the site's recovery key, which
+needs no key server. No other field is added.
+
+**The cluster can take machines away, never add them.** Accepting a machine
+stays with whoever can write the key server's `clusters/` directory, as now. So
+someone who takes over the cluster can at most have machines refused, which
+keeps them shut until a person fixes it. They can't give a disk key to a
+machine, or give one back to a machine that was withdrawn.
+
+**The operator tells the key servers.** It sends each one `POST /v1/withdraw`
+with the machine's ID, signed with a **withdraw key**:
+
+- The cluster's file on the key server has the public half
+  (`crucible keyserver cluster-file --withdraw-key withdraw.pub`), and the
+  operator has the private half in a Secret. Whoever steals it can only
+  withdraw machines.
+- The signature covers the cluster's name, the machine's ID and the time, and
+  the server refuses one more than a few minutes old, so a withdrawal can't be
+  replayed into another cluster's file.
+- The operator retries a server that doesn't answer, and says how far it got
+  in a `Withdrawn` condition on the `Machine`, such as `withdrawn on 2 of 3 key
+  servers`. It alerts while any server is left.
+- A server that has withdrawn a machine says so again if asked again.
+
+**A withdrawal sticks.** The server writes it to its disk before it answers,
+and from then on refuses the machine even though its cluster's file still
+lists it, and refuses new boot keys from it. It keeps the keys it has, so a
+mistake can be undone, but only on the server: `crucible keyserver restore
+<machine ID>`. Setting `retired` back to false doesn't undo it. Taking the
+machine out of the cluster's file afterwards is tidy, not needed.
+
+**Which servers.** The operator's config lists the key servers, each with its
+address and public key, as the machine configs do, and the name of the
+cluster's file on them. A server missing from it never hears of a withdrawal,
+so it has to be kept in step with the machine configs. Whether the list should
+come from a store outside the cluster instead is an [open
+question](#open-questions).
+
+**What was ruled out.**
+
+- **Key servers reading the cluster's `Machine`s.** Each would need a
+  long-lived token for the cluster. And a machine missing from what it read
+  would have to count as withdrawn, so one bad read, or a deleted namespace,
+  could shut every node out at its next boot.
+- **A revocation list signed with the site key.** That key is kept offline, so
+  withdrawing wouldn't be one step.
+
+**Done when** a VM test, with two key servers, retires a machine that needs a
+key from the network, and it stays shut at its next boot; one of the servers
+is down when the machine is retired and refuses it once it's back; and
+setting `retired` back to false doesn't give it its key again.
 
 ### A new TPM for an old /var
 
@@ -496,6 +559,10 @@ attacking it:
   the middle of an install, and a network partition wipes nothing.
 
 ## Open questions
+
+- **Where the operator finds the key servers.** Its own config for now. A
+  site with several clusters, or key servers that come and go, may want one
+  list outside every cluster that they all read, such as on the site servers.
 
 - **Which nodes need [a key from the network](#a-key-from-the-network),** and
   whether control-plane nodes should.
