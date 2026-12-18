@@ -82,6 +82,11 @@ func main() {
 	flag.StringVar(&agentCA, "agent-ca-secret", controller.DefaultAgentCA.String(),
 		"On a hub, the namespace/name of the argocd-agent CA Secret "+
 			"that workload agents' client certificates are issued from.")
+	var keyServers string
+	flag.StringVar(&keyServers, "key-servers", "",
+		"On a bare metal cluster, the namespace/name of a Secret with the site's key servers ("+
+			controller.KeyServersKey+") and the cluster's withdraw key ("+controller.WithdrawKeyKey+
+			"). With it, retiring a Machine withdraws it from every key server.")
 	repair := controller.RepairOptions{Mode: controller.RepairObserve}
 	flag.Var(&repair.Mode, "node-repair",
 		"On a bare metal cluster, what to do about broken nodes: Off, Observe (only say what it would do), or Automatic.")
@@ -193,7 +198,17 @@ func main() {
 		setupLog.Error(nil, "--agent-ca-secret must be namespace/name", "value", agentCA)
 		os.Exit(1)
 	}
+	var keyServersName types.NamespacedName
+	if keyServers != "" {
+		namespace, name, ok := strings.Cut(keyServers, "/")
+		if !ok || namespace == "" || name == "" {
+			setupLog.Error(nil, "--key-servers must be namespace/name", "value", keyServers)
+			os.Exit(1)
+		}
+		keyServersName = types.NamespacedName{Namespace: namespace, Name: name}
+	}
 	setupOpts := controller.Options{
+		KeyServers:  keyServersName,
 		AgentCA:     types.NamespacedName{Namespace: caNamespace, Name: caName},
 		RenewBefore: renewBefore,
 		Repair:      repair,

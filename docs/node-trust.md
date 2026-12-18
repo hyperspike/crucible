@@ -109,8 +109,7 @@ Here the server knows each machine, and refuses a stolen one once it's told.
 **Withdrawing a machine isn't instant.** The key server can't ask the cluster
 at boot, because the cluster may be waiting for it. It has a list of its own,
 in a file that a person can edit on the server. [Withdrawing a
-machine](#withdrawing-a-machine) is how the cluster keeps it in step; until
-that's built, a machine has to be withdrawn in both places.
+machine](#withdrawing-a-machine) is how the cluster keeps it in step.
 
 **The server has to know a release before the nodes run it.** It refuses a
 kernel it doesn't know, and firmware that logs something new, and then every
@@ -137,8 +136,8 @@ alone opens nothing.
 
 ### Withdrawing a machine
 
-Proposed, not built. Tracked as item 3 of
-[#53](https://github.com/hyperspike/crucible/issues/53).
+Built. [How to set it up](resources.md#withdrawing-from-the-key-servers), and
+[the protocol](node-attestation.md#withdrawing-a-machine).
 
 **Retiring a machine withdraws it.** Setting `spec.retired` on its `Machine`
 takes it out of the cluster, [as now](#replacing-a-control-plane-node), and

@@ -87,7 +87,7 @@ kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
 | `spec.varKey` | For a disk that came from another machine: its key, encrypted to this machine's TPM by `crucible recovery transfer`. Remove it once the node has started. |
 | `spec.reinstall` | Writes the OS again the next time the machine boots the installer, and keeps `/var`. Any new value, such as the date, orders it once more. Without it, the installer only writes to a machine that has a node if that node's OS is damaged. |
 | `spec.paused` | Keeps the operator from [repairing](#repair) the node, for maintenance. It also forgets earlier repairs. |
-| `spec.retired` | Takes the machine out of the cluster for good, see [Retiring a machine](#retiring-a-machine). It gets nothing more from the boot server. |
+| `spec.retired` | Takes the machine out of the cluster for good, see [Retiring a machine](#retiring-a-machine). It gets nothing more from the boot server, nor from the [key servers](#withdrawing-from-the-key-servers). |
 | `spec.bmc` | Its management controller, see [Power](#power) |
 | `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
 | `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |
@@ -196,6 +196,62 @@ has. The `Healthy` condition says how far it got:
   for, and the same name. Delete the retired `Machine` once you no longer need
   its `recoveryRecord`.
 - **Retiring a machine doesn't wipe it.** Its `/var` stays encrypted to its TPM.
+- **It withdraws it from the key servers,** if the operator [knows
+  them](#withdrawing-from-the-key-servers), so a machine that needs one
+  doesn't open its `/var` again. Wait until its `Withdrawn` condition is
+  `True` before you delete the `Machine`: once it's gone, nobody retries.
+
+### Withdrawing from the key servers
+
+A node that [needs a key server](../node/README.md#needing-a-key-server) to
+open its `/var` stays shut once every key server refuses it. Retiring its
+`Machine` has the operator tell them all, at once, without waiting for the
+node; this is what to do with a machine that's been stolen. [The
+design](node-trust.md#withdrawing-a-machine).
+
+1. Make the cluster's withdraw key, and give each key server the public half in
+   the cluster's file:
+
+   ```sh
+   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out withdraw.key
+   openssl ec -in withdraw.key -pubout -out withdraw.pub
+   crucible keyserver cluster-file ... --withdraw-key withdraw.pub > clusters/prod.json
+   ```
+
+2. Give the operator the key servers and the private half, in a Secret:
+
+   ```sh
+   cat > key-servers.json <<EOF
+   {"cluster": "prod", "servers": [
+     {"url": "http://10.0.0.6:8081", "key": "<that server's public key>"},
+     {"url": "http://10.0.0.7:8081", "key": "<the other one's>"}
+   ]}
+   EOF
+   kubectl -n crucible-system create secret generic key-servers \
+     --from-file=key-servers.json --from-file=withdraw.key
+   ```
+
+   `cluster` is the name of the cluster's file on the key servers, without
+   `.json`, and the servers are as in the machine configs.
+
+3. Start crucible-operator with `--key-servers crucible-system/key-servers`.
+
+The `Withdrawn` condition on a retired `Machine` says how far it got:
+
+| Status | Reason | Meaning |
+| --- | --- | --- |
+| `False` | `Withdrawing` | Some key servers haven't answered, or the Secret is wrong; the message says which. It's tried again every minute |
+| `True` | `Withdrawn` | Every key server in the Secret refuses the machine |
+
+- **`crucible_machines_withdrawing`** counts the retired machines that some key
+  server may still give a key to. Alert on it.
+- **A key server missing from the Secret is never told,** so keep the Secret in
+  step with the machine configs.
+- **Only a person on the key server undoes it:** `crucible keyserver restore
+  --keys <dir> <machine ID>`, on each. Setting `retired` back to false doesn't.
+  The server kept the machine's keys, so it gets them again.
+- **The withdraw key can only take machines away,** and only the cluster's own.
+  It can't give a machine a key.
 
 ### Power
 

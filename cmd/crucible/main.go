@@ -61,8 +61,9 @@ Usage:
   crucible netboot --interface <name> [flags]                 install bare-metal machines that boot from the
                                                              network (experimental: machines aren't
                                                              authenticated yet)
-  crucible keyserver [cluster-file] [flags]                   keep the keys that nodes need from the network to
-                                                             open their disk, on a machine apart from them
+  crucible keyserver [cluster-file|restore] [flags]           keep the keys that nodes need from the network to
+                                                             open their disk, on a machine apart from them, or
+                                                             undo a cluster's withdrawal of one
   crucible recovery keygen|open|transfer [flags]              make the site's offline recovery key, and with it
                                                              open the disk of a node whose TPM is lost, or
                                                              give it to a new machine

@@ -135,6 +135,10 @@ type Options struct {
 	RenewRetry time.Duration
 	// Repair is what's done about broken bare metal nodes.
 	Repair RepairOptions
+	// KeyServers names the Secret with the site's key servers and the
+	// cluster's withdraw key. Without it retired machines aren't withdrawn
+	// from the key servers.
+	KeyServers types.NamespacedName
 }
 
 // Setup registers every crucible controller with mgr.
@@ -167,6 +171,12 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 			return err
 		}
 		if err := (&BMCReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.KeyServers.Name != "" {
+		r := &WithdrawReconciler{Client: c, Reader: mgr.GetAPIReader(), Config: opts.KeyServers}
+		if err := r.SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}
