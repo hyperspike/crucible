@@ -3,7 +3,11 @@ package routeros
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"maps"
@@ -12,6 +16,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Client is RouterOS v7's REST API.
@@ -20,6 +25,44 @@ type Client struct {
 	Base           *url.URL
 	User, Password string
 	HTTP           *http.Client
+}
+
+// requestTimeout bounds each request to the router.
+const requestTimeout = 30 * time.Second
+
+// New is a client of the router at an https:// address. With a certificate,
+// the SHA-256 of its DER in hex, the router must have that one, and nothing
+// else about it counts: most routers made theirs themselves. Without one,
+// the router's certificate must be from a CA the system trusts.
+func New(address, user, password, certificate string) (*Client, error) {
+	base, err := url.Parse(address)
+	if err != nil || base.Scheme != "https" || base.Host == "" || base.User != nil ||
+		strings.Trim(base.Path, "/") != "" || base.RawQuery != "" {
+		return nil, fmt.Errorf("address %q isn't https:// and a host", address)
+	}
+	config := &tls.Config{MinVersion: tls.VersionTLS12}
+	if certificate != "" {
+		config.InsecureSkipVerify = true //nolint:gosec // VerifyConnection does it.
+		config.VerifyConnection = func(s tls.ConnectionState) error {
+			if len(s.PeerCertificates) == 0 {
+				return errors.New("the router sent no certificate")
+			}
+			sum := sha256.Sum256(s.PeerCertificates[0].Raw)
+			if !strings.EqualFold(hex.EncodeToString(sum[:]), certificate) {
+				return errors.New("the router's certificate isn't the one pinned")
+			}
+			return nil
+		}
+	}
+	return &Client{
+		Base: &url.URL{Scheme: base.Scheme, Host: base.Host}, User: user, Password: password,
+		HTTP: &http.Client{
+			Timeout: requestTimeout,
+			// No proxy: it's on the site's own network.
+			Transport:     &http.Transport{TLSClientConfig: config},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
 }
 
 // restError is how RouterOS says what went wrong.

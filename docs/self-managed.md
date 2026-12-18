@@ -526,7 +526,7 @@ even with a `Machine` that claims it.
 
 ### DHCP and DNS
 
-Status: being built; the site servers' DHCP and DNS, and the router's script, are done. Item 4 of
+Status: being built; the site servers' DHCP and DNS, and the router's, are done, short of the VM tests. Item 4 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a cluster
 can be installed both ways below.
 
@@ -569,23 +569,29 @@ kind: NetworkDevice
 metadata: {name: router}
 spec:
   platform: RouterOS
+  clusterRef: {name: prod}               # whose tags the entries carry
   address: https://10.0.0.1
   credentialsSecretRef: {name: router}   # this cluster's own RouterOS user
   mode: Render                            # Render | Apply
-  roles: [DHCP, DNS]
   dhcp:
     server: site                          # the RouterOS DHCP server's name
     bootServer: http://10.0.0.5           # where the installer is served
   dns:
     domain: site.example.com
     apiName: prod                         # prod.site.example.com
+    apiAddress: 10.0.0.100
 ```
+
+`dhcp` and `dns` say what the device does for the cluster; switch ports and
+BGP peers will have blocks of their own.
 
 - **Leases and records come from the cluster.** The operator has no machine
   configs, and a `Machine` lists every NIC, so each node's agent writes the
   MAC of the interface with its address on its `Node`, as an annotation, and
   the operator pairs it with the node's address and hostname. The API
-  address comes from the `api-address` Service. A blank machine gets an
+  address is `dns.apiAddress` for now, and will come from the `api-address`
+  Service once there is one. Built; see
+  [resources.md](resources.md#networkdevice). A blank machine gets an
   address from the router's own pool.
 - **Every entry is owned by tag**, in its `comment`: `managed-by`, `cluster`
   and `resource`, as [Shared devices](#shared-devices-not-owned-ones) says.

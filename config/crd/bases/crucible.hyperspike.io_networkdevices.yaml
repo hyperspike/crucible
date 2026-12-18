@@ -1,0 +1,290 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.22.0
+  name: networkdevices.crucible.hyperspike.io
+spec:
+  group: crucible.hyperspike.io
+  names:
+    kind: NetworkDevice
+    listKind: NetworkDeviceList
+    plural: networkdevices
+    singular: networkdevice
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.platform
+      name: Platform
+      type: string
+    - jsonPath: .spec.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.leases
+      name: Leases
+      type: integer
+    - jsonPath: .status.conditions[?(@.type=="Ready")].status
+      name: Ready
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          NetworkDevice is a router a cluster's nodes depend on, which several
+          clusters may share. The cluster's operator keeps the device's DHCP leases,
+          boot options and DNS records for the cluster's nodes, and touches no entry
+          without the cluster's tags. See docs/self-managed.md, "Network devices".
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              NetworkDeviceSpec is a site's network device, and what this cluster needs
+              of it.
+            properties:
+              address:
+                description: |-
+                  address is the device's REST API, such as https://10.0.0.1. Only
+                  https: the credentials go in every request.
+                pattern: ^https://[^/?#]+$
+                type: string
+              certificateSHA256:
+                description: |-
+                  certificateSHA256 pins the device's TLS certificate, by the SHA-256 of
+                  its DER, in hex. Routers mostly have one of their own making. Without
+                  it, the certificate must be from a CA the operator trusts.
+                pattern: ^[0-9a-f]{64}$
+                type: string
+              clusterRef:
+                description: |-
+                  clusterRef names the crucible Cluster whose entries these are. Its name
+                  is in the tags of every entry on the device, which is how crucible finds
+                  them: the entries `crucible site routeros` wrote for this cluster are
+                  taken over.
+                properties:
+                  name:
+                    description: name of the object.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              credentialsSecretRef:
+                description: |-
+                  credentialsSecretRef names a Secret of type kubernetes.io/basic-auth
+                  with this cluster's own user on the device, so that the device's log
+                  says which cluster changed what, and one can be shut out alone.
+                properties:
+                  name:
+                    description: name of the object.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              deletionPolicy:
+                default: Orphan
+                description: |-
+                  deletionPolicy says whether deleting this object removes the cluster's
+                  entries from the device (Delete) or leaves them (Orphan, the default).
+                  In Render mode, Delete leaves a script that removes them.
+                enum:
+                - Orphan
+                - Delete
+                type: string
+              dhcp:
+                description: dhcp is what the device's DHCP server does for the cluster.
+                properties:
+                  bootServer:
+                    description: |-
+                      bootServer is where the installer is served, such as http://10.0.0.5.
+                      Machines that ask for UEFI HTTP Boot are sent there. Without it, the
+                      device sends no boot options. Only one cluster on a DHCP server should
+                      set it: the device answers with the first that matches.
+                    pattern: ^https?://[^'"\\$ ;{}\[\]]+$
+                    type: string
+                  pool:
+                    description: |-
+                      pool is that server's address pool, which machines nobody knows get
+                      their addresses from. Empty is looked up on the device, or in Render
+                      mode, by the script.
+                    pattern: ^[A-Za-z0-9][-A-Za-z0-9_.]*$
+                    type: string
+                  server:
+                    description: |-
+                      server is the name of the device's DHCP server on the nodes' network.
+                      Each node gets a static lease there, for the NIC with its address.
+                    pattern: ^[A-Za-z0-9][-A-Za-z0-9_.]*$
+                    type: string
+                required:
+                - server
+                type: object
+              dns:
+                description: dns is what the device's DNS server answers for the cluster.
+                properties:
+                  apiAddress:
+                    description: |-
+                      apiAddress is the API server's address that apiName is for, the one
+                      people use, which BGP announces.
+                    format: ipv4
+                    type: string
+                  apiName:
+                    description: |-
+                      apiName is the API server's name under domain, for people and programs
+                      outside the cluster. Needs apiAddress.
+                    maxLength: 63
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  domain:
+                    description: domain is the site's. Each node is <node name>.<domain>.
+                    maxLength: 253
+                    pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?\.)*[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                    type: string
+                  ttl:
+                    default: 5m
+                    description: ttl is the records' time to live, as RouterOS writes
+                      it.
+                    pattern: ^([0-9]+[wdhms])+$
+                    type: string
+                required:
+                - domain
+                type: object
+                x-kubernetes-validations:
+                - message: apiName and apiAddress go together
+                  rule: has(self.apiName) == has(self.apiAddress)
+              mode:
+                default: Render
+                description: |-
+                  mode is Render, the default, to write the changes as a script into a
+                  ConfigMap for an administrator to run, or Apply, to make them.
+                enum:
+                - Render
+                - Apply
+                type: string
+              platform:
+                description: platform is the system the device runs.
+                enum:
+                - RouterOS
+                type: string
+            required:
+            - clusterRef
+            - platform
+            type: object
+            x-kubernetes-validations:
+            - message: a NetworkDevice needs dhcp, dns or both
+              rule: has(self.dhcp) || has(self.dns)
+            - message: Apply needs address and credentialsSecretRef
+              rule: self.mode != 'Apply' || (has(self.address) && has(self.credentialsSecretRef))
+          status:
+            description: NetworkDeviceStatus is what crucible last did on the device.
+            properties:
+              conditions:
+                description: 'conditions: Ready and Synced.'
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              leases:
+                description: leases is how many nodes have a static lease, and a record.
+                format: int32
+                type: integer
+              observedGeneration:
+                description: observedGeneration is the generation of the spec last
+                  reconciled.
+                format: int64
+                type: integer
+              renderedRef:
+                description: renderedRef names the ConfigMap with the script, in Render
+                  mode.
+                properties:
+                  name:
+                    description: name of the object.
+                    minLength: 1
+                    type: string
+                required:
+                - name
+                type: object
+              version:
+                description: version is the device's system version, in Apply mode.
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

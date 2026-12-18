@@ -96,6 +96,9 @@ func main() {
 		"How long a repair has to make the node Ready before the next step.")
 	flag.DurationVar(&repair.Patience, "node-repair-patience", controller.DefaultRepairPatience,
 		"How long to repair nothing after the operator or the API server starts.")
+	networkDevices := flag.Bool("network-devices", true,
+		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
+			"as its NetworkDevices say.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -212,6 +215,8 @@ func main() {
 		AgentCA:     types.NamespacedName{Namespace: caNamespace, Name: caName},
 		RenewBefore: renewBefore,
 		Repair:      repair,
+		// Off, it leaves NetworkDevices alone, and Nodes unwatched.
+		NetworkDevices: *networkDevices,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

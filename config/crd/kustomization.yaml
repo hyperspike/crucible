@@ -9,6 +9,7 @@ resources:
 - bases/crucible.hyperspike.io_identities.yaml
 - bases/crucible.hyperspike.io_seeds.yaml
 - bases/crucible.hyperspike.io_machines.yaml
+- bases/crucible.hyperspike.io_networkdevices.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:
