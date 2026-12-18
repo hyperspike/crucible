@@ -363,6 +363,13 @@ func TestMachinesInACluster(t *testing.T) {
 		g.Expect(orders()).To(Equal(want), string(step))
 		m = get()
 	}
+	m.Spec.Retired = true
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(orders()).To(Equal(Orders{}), "it's retired")
+	g.Expect(w.server.machines.Accepted(ctx, Identity{ID: w.id()})).To(MatchError(ErrNotAccepted), "it's retired")
+	m = get()
+	m.Spec.Retired = false
+	g.Expect(c.Update(ctx, m)).To(Succeed())
 	g.Expect(tokens()).To(BeEmpty())
 	first, second := w.attest(g, nil), w.attest(g, nil)
 	g.Expect(first).NotTo(BeNil())

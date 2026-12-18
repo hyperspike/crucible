@@ -343,8 +343,7 @@ minutes for the node to be Ready.
 - **Control-plane nodes** are repaired only while etcd has a majority without
   them, and never wiped without a person, at least until
   [backups](https://github.com/hyperspike/crucible/issues/53) work. To replace
-  one, a person says so on its `Machine`. The operator then removes the old
-  `Node` and etcd member, and the new one joins.
+  one, a person [retires](#replacing-a-control-plane-node) its `Machine`.
 
 ### How a node gets its orders
 
@@ -370,6 +369,36 @@ Nothing on a node listens for them:
 - **A node that does neither** needs its power cut. With a
   [BMC](resources.md#power), the operator does that over Redfish, and sets a
   one-time network boot for step 2. Built.
+
+### Replacing a control-plane node
+
+A control-plane node that's lost for good leaves its etcd member behind, and its
+`Node`. A replacement can't join while they're there: `kubeadm join` refuses a
+name that a `Node` has, and etcd counts the old member for its majority. So a
+person sets `retired` on the old `Machine` ([how](resources.md#retiring-a-machine)),
+and the operator takes both out. Built.
+
+Only control-plane nodes can reach etcd: they hold its CA, and nothing else
+holds a certificate for it. The operator doesn't get one either. It orders a
+control-plane node that's Ready to remove the member, on that node's `Node`, as it
+orders reboots. The order names the member, runs out after 15 minutes, and is
+taken off once it's done. The agent removes the member through etcd's HTTP
+gateway, says so on its `Node`, and only then does the operator delete the old
+`Node`.
+
+- **Only a node that isn't Ready** is retired, so a slip can't take a working
+  member out.
+- **The agent removes only a member that doesn't answer.** It asks the member
+  first, with the same certificate, because the operator can't tell a node
+  that's off from one that only the API server can't reach.
+- **Never its own member,** and one at a time. etcd itself refuses a removal
+  that would leave the members that are up without a majority.
+- **A retired machine gets nothing** from the boot server, so it can't join
+  again.
+
+The replacement is a new machine, accepted like any other. Its config may be
+the old one's, signed for the new machine, so it gets the old one's name and
+address. It gets the cluster's keys from a control-plane node as the others did.
 
 **Without a BMC** the operator can't help a node that's off or out of reach. The
 watchdog still resets one that hangs, and the operator sets aside one that stays
@@ -402,7 +431,7 @@ port, a server and a certificate authority for now.
 
 | Who | Could | Couldn't |
 | --- | --- | --- |
-| Someone who can write `Machine`s and `Node`s | Reboot and reinstall every node at once. The limits are the operator's, and this goes around it | Wipe a machine whose signed config doesn't allow it, or change its OS or config |
+| Someone who can write `Machine`s and `Node`s | Reboot and reinstall every node at once. The limits are the operator's, and this goes around it. Have etcd members removed whose nodes are off or cut off | Wipe a machine whose signed config doesn't allow it, or change its OS or config. Remove an etcd member that answers |
 | Someone on the node network | Keep nodes from being repaired | Give orders: answers are signed |
 | Someone with a BMC's password | Turn that machine off, or boot something else on it | Open its `/var` from another OS, if the firmware only trusts the site's key |
 
@@ -439,6 +468,8 @@ Each is a pull request with a VM test:
    IPMI follows only if a machine needs it.
 5. **Wiping.** A worker that allows it is wiped. One that doesn't, and a
    control-plane node, are set aside.
+6. **Retiring.** A control-plane node that's lost for good is retired, its etcd
+   member and node are removed, and a blank machine takes its place.
 
 ### After a power cut
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"sync"
 	"time"
 
@@ -25,7 +26,7 @@ import (
 	"hyperspike.io/crucible/api/v1alpha1"
 )
 
-// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;patch;delete
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=machines,verbs=get;list;watch
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=machines/status,verbs=get;update;patch
 
@@ -105,6 +106,9 @@ const (
 	reasonReinstalling   = "Reinstalling"
 	reasonWiping         = "Wiping"
 	reasonSetAside       = "SetAside"
+	reasonRetired        = "Retired"
+	reasonStillReady     = "RetiredButReady"
+	reasonRetiring       = "Retiring"
 )
 
 var brokenMachines = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -140,6 +144,11 @@ type verdict struct {
 	reboot *corev1.Node
 	// power says when to use the machine's BMC for that step.
 	power powerUse
+	// removeMember is a control-plane node to order to remove the etcd member of
+	// this one, which is retired.
+	removeMember *corev1.Node
+	// remove is this node, to delete because its machine is retired.
+	remove *corev1.Node
 }
 
 // powerUse is when to use a BMC.
@@ -175,7 +184,7 @@ func (r *RepairReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 	brokenMachines.Reset()
 	poll := time.Hour
 	for _, v := range r.Options.decide(now(), r.since, nodes.Items, machines.Items) {
-		if v.reason != reasonReady && v.reason != reasonNoNode {
+		if v.reason != reasonReady && v.reason != reasonNoNode && v.reason != reasonRetired {
 			brokenMachines.WithLabelValues(v.reason).Inc()
 			poll = repairPoll
 		}
@@ -186,7 +195,73 @@ func (r *RepairReconciler) Reconcile(ctx context.Context, _ ctrl.Request) (ctrl.
 		}
 		errs = append(errs, err)
 	}
+	errs = append(errs, r.cancelRemovals(ctx, nodes.Items, machines.Items))
 	return ctrl.Result{RequeueAfter: poll}, errors.Join(errs...)
+}
+
+// retire carries out what was decided about a retired machine's node.
+func (r *RepairReconciler) retire(ctx context.Context, now time.Time, v *verdict) error {
+	if n := v.removeMember; n != nil {
+		before := n.DeepCopy()
+		if n.Annotations == nil {
+			n.Annotations = map[string]string{}
+		}
+		n.Annotations[v1alpha1.AnnotationRemoveMember] = v.node
+		n.Annotations[v1alpha1.AnnotationRemoveMemberBefore] = fmt.Sprint(now.Add(r.Options.wait()).Unix())
+		if err := r.Client.Patch(ctx, n, client.MergeFrom(before)); err != nil {
+			return fmt.Errorf("order %s to remove the etcd member of %s: %w", n.Name, v.node, err)
+		}
+		logf.FromContext(ctx).Info("ordered the etcd member of a retired node removed", "node", v.node, "by", n.Name)
+	}
+	if n := v.remove; n != nil {
+		// Not one that's been made again since.
+		uid := n.UID
+		err := r.Client.Delete(ctx, n, client.Preconditions{UID: &uid})
+		if client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("remove the node %s: %w", n.Name, err)
+		}
+		logf.FromContext(ctx).Info("removed the node of a retired machine", "node", n.Name, "machine", v.machine.Name)
+		v.node, v.reason, v.message = "", reasonRetired, "the machine is retired, and its node was removed"
+	}
+	return nil
+}
+
+// cancelRemovals takes orders to remove an etcd member off the nodes once
+// they're done or no longer wanted, so that none outlives the reason for it. A
+// node that comes back with the same name keeps its member.
+func (r *RepairReconciler) cancelRemovals(ctx context.Context, nodes []corev1.Node, machines []v1alpha1.Machine) error {
+	retiring := retiringNodes(nodes, machines)
+	var errs []error
+	for i := range nodes {
+		n := &nodes[i]
+		target, ordered := n.Annotations[v1alpha1.AnnotationRemoveMember]
+		_, answered := n.Annotations[v1alpha1.AnnotationRemovedMember]
+		if (ordered || answered) && !retiring[target] {
+			before := n.DeepCopy()
+			delete(n.Annotations, v1alpha1.AnnotationRemoveMember)
+			delete(n.Annotations, v1alpha1.AnnotationRemoveMemberBefore)
+			delete(n.Annotations, v1alpha1.AnnotationRemovedMember)
+			errs = append(errs, client.IgnoreNotFound(r.Client.Patch(ctx, n, client.MergeFrom(before))))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// retiringNodes are the nodes of retired machines, by name.
+func retiringNodes(nodes []corev1.Node, machines []v1alpha1.Machine) map[string]bool {
+	retired := map[string]bool{}
+	for _, m := range machines {
+		if m.Spec.Retired {
+			retired[m.Name] = true
+		}
+	}
+	out := map[string]bool{}
+	for _, n := range nodes {
+		if id := n.Annotations[v1alpha1.AnnotationMachine]; id != "" && retired[id] {
+			out[n.Name] = true
+		}
+	}
+	return out
 }
 
 func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdict) error {
@@ -204,6 +279,9 @@ func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdic
 		if err := r.Client.Patch(ctx, v.reboot, client.MergeFrom(before)); err != nil {
 			return fmt.Errorf("order a reboot of %s: %w", v.reboot.Name, err)
 		}
+	}
+	if err := r.retire(ctx, now, &v); err != nil {
+		return err
 	}
 	if v.power != powerNever {
 		did, err := r.usePower(ctx, now, v)
@@ -231,7 +309,7 @@ func (r *RepairReconciler) record(ctx context.Context, v verdict) error {
 	switch v.reason {
 	case reasonReady:
 		condition.Status = metav1.ConditionTrue
-	case reasonNoNode:
+	case reasonNoNode, reasonRetired:
 		condition.Status = metav1.ConditionUnknown
 	}
 	meta.SetStatusCondition(&m.Status.Conditions, condition)
@@ -291,14 +369,7 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 		return cmp.Or(cmp.Compare(a.Name, b.Name), cmp.Compare(a.Namespace, b.Namespace))
 	})
 
-	// One node at a time, the one being repaired already included.
-	busy := false
-	for _, m := range machines {
-		if n := claims[m.Name]; len(n) == 1 && o.isUnderWay(now, &m) {
-			ready, _ := readiness(n[0])
-			busy = busy || !ready
-		}
-	}
+	busy := o.busy(now, claims, machines)
 	verdicts := make([]verdict, 0, len(machines))
 	for i := range machines {
 		v := verdict{machine: &machines[i], repair: machines[i].Status.Repair.DeepCopy()}
@@ -312,6 +383,12 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 		default:
 			// Only one can be right, and repairing the other would be wrong.
 			say(reasonTwoNodes, fmt.Sprintf("%s and %s both say that they run on this machine", found[0].Name, found[1].Name))
+		}
+		if v.machine.Spec.Retired && len(found) < 2 {
+			v.repair = nil
+			o.retire(now, &v, found, nodes)
+			verdicts = append(verdicts, v)
+			continue
 		}
 		if v.node == "" {
 			verdicts = append(verdicts, v)
@@ -363,6 +440,87 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 		verdicts = append(verdicts, v)
 	}
 	return verdicts
+}
+
+// retire decides what to do about the node of a retired machine. It's what a
+// person asked for, so it's done in Observe mode too. A worker's node is removed
+// at once. A control-plane node's etcd member has to be removed first, or a
+// replacement can't join, and only control-plane nodes can reach etcd: one of
+// them is ordered to, and says when it has. Members are removed one at a time,
+// as etcd takes them.
+func (o RepairOptions) retire(now time.Time, v *verdict, found []*corev1.Node, nodes []corev1.Node) {
+	say := func(reason, message string) { v.reason, v.message = reason, message }
+	if len(found) == 0 {
+		say(reasonRetired, "the machine is retired, and has no node")
+		return
+	}
+	node := found[0]
+	if ready, _ := readiness(node); ready {
+		say(reasonStillReady, "the machine is retired, but its node is still Ready; turn the machine off")
+		return
+	}
+	if !isControlPlane(node) {
+		v.remove = node
+		say(reasonRetiring, "the machine is retired, so its node is removed")
+		return
+	}
+	if !hasMajority(nodes) {
+		say(reasonNoMajority, "the machine is retired, but etcd has no majority to remove its member with")
+		return
+	}
+	var others []*corev1.Node
+	for i := range nodes {
+		n := &nodes[i]
+		if ready, _ := readiness(n); ready && isControlPlane(n) && n.Name != node.Name {
+			others = append(others, n)
+		}
+	}
+	slices.SortFunc(others, func(a, b *corev1.Node) int { return cmp.Compare(a.Name, b.Name) })
+	for _, n := range others {
+		if n.Annotations[v1alpha1.AnnotationRemoveMember] == node.Name &&
+			n.Annotations[v1alpha1.AnnotationRemovedMember] == node.Name {
+			v.remove = node
+			say(reasonRetiring, fmt.Sprintf("the machine is retired, and %s removed its etcd member, so its node is removed", n.Name))
+			return
+		}
+	}
+	for _, n := range others {
+		if n.Annotations[v1alpha1.AnnotationRemoveMember] == node.Name && !runOut(n, now) {
+			say(reasonRetiring, fmt.Sprintf("the machine is retired, and %s was told to remove its etcd member", n.Name))
+			return
+		}
+	}
+	for _, n := range others {
+		if other := n.Annotations[v1alpha1.AnnotationRemoveMember]; other != "" && other != node.Name && !runOut(n, now) {
+			say(reasonQueued, fmt.Sprintf("the machine is retired, and %s is removing another etcd member", n.Name))
+			return
+		}
+	}
+	if len(others) == 0 {
+		say(reasonNoMajority, "the machine is retired, but no other control-plane node is Ready to remove its etcd member")
+		return
+	}
+	v.removeMember = others[0]
+	say(reasonRetiring, fmt.Sprintf("the machine is retired, and %s was told to remove its etcd member", others[0].Name))
+}
+
+// runOut says whether a node's order to remove an etcd member has run out.
+func runOut(n *corev1.Node, now time.Time) bool {
+	before, err := strconv.ParseInt(n.Annotations[v1alpha1.AnnotationRemoveMemberBefore], 10, 64)
+	return err != nil || now.Unix() >= before
+}
+
+// busy says whether a node is being repaired. It's one node at a time, the one
+// being repaired already included.
+func (o RepairOptions) busy(now time.Time, claims map[string][]*corev1.Node, machines []v1alpha1.Machine) bool {
+	for _, m := range machines {
+		if n := claims[m.Name]; len(n) == 1 && !m.Spec.Retired && o.isUnderWay(now, &m) {
+			if ready, _ := readiness(n[0]); !ready {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // power says when to use the BMC for a step that's under way. A node is dead if

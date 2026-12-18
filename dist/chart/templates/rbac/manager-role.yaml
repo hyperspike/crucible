@@ -29,6 +29,7 @@ rules:
   resources:
   - nodes
   verbs:
+  - delete
   - get
   - list
   - patch

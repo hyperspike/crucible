@@ -13,7 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crucible_tpm::Tpm;
 use serde::Deserialize;
 
-use crate::{Result, api_proxy, log, reboot};
+use crate::{Result, api_proxy, etcd, log, reboot};
 
 /// internal/controller/repair.go writes and reads them.
 const MACHINE: &str = "crucible.hyperspike.io/machine";
@@ -22,6 +22,9 @@ const MAY_WIPE: &str = "crucible.hyperspike.io/may-wipe";
 const REBOOT: &str = "crucible.hyperspike.io/reboot";
 const REBOOT_BEFORE: &str = "crucible.hyperspike.io/reboot-before";
 const REBOOT_TO: &str = "crucible.hyperspike.io/reboot-to";
+const REMOVE_MEMBER: &str = "crucible.hyperspike.io/remove-etcd-member";
+const REMOVE_MEMBER_BEFORE: &str = "crucible.hyperspike.io/remove-etcd-member-before";
+const REMOVED_MEMBER: &str = "crucible.hyperspike.io/removed-etcd-member";
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 
@@ -38,16 +41,31 @@ struct Metadata {
 
 /// Looks for orders until the agent exits. `wipe` is what the machine config
 /// says. The operator only needs it to know what's worth trying: the installer
-/// looks in the config itself.
-pub fn start(node: &str, wipe: bool) -> Result<()> {
+/// looks in the config itself. Only a control-plane node removes etcd members.
+pub fn start(node: &str, wipe: bool, control_plane: bool) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
+    let node = node.to_string();
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     let facts = [(MACHINE, Some(machine)), (BOOT, Some(boot.clone())), (MAY_WIPE, wipe.then(|| "true".into()))];
     thread::Builder::new().name("orders".into()).spawn(move || {
         let mut problem = String::new();
+        let mut report = |result: Result<()>, what: &str| match result {
+            Ok(()) => problem.clear(),
+            Err(e) if format!("{what}: {e}") != problem => {
+                problem = format!("{what}: {e}");
+                log(&problem);
+            }
+            Err(_) => {}
+        };
         loop {
-            match look(&path, &facts, &boot) {
+            let orders = look(&path, &facts, &boot);
+            if let Ok(Orders { remove_member: Some(name), .. }) = &orders
+                && control_plane
+            {
+                report(remove(&path, name, &node), &format!("can't remove the etcd member of {name}"));
+            }
+            match orders.map(|o| o.start) {
                 Ok(Some(Start::Node)) => reboot("the operator ordered it"),
                 Ok(Some(Start::Installer)) => {
                     // The installer asks the site's server what to do, and
@@ -58,17 +76,20 @@ pub fn start(node: &str, wipe: bool) -> Result<()> {
                     }
                     reboot("the operator ordered it, into the installer");
                 }
-                Ok(None) => problem.clear(),
-                Err(e) if e.to_string() != problem => {
-                    problem = e.to_string();
-                    log(&format!("can't look for orders: {problem}"));
-                }
-                Err(_) => {}
+                Ok(None) => {}
+                Err(e) => report(Err(e), "can't look for orders"),
             }
             thread::sleep(LOOK_EVERY);
         }
     })?;
     Ok(())
+}
+
+/// What the operator ordered.
+struct Orders {
+    start: Option<Start>,
+    /// The name of a retired control-plane node, whose etcd member to remove.
+    remove_member: Option<String>,
 }
 
 /// What to start with a reboot.
@@ -83,9 +104,9 @@ fn installer_next() -> Result<()> {
     crucible_efi::boot_next(installer.ok_or("the firmware has no entry for it")?.number)
 }
 
-/// Puts the facts on the Node, if they aren't there yet, and returns the order to
-/// reboot, if there's one. A fact that's None is taken off.
-fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Option<Start>> {
+/// Puts the facts on the Node, if they aren't there yet, and returns the orders.
+/// A fact that's None is taken off.
+fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orders> {
     let client = api_proxy::client()?;
     let mut answer = client.get(api_proxy::url(path)).call()?;
     // The API server's clock, which the order was made by or near to. This
@@ -95,14 +116,36 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Opti
     let node: Node = serde_json::from_slice(&answer.body_mut().with_config().limit(4 << 20).read_to_vec()?)?;
     let found = node.metadata.annotations;
     if facts.iter().any(|(name, value)| found.get(*name) != value.as_ref()) {
-        let facts: BTreeMap<_, _> = facts.iter().cloned().collect();
-        let patch = serde_json::json!({"metadata": {"annotations": facts}});
-        client
-            .patch(api_proxy::url(path))
-            .header("Content-Type", "application/merge-patch+json")
-            .send(serde_json::to_vec(&patch)?)?;
+        annotate(path, facts.iter().cloned().collect())?;
     }
-    Ok(order(&found, boot, now))
+    Ok(Orders { start: order(&found, boot, now), remove_member: removal(&found, now) })
+}
+
+fn annotate(path: &str, annotations: BTreeMap<&str, Option<String>>) -> Result<()> {
+    let patch = serde_json::json!({"metadata": {"annotations": annotations}});
+    api_proxy::client()?
+        .patch(api_proxy::url(path))
+        .header("Content-Type", "application/merge-patch+json")
+        .send(serde_json::to_vec(&patch)?)?;
+    Ok(())
+}
+
+/// Removes the member, and says so on this node's Node, which is what the
+/// operator waits for before it removes the other's.
+fn remove(path: &str, name: &str, own: &str) -> Result<()> {
+    if etcd::remove_member(name, own)? {
+        log(&format!("removed the etcd member of {name}, which is retired"));
+    }
+    annotate(path, BTreeMap::from([(REMOVED_MEMBER, Some(name.to_string()))]))
+}
+
+/// The member to remove, if the order hasn't been carried out or run out. It
+/// runs out so that a node that was cut off doesn't follow it later, when a
+/// new node may have the name.
+fn removal(annotations: &BTreeMap<String, String>, now: u64) -> Option<String> {
+    let name = annotations.get(REMOVE_MEMBER).filter(|n| !n.is_empty())?;
+    let before = annotations.get(REMOVE_MEMBER_BEFORE)?.parse::<u64>().ok()?;
+    (annotations.get(REMOVED_MEMBER) != Some(name) && now < before).then(|| name.clone())
 }
 
 /// An order is for one boot and runs out, so it's followed once, and not by a
@@ -134,6 +177,22 @@ mod tests {
         assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "1000")]), None, "it ran out");
         assert_eq!(given(&[(REBOOT, "this")]), None);
         assert_eq!(given(&[(REBOOT, "this"), (REBOOT_BEFORE, "soon")]), None);
+        assert_eq!(given(&[]), None);
+    }
+
+    #[test]
+    fn a_member_is_removed_once_and_not_late() {
+        let given = |annotations: &[(&str, &str)]| {
+            let annotations = annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            removal(&annotations, 1000)
+        };
+        let order = [(REMOVE_MEMBER, "cp3"), (REMOVE_MEMBER_BEFORE, "1001")];
+        assert_eq!(given(&order), Some("cp3".into()));
+        assert_eq!(given(&[order[0], order[1], (REMOVED_MEMBER, "cp3")]), None, "it's done");
+        assert_eq!(given(&[order[0], order[1], (REMOVED_MEMBER, "cp2")]), Some("cp3".into()));
+        assert_eq!(given(&[order[0], (REMOVE_MEMBER_BEFORE, "1000")]), None, "it ran out");
+        assert_eq!(given(&order[..1]), None);
+        assert_eq!(given(&[(REMOVE_MEMBER, ""), order[1]]), None);
         assert_eq!(given(&[]), None);
     }
 }

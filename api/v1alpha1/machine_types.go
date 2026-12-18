@@ -60,6 +60,15 @@ type MachineSpec struct {
 	// +optional
 	Paused bool `json:"paused,omitempty"`
 
+	// retired takes the machine out of the cluster for good, such as when it's
+	// broken beyond repair or about to be replaced. The operator removes its
+	// node, and for a control-plane node its etcd member first, so that a
+	// replacement can join. That's only done once the node isn't Ready, so turn
+	// the machine off first. A retired machine gets nothing from the boot
+	// server.
+	// +optional
+	Retired bool `json:"retired,omitempty"`
+
 	// bmc is the machine's management controller. With it the operator can
 	// repair a node that's off, or that doesn't follow orders.
 	// +optional
@@ -132,6 +141,15 @@ const (
 	// installer, and not itself.
 	AnnotationRebootTo = "crucible.hyperspike.io/reboot-to"
 	RebootToInstaller  = "installer"
+	// AnnotationRemoveMember orders a control-plane node to remove the etcd
+	// member of another, retired one, by the other's name. Only control-plane
+	// nodes can reach etcd.
+	AnnotationRemoveMember = "crucible.hyperspike.io/remove-etcd-member"
+	// AnnotationRemoveMemberBefore is when that order runs out, in Unix time.
+	AnnotationRemoveMemberBefore = "crucible.hyperspike.io/remove-etcd-member-before"
+	// AnnotationRemovedMember is the node's answer: the name of the member that
+	// it removed, or found already gone.
+	AnnotationRemovedMember = "crucible.hyperspike.io/removed-etcd-member"
 )
 
 // ConditionHealthy says whether the machine's node is Ready, and if not, what

@@ -12,7 +12,7 @@ make node-test    # boot them in a UEFI VM with Secure Boot on
 make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts and CoreDNS
 make node-test-install  # install a blank VM over the network
 make node-test-cluster  # make a cluster of four VMs, reboot it and break it
-make node-test-cluster CLUSTER_TESTS=repairs  # only a part: outages, repairs or powers
+make node-test-cluster CLUSTER_TESTS=repairs  # only a part: outages, repairs, powers or replacements
 ```
 
 They need only Docker, except that rendering the add-ons also needs Go and
@@ -88,8 +88,10 @@ kernel; after that a change to the Rust code only relinks it.
   one, which is the only case that gets a node rebooted. A worker with spoiled
   state is reinstalled and joins again with its volume. When it breaks again it's
   wiped, and joins without the volume. A control-plane node is reinstalled
-  without leaving etcd. Last, an emulated BMC (`test/bmc.py`) turns on a worker
-  that's off, and restarts one that hangs into the installer.
+  without leaving etcd. An emulated BMC (`test/bmc.py`) turns on a worker
+  that's off, and restarts one that hangs into the installer. Last, a
+  control-plane node is lost for good: retiring its `Machine` takes its etcd
+  member and its node out, and a blank machine joins in its place.
 
 ## The machine config
 

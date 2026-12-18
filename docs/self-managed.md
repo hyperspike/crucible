@@ -514,7 +514,8 @@ which adds each one to etcd as a learner before it counts for the majority.
 etcd takes one new member at a time, so a node that's refused tries again.
 
 **Losing one for good.** Its etcd member and its `Node` have to be removed before
-a replacement joins. That's part of repair, the second item of #53.
+a replacement joins. A person [retires](node-trust.md#replacing-a-control-plane-node)
+its `Machine`, and another control-plane node removes the member.
 
 **Done when** the VM test makes a cluster of three control-plane nodes, powers off
 each in turn, the first included, and the API server still takes writes; and
