@@ -11,7 +11,6 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, ErrorKind, Write};
-use std::net::IpAddr;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -27,6 +26,7 @@ const SNAPSHOT: &str = "/var/lib/crucible/restore.db";
 const KEYS: &str = "/var/lib/crucible/restore-keys.json";
 /// kubeadm's dataDir for etcd, which a node that restores has to keep.
 const ETCD: &str = "/var/lib/etcd";
+const ETCD_MANIFEST: &str = "/etc/kubernetes/manifests/etcd.yaml";
 /// A large snapshot takes a while.
 const PATIENCE: Duration = Duration::from_secs(30 * 60);
 /// As far as the revision jumps, so that nothing watching sees it go back:
@@ -70,29 +70,17 @@ fn check(keys: &Keys, ca_cert_hash: &str) -> Result<()> {
 }
 
 /// Restores etcd's data, in place of any there, for kubeadm's etcd to start
-/// with. Its one member is this node, as kubeadm will start it: named after
-/// it, at its first address.
-pub fn etcd(machine: &Machine) -> Result<()> {
-    let address = machine
-        .network
-        .interfaces
-        .iter()
-        .flat_map(|i| &i.addresses)
-        .map(|a| a.address)
-        .find(IpAddr::is_ipv4)
-        .or_else(|| machine.network.interfaces.iter().flat_map(|i| &i.addresses).map(|a| a.address).next())
-        .ok_or("the config gives this node no address for etcd")?;
-    let peer = match address {
-        IpAddr::V4(a) => format!("https://{a}:2380"),
-        IpAddr::V6(a) => format!("https://[{a}]:2380"),
-    };
+/// with. Its one member is this node, as kubeadm will start it: etcd keeps
+/// the member's name and peer URL in its data and ignores its flags once
+/// there's data, so they have to be the ones in kubeadm's manifest.
+pub fn etcd(config: &str) -> Result<()> {
+    let (name, peer) = kubeadm_member(config)?;
     match fs::remove_dir_all(ETCD) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
         _ => {}
     }
-    let name = &machine.hostname;
     let output = Command::new("/usr/bin/etcdutl")
-        .args(["snapshot", "restore", SNAPSHOT, "--data-dir", ETCD, "--name", name])
+        .args(["snapshot", "restore", SNAPSHOT, "--data-dir", ETCD, "--name", &name])
         .args(["--initial-cluster", &format!("{name}={peer}"), "--initial-advertise-peer-urls", &peer])
         .args(["--bump-revision", BUMP, "--mark-compacted"])
         .stdin(Stdio::null())
@@ -103,6 +91,35 @@ pub fn etcd(machine: &Machine) -> Result<()> {
     }
     log(&format!("restored etcd's data, as member {name} at {peer}"));
     Ok(())
+}
+
+/// The name and peer URL kubeadm gives this node's etcd member. They come
+/// from `nodeRegistration.name` and `localAPIEndpoint.advertiseAddress`,
+/// or kubeadm's defaults, the hostname and the default route's address, so
+/// kubeadm is asked: it writes the manifest `kubeadm init` would, and that
+/// goes again, as `init` refuses to start with it there.
+fn kubeadm_member(config: &str) -> Result<(String, String)> {
+    crate::kubeadm::run(&["init", "phase", "etcd", "local", "--config", config])?;
+    let manifest = fs::read_to_string(ETCD_MANIFEST)?;
+    fs::remove_file(ETCD_MANIFEST)?;
+    member(&manifest)
+}
+
+/// The member's name and peer URL in kubeadm's manifest for etcd.
+fn member(manifest: &str) -> Result<(String, String)> {
+    let flag = |flag: &str| {
+        manifest
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("- ")?.strip_prefix(flag)?.strip_prefix('='))
+            .map(|v| v.trim().trim_matches('"').to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or_else(|| format!("kubeadm's manifest for etcd has no {flag}"))
+    };
+    let (name, peer) = (flag("--name")?, flag("--initial-advertise-peer-urls")?);
+    if !peer.starts_with("https://") || peer.contains(',') {
+        return Err(format!("kubeadm's etcd has the peer URL {peer:?}, not one https:// URL").into());
+    }
+    Ok((name, peer))
 }
 
 /// Removes what was downloaded, once kubeadm has what it needs.
@@ -175,6 +192,26 @@ impl<W> Split<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_the_member_from_kubeadm_s_manifest() {
+        let manifest = r#"
+spec:
+  containers:
+  - command:
+    - etcd
+    - --advertise-client-urls=https://10.0.1.7:2379
+    - --initial-advertise-peer-urls=https://10.0.1.7:2380
+    - --initial-cluster=cp-a=https://10.0.1.7:2380
+    - --name=cp-a
+    - --name-unrelated=x
+"#;
+        assert_eq!(member(manifest).unwrap(), ("cp-a".into(), "https://10.0.1.7:2380".into()));
+        assert!(member(&manifest.replace("    - --name=cp-a\n", "")).is_err(), "no name");
+        assert!(member(&manifest.replace("https://10.0.1.7:2380\n", "http://10.0.1.7:2380\n")).is_err());
+        let v6 = manifest.replace("https://10.0.1.7:2380\n", "https://[fd00::7]:2380\n");
+        assert_eq!(member(&v6).unwrap().1, "https://[fd00::7]:2380");
+    }
 
     #[test]
     fn splits_the_keys_from_etcd_s_data() {

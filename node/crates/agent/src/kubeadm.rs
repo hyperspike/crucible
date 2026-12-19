@@ -46,7 +46,7 @@ pub fn bootstrap(machine: &Machine, config: &str, keys: &Keys) -> Result<()> {
     // Only ever in memory, because it can hold a token: /run is a tmpfs.
     host::write(Path::new(CONFIG), config, 0o600)?;
     if kubeadm.action == Action::Restore {
-        crate::restore::etcd(machine)?;
+        crate::restore::etcd(CONFIG)?;
     }
     let action = match kubeadm.action {
         Action::Init | Action::Restore => "init",
@@ -73,7 +73,7 @@ pub fn bootstrap(machine: &Machine, config: &str, keys: &Keys) -> Result<()> {
 
 /// Runs kubeadm with its output in the agent's own, which crucible-init
 /// keeps, and its last lines in the error.
-fn run(args: &[&str]) -> Result<()> {
+pub(crate) fn run(args: &[&str]) -> Result<()> {
     let output = Command::new("/usr/bin/kubeadm").args(args).stdin(Stdio::null()).output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     print!("{text}");

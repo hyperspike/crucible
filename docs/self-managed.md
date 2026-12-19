@@ -1132,8 +1132,12 @@ leaves the place it's kept.
    without the seed.
 5. **The machine restores.** It puts the cluster's keys in place, restores
    etcd's data with `etcdutl` as a new cluster of one member, itself, and
-   runs `kubeadm init` over that data, which makes the other certificates
-   from those keys. The revision jumps by a billion, as Kubernetes advises,
+   runs `kubeadm init` over that data. The member's name and peer URL are
+   the ones in the etcd manifest kubeadm writes from the machine's
+   `kubeadm.config` (`nodeRegistration.name` and
+   `localAPIEndpoint.advertiseAddress`, or the hostname and the default
+   route's address), because etcd keeps them in its data. `kubeadm init` makes the
+   other certificates from those keys. The revision jumps by a billion, as Kubernetes advises,
    so that nothing watching sees it go back. Then it attests for its join
    token as the first node of a cluster does, and the seed gets an admin's
    certificate from the old CA.
