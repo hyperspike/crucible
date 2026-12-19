@@ -25,6 +25,7 @@ import (
 	"hyperspike.io/crucible/internal/attest"
 	"hyperspike.io/crucible/internal/netboot"
 	"hyperspike.io/crucible/internal/site"
+	"hyperspike.io/crucible/pkg/seed"
 )
 
 func runNetboot(ctx context.Context, args []string) error {
@@ -53,6 +54,11 @@ func runNetboot(ctx context.Context, args []string) error {
 	fs.StringVar(&a.certificate, "kernel-certificate", "", "the certificate that the node image is signed with, in PEM")
 	fs.StringVar(&a.previous, "previous-kernel", "",
 		"the signed kernel of the release before, which nodes may still run during an upgrade")
+	restore := fs.String("restore", "",
+		"a snapshot of etcd to restore the cluster from, sealed to this seed by `crucible backup open`. It goes only to "+
+			"the machine whose config says \"action\": \"Restore\", with the snapshot's CA. Needs --seed-key and "+
+			"--secrets")
+	seedKey := fs.String("seed-key", "", "with --restore: the seed's private key, from `crucible keygen`")
 	var d dhcpFlags
 	fs.StringVar(&d.mode, "dhcp", string(netboot.DHCPProxy),
 		"which DHCP to do: proxy answers only the boot part, beside the site's DHCP server; serve is a whole DHCP "+
@@ -97,6 +103,14 @@ func runNetboot(ctx context.Context, args []string) error {
 			return err
 		}
 		s.Attest = server
+	}
+	if (*restore == "") != (*seedKey == "") || *restore != "" && s.Attest == nil {
+		return errors.New("--restore and --seed-key go together, and need --secrets or --namespace")
+	}
+	if *restore != "" {
+		if err := restoring(s, *restore, *seedKey, a.site); err != nil {
+			return err
+		}
 	}
 	return s.Run(ctx)
 }
@@ -288,4 +302,30 @@ func readPEM(path string, types ...string) ([]byte, error) {
 			return block.Bytes, nil
 		}
 	}
+}
+
+// restoring has the boot server give the snapshot to the machine that
+// restores the cluster.
+func restoring(s *netboot.Server, snapshot, seedKey, siteKey string) error {
+	raw, err := os.ReadFile(seedKey) //nolint:gosec // the person's own file
+	if err != nil {
+		return err
+	}
+	key, err := seed.ParseSeedKey(string(raw))
+	if err != nil {
+		return fmt.Errorf("%s: %w", seedKey, err)
+	}
+	signer, err := readSiteKey(siteKey)
+	if err != nil {
+		return err
+	}
+	r := &attest.Restore{Snapshot: snapshot, Key: key.HPKE(), Machines: s.Machines, Site: signer, Log: s.Log}
+	h, err := r.Check()
+	if err != nil {
+		return err
+	}
+	s.Attest.Restoring(r)
+	s.Log.Info("restoring a cluster", "cluster", h.Cluster, "snapshot", h.ID, "node", h.Node,
+		"revision", h.Revision, "ca", h.CAHash)
+	return nil
 }

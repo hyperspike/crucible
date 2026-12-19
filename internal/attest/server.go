@@ -74,6 +74,9 @@ const (
 	// WantBackup is a token that uploads one snapshot of etcd, with the
 	// SHA-256 and size that the request names, to a backup server.
 	WantBackup Secret = "backup"
+	// WantRestore is what downloads the snapshot of etcd that a seed
+	// restores a cluster from, for the machine it restores onto.
+	WantRestore Secret = "restore"
 )
 
 // Secrets is what a node is given: what it asked for, and nothing else.
@@ -87,6 +90,8 @@ type Secrets struct {
 	Vouch []byte `json:"vouch,omitempty"`
 	// Backup is in no --secrets file either: only Backups give them.
 	Backup string `json:"backup,omitempty"`
+	// Restore comes from a Restore only.
+	Restore *RestoreGrant `json:"restore,omitempty"`
 }
 
 // ErrNotAccepted means a machine isn't one of the site's.
@@ -131,6 +136,7 @@ type Server struct {
 	key      crypto.Signer
 	policies Policies
 	makers   *Makers
+	restore  *Restore
 	log      *slog.Logger
 	now      func() time.Time
 
@@ -180,6 +186,10 @@ func (s *Server) PublicKey() (string, error) {
 	return base64.StdEncoding.EncodeToString(der), err
 }
 
+// Restoring has the server give a snapshot to restore a cluster from, which
+// Check has opened, to the machine whose config says to.
+func (s *Server) Restoring(r *Restore) { s.restore = r }
+
 // Register adds the server's endpoints to a mux.
 func (s *Server) Register(mux *http.ServeMux) {
 	s.RegisterNodes(mux)
@@ -192,6 +202,9 @@ func (s *Server) Register(mux *http.ServeMux) {
 func (s *Server) RegisterNodes(mux *http.ServeMux) {
 	mux.HandleFunc("POST "+BeginPath, s.handle(maxBegin, s.begin(attesting)))
 	mux.HandleFunc("POST "+FinishPath, s.handle(maxFinish, s.finish))
+	if s.restore != nil {
+		s.restore.Register(mux)
+	}
 }
 
 func (s *Server) handle(limit int64, do func(context.Context, []byte) (string, []byte, error)) http.HandlerFunc {
@@ -401,8 +414,17 @@ func (s *Server) secrets(ctx context.Context, session *session, req *finishReque
 		}
 	}
 	others := slices.DeleteFunc(slices.Clone(req.Want), func(w Secret) bool {
-		return w == WantBootKey || w == WantVouch || w == WantBackup
+		return w == WantBootKey || w == WantVouch || w == WantBackup || w == WantRestore
 	})
+	if slices.Contains(req.Want, WantRestore) {
+		if s.restore == nil {
+			return nil, errors.New("this server has no snapshot to restore from")
+		}
+		var err error
+		if out.Restore, err = s.restore.Grant(ctx, session.machine); err != nil {
+			return nil, err
+		}
+	}
 	if slices.Contains(req.Want, WantBackup) {
 		backups, ok := s.machines.(Backups)
 		if !ok {
@@ -445,7 +467,7 @@ func (r *finishRequest) checkWant() error {
 		len(r.BackupDigest) > 0 && (len(r.BackupDigest) != sha256.Size || r.BackupSize <= 0) {
 		return errors.New("an upload takes the SHA-256 and the size of what's uploaded")
 	}
-	known := []Secret{WantJoinToken, WantVarKey, WantBootKey, WantVouch, WantBackup}
+	known := []Secret{WantJoinToken, WantVarKey, WantBootKey, WantVouch, WantBackup, WantRestore}
 	for i, w := range want {
 		if !slices.Contains(known, w) || slices.Contains(want[:i], w) {
 			return fmt.Errorf("it wants %q, which isn't a secret, or asks for it twice", w)

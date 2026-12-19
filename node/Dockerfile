@@ -117,15 +117,22 @@ ARG CRIO_SHA256=6066bcf180d052e1d6a568fa2e5f32c0122449daf7b253e60afd1541898e9f39
 ARG KUBERNETES_VERSION=1.37.4
 ARG KUBELET_SHA256=a5ff029af81e589483737d40bf1e1a755bdee0cc84eebddcb270999cfbe209cf
 ARG KUBEADM_SHA256=f1f1220ac7efed54cae24a273207986317677c086f45c0ef95e4359b20bd7acd
+# etcdutl restores a snapshot of etcd (docs/self-managed.md, "Restoring"): the
+# version that kubeadm runs, which is static.
+ARG ETCD_VERSION=3.7.0
+ARG ETCD_SHA256=b05cb07f5686dab8f9cdab89986b44f0dd24aaf5c627176aff325e21fa56f9f0
 WORKDIR /build
 ADD https://storage.googleapis.com/cri-o/artifacts/cri-o.amd64.v${CRIO_VERSION}.tar.gz cri-o.tar.gz
 ADD https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/amd64/kubelet kubelet
 ADD https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/amd64/kubeadm kubeadm
+ADD https://github.com/etcd-io/etcd/releases/download/v${ETCD_VERSION}/etcd-v${ETCD_VERSION}-linux-amd64.tar.gz etcd.tar.gz
 RUN set -eu; \
-    printf '%s  %s\n' "$CRIO_SHA256" cri-o.tar.gz "$KUBELET_SHA256" kubelet "$KUBEADM_SHA256" kubeadm | sha256sum -c -; \
+    printf '%s  %s\n' "$CRIO_SHA256" cri-o.tar.gz "$KUBELET_SHA256" kubelet "$KUBEADM_SHA256" kubeadm \
+        "$ETCD_SHA256" etcd.tar.gz | sha256sum -c -; \
     tar xzf cri-o.tar.gz; \
+    tar xzf etcd.tar.gz --strip-components=1 "etcd-v${ETCD_VERSION}-linux-amd64/etcdutl"; \
     mkdir -p /out/usr/bin /out/usr/lib/cni; \
-    install -m 0755 kubelet kubeadm cri-o/bin/crio cri-o/bin/crun cri-o/bin/conmonrs cri-o/bin/pinns /out/usr/bin/; \
+    install -m 0755 kubelet kubeadm etcdutl cri-o/bin/crio cri-o/bin/crun cri-o/bin/conmonrs cri-o/bin/pinns /out/usr/bin/; \
     cd cri-o/cni-plugins; \
     install -m 0755 bandwidth bridge host-device host-local ipvlan loopback macvlan sbr static tuning vlan \
         /out/usr/lib/cni/

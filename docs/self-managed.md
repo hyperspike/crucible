@@ -1004,8 +1004,8 @@ operator must, or the cluster fails in a way nothing above prevents.
 
 ## Backup and restore
 
-Status: snapshots to S3 and to the site servers are built; the restore
-isn't yet. Item 5 of
+Status: snapshots to S3 and to the site servers, and the restore, are
+built. The VM test isn't yet. Item 5 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster comes back after losing one control-plane node, and after losing
 all of them.
@@ -1114,27 +1114,40 @@ leaves the place it's kept.
    checks it and seals it again, to the seed's public key, as the hub
    seals the agent's credentials to a seed. The clear snapshot is only in
    that program's memory.
-3. **The seed is launched with the restore action** and that file. It
-   serves the boot as for a new cluster. The machine to restore onto gets a
-   signed config with `"action": "Restore"` and `controlPlane`, and the old
-   CA's hash. It may be the config of an old control-plane node, signed for
-   the new machine, so it gets that node's name and address.
+3. **The seed is launched with the restore action** and that file:
+   `crucible netboot --restore`, the boot server that booted the first
+   cluster, with the seed's key. It opens the whole snapshot once before it
+   serves anything, and serves the boot as for a new cluster. The machine to
+   restore onto gets a signed config with `"action": "Restore"`, kubeadm's
+   config for `kubeadm init`, `admin`, and the old CA's hash as
+   `caCertHash`. It may have an old control-plane node's name and address,
+   so the others find it where they knew that one.
 4. **The machine installs and attests to the seed.** The seed checks that
-   its config says `Restore` and that the CA in the snapshot is the one in
-   the config, then seals the snapshot to the machine's TPM and sends it,
-   as a control-plane node sends a new one the cluster's keys.
+   its signed config says `Restore` and that the snapshot's CA is the one in
+   it. Then it gives the machine a token and a key, sealed to its TPM, and
+   sends the snapshot encrypted with that key: only that machine can read
+   it, and only the seed's own memory has it in the clear. The machine
+   checks the CA again, and keeps the snapshot on its encrypted `/var`
+   until it has joined, so a `kubeadm` run that fails is tried again
+   without the seed.
 5. **The machine restores.** It puts the cluster's keys in place, restores
-   etcd's data as a new cluster of one member, and starts the control plane
-   with the certificates it makes from those keys.
+   etcd's data with `etcdutl` as a new cluster of one member, itself, and
+   runs `kubeadm init` over that data, which makes the other certificates
+   from those keys. The revision jumps by a billion, as Kubernetes advises,
+   so that nothing watching sees it go back. Then it attests for its join
+   token as the first node of a cluster does, and the seed gets an admin's
+   certificate from the old CA.
 6. **The rest comes back by itself.** Workers trust the same CA, and their
    [proxies](#more-control-plane-nodes) find the API server at an address
    they know, so they return without being touched. The operator, Argo CD
    and the add-ons are in the snapshot. More control-plane nodes join as
    they did before, once a person retires the lost ones' `Machine`s.
 
-The seed's work ends once the API server answers and the operator is
-Ready. Anything written after the snapshot is lost, apart from what Argo
-CD writes again from git.
+The seed's work ends once the machine has the snapshot and the seed has
+the admin's certificate. It doesn't watch the cluster itself yet: a person
+checks with that certificate that the API server answers and the operator
+is Ready, and then stops it. Anything written after the snapshot is lost,
+apart from what Argo CD writes again from git.
 
 **What a restore brings back that it shouldn't.** The cluster's state goes
 back to the time of the snapshot:

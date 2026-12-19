@@ -97,7 +97,7 @@ the node use that session's keys again.
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
-| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`, `vouch`, `backup`. It's empty only with `giveBootKey` |
+| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`, `vouch`, `backup`, `restore`. It's empty only with `giveBootKey` |
 | `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
@@ -156,6 +156,7 @@ Inside is JSON with what the node asked for, and nothing else:
 | `vouch` | The server's [word](#being-vouched-for) that the machine attested, in base64 |
 | `bootKey` | The [boot key](#boot-keys) with the ID in `bootKeyID`, 32 bytes in base64 |
 | `backup` | A token that uploads [one snapshot](#backups) |
+| `restore` | `token` and `key`, 32 bytes in base64, that download the [snapshot to restore from](#restoring) |
 
 If one of them isn't there the server refuses the request. The node refuses
 fields it doesn't know, and an answer without what it asked for.
@@ -272,6 +273,23 @@ server's](#boot-keys) `clusters/` files, and takes snapshots only from the
 machines in a file's `controlPlane` (`crucible keyserver cluster-file
 --control-plane`), which have to be in its `machines` too. With `--withdrawn`
 and the key server's `keys/`, it refuses a withdrawn machine.
+
+## Restoring
+
+The seed that [restores a cluster](self-managed.md#restoring) gives the
+snapshot it has to the machine whose signed config, in the boot server's
+`--machines`, says `"action": "Restore"`, with the snapshot's CA as
+`caCertHash`. The machine attests with `want` `restore`, and gets a `token`,
+good for one download within 30 minutes, and a `key`.
+
+`GET /v1/restore/<token>` sends the snapshot, opened: the cluster's keys
+with their length, and etcd's data, as in a
+[snapshot](self-managed.md#whats-in-a-snapshot). It comes in chunks of at
+most 1 MiB, each AES-256-GCM with `key`, with its length in front, 4 bytes
+big-endian. A chunk's nonce is 4 zero bytes and its number, 8 bytes
+big-endian, from 0, and its additional data one byte, 1 for the last and 0
+for the others, so the machine finds a stream that's cut short or put
+together from others.
 
 ## A new cluster
 

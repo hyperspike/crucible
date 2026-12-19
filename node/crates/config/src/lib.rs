@@ -90,7 +90,7 @@ pub struct Kubeadm {
     pub action: Action,
     /// kubeadm's own configuration, passed to it as it is.
     pub config: String,
-    /// For the node that runs `kubeadm init`, and only there: the public half
+    /// For the node that runs `kubeadm init`, or restores, and only there: the public half
     /// of the admin's key, P-256, as base64 of its DER. The node makes the
     /// cluster's CA, and sends back a certificate for this key
     /// (docs/self-managed.md, "The cluster's CA").
@@ -99,12 +99,29 @@ pub struct Kubeadm {
     /// that are there give it the cluster's keys only if this says so.
     #[serde(default)]
     pub control_plane: bool,
+    /// For a node that restores: the CA of the cluster it restores, as in
+    /// kubeadm's caCertHashes. The seed gives it a snapshot only of that
+    /// cluster, and it checks that the snapshot's CA is this one.
+    pub ca_cert_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum Action {
     Init,
     Join,
+    /// Makes the cluster again from a snapshot of etcd that the seed has
+    /// (docs/self-managed.md, "Restoring"), as the one control-plane node of
+    /// a cluster that's lost all of them. kubeadm's config is one for
+    /// `kubeadm init`.
+    Restore,
+}
+
+impl Action {
+    /// Whether the node is the first control-plane node of its cluster, so
+    /// it runs `kubeadm init`.
+    pub fn is_first(self) -> bool {
+        matches!(self, Self::Init | Self::Restore)
+    }
 }
 
 /// An address and its prefix length, such as 10.0.0.11/24.
@@ -152,7 +169,7 @@ impl Machine {
                 format!("kubeadm's config needs {JOIN_TOKEN} if there's a secrets server, and only then").into()
             );
         }
-        if (m.kubeadm.action == Action::Init) != m.kubeadm.admin.is_some() {
+        if m.kubeadm.action.is_first() != m.kubeadm.admin.is_some() {
             return Err("kubeadm.admin is for the node that makes the cluster, which needs it".into());
         }
         if m.kubeadm.admin.is_some() && m.secrets.is_none() {
@@ -168,7 +185,13 @@ impl Machine {
                 return Err("a control-plane node's kubeadm config needs caCertHashes".into());
             }
         }
-        if m.wipe && (m.kubeadm.control_plane || m.kubeadm.action == Action::Init) {
+        if (m.kubeadm.action == Action::Restore) != m.kubeadm.ca_cert_hash.is_some() {
+            return Err("kubeadm.caCertHash is for a node that restores, which needs it".into());
+        }
+        if m.kubeadm.ca_cert_hash.as_deref().is_some_and(|h| !is_ca_hash(h)) {
+            return Err("kubeadm.caCertHash isn't sha256: and 64 hex digits".into());
+        }
+        if m.wipe && (m.kubeadm.control_plane || m.kubeadm.action.is_first()) {
             return Err("wipe is for workers: a control-plane node has the cluster's state".into());
         }
         if m.recovery_key.as_deref().is_some_and(|key| !is_recovery_key(key)) {
@@ -185,7 +208,7 @@ impl Machine {
                 return Err("bootKey needs a recoveryKey, or losing the servers would lose /var".into());
             }
         }
-        if !m.backup_servers.is_empty() && !m.kubeadm.control_plane && m.kubeadm.action != Action::Init {
+        if !m.backup_servers.is_empty() && !m.kubeadm.control_plane && !m.kubeadm.action.is_first() {
             return Err("backupServers are for control-plane nodes: only they take snapshots".into());
         }
         if !m.backup_servers.is_empty() && m.recovery_key.is_none() {
@@ -244,6 +267,11 @@ fn is_recovery_key(key: &str) -> bool {
     key.strip_prefix("crucible-recovery-public-1:").is_some_and(|key| {
         key.len() == 1622 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
     })
+}
+
+fn is_ca_hash(h: &str) -> bool {
+    h.strip_prefix("sha256:")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
 }
 
 /// Stands for the join token in kubeadm's configuration.
@@ -393,6 +421,24 @@ mod tests {
             assert_eq!(parse(&format!(r#"{recovery}, "bootKey": {servers}"#)).is_ok(), good, "{url}");
         }
         assert!(parse(&format!(r#", "bootKey": {{{servers}}}"#)).is_err(), "no recovery key");
+    }
+
+    #[test]
+    fn a_node_that_restores_names_the_cluster_s_ca() {
+        let parse = |kubeadm: &str| {
+            Machine::parse(&format!(
+                r#"{{"hostname": "n1", "network": {{"interfaces": []}}, "secrets": {{"url": "http://10.0.0.5", "key": ""}},
+                    "kubeadm": {{"config": "{JOIN_TOKEN}", {kubeadm}}}}}"#
+            ))
+        };
+        let ca = format!(r#""caCertHash": "sha256:{}""#, "ab".repeat(32));
+        let m = parse(&format!(r#""action": "Restore", "admin": "MFkw", {ca}"#)).unwrap();
+        assert!(m.kubeadm.action.is_first());
+        assert!(parse(r#""action": "Restore", "admin": "MFkw""#).is_err(), "no CA");
+        assert!(parse(&format!(r#""action": "Restore", {ca}"#)).is_err(), "no admin");
+        assert!(parse(&format!(r#""action": "Init", "admin": "MFkw", {ca}"#)).is_err(), "a CA to init");
+        let short = r#""action": "Restore", "admin": "MFkw", "caCertHash": "sha256:ab""#;
+        assert!(parse(short).is_err());
     }
 
     #[test]

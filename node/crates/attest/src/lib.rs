@@ -3,6 +3,7 @@
 mod announce;
 mod backup;
 mod bootkey;
+mod restore;
 
 use std::fs;
 use std::io::Read;
@@ -23,6 +24,7 @@ use sha2::{Digest, Sha256};
 pub use announce::{Announced, Facts, Orders, announce};
 pub use backup::send_backup;
 pub use bootkey::{boot_key_id, fetch_boot_key, give_boot_key};
+pub use restore::fetch_restore;
 
 const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
 const QUOTE: &[u8] = b"crucible attest v1 quote\n";
@@ -48,6 +50,9 @@ pub enum Want {
     Vouch,
     /// A token that uploads one snapshot of etcd. `send_backup` asks for it.
     Backup,
+    /// What downloads the snapshot to restore the cluster from.
+    /// `fetch_restore` asks for it.
+    Restore,
 }
 
 /// The answer, with what was asked for.
@@ -64,6 +69,7 @@ struct Sealed {
     boot_key: Option<String>,
     vouch: Option<String>,
     backup: Option<String>,
+    restore: Option<restore::Grant>,
 }
 
 #[derive(Serialize)]
@@ -202,6 +208,7 @@ fn exchange(url: &str, server: &str, ask: &Ask, timeout: Duration, log: impl Fn(
         || secrets.boot_key.is_some() != ask.want.contains(&Want::BootKey)
         || secrets.vouch.is_some() != ask.want.contains(&Want::Vouch)
         || secrets.backup.is_some() != ask.want.contains(&Want::Backup)
+        || secrets.restore.is_some() != ask.want.contains(&Want::Restore)
     {
         return Err("the answer isn't what this node asked for".into());
     }

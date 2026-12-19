@@ -197,7 +197,7 @@ fn keys() -> Result<BTreeMap<String, String>> {
 }
 
 /// As in kubeadm's caCertHashes.
-fn ca_hash(pem: &str) -> Result<String> {
+pub(crate) fn ca_hash(pem: &str) -> Result<String> {
     let public = X509::from_pem(pem)?.tbs_certificate().subject_public_key_info().to_der()?;
     Ok(format!("sha256:{}", hex(&Sha256::digest(&public))))
 }
