@@ -248,7 +248,8 @@ machine config as `backupServers`, a list like `secrets`, and nowhere else:
 1. It attests to each with `want` `backup`, and `backupDigest` and
    `backupSize`, the SHA-256 of the sealed snapshot, 32 bytes in base64, and
    its size in bytes. `backup` in the answer is a token for that snapshot
-   alone, for 30 minutes.
+   alone, for 30 minutes. A machine has one token at a time: attesting
+   again ends the one it had.
 2. It sends the snapshot with `PUT /v1/backups/<token>`, once: the token is
    spent whether that works or not.
 3. The server checks that it has that digest and size, and that its

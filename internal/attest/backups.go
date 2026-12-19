@@ -34,15 +34,18 @@ const (
 	// uploadTime is how long a token works. A large snapshot takes a while
 	// to send, and the operator's order lasts 30 minutes.
 	uploadTime = 30 * time.Minute
-	// Of all clusters together, as a node asks for one at a time.
+	// Of all clusters together. A machine has one token at a time, so this
+	// is only a backstop.
 	maxUploads = 64
 	// DefaultMaxBackup is the most a snapshot may be: etcd's largest quota,
 	// with room for the cluster's keys and the seal.
 	DefaultMaxBackup = 8<<30 + 16<<20
-	// DefaultKeep and DefaultKeepDays are what a BackupStore keeps of each
-	// cluster: the latest snapshots, and the latest of each day.
-	DefaultKeep     = 48
-	DefaultKeepDays = 30
+	// DefaultKeep, DefaultKeepHours and DefaultKeepDays are what a
+	// BackupStore keeps of each cluster: the latest snapshots, and the first
+	// it got in each hour and in each day.
+	DefaultKeep      = 4
+	DefaultKeepHours = 48
+	DefaultKeepDays  = 30
 )
 
 // A snapshot's ID names its file.
@@ -59,8 +62,9 @@ type Backups interface {
 // "Where it goes"). It takes snapshots only from the control-plane nodes in
 // the clusters' files, the same files a key server reads, and keeps each
 // cluster's in a directory of its own. The cluster can add snapshots but
-// never remove one: a snapshot is never overwritten, and only Keep and
-// KeepDays decide which go.
+// not remove them: a snapshot is never overwritten, and the first of each
+// hour and day stays however many come after it. Only the Keep latest can
+// be pushed out by sending more.
 type BackupStore struct {
 	// Clusters is a directory of ClusterFiles, as a key server has.
 	Clusters string
@@ -71,9 +75,10 @@ type BackupStore struct {
 	Withdrawn string
 	// MaxSize is the most a snapshot may be.
 	MaxSize int64
-	// Keep is how many of the latest are kept, and KeepDays for how many days
-	// the latest of each day is.
-	Keep, KeepDays int
+	// Keep is how many of the latest are kept, KeepHours for how many hours
+	// the first of each hour is, and KeepDays for how many days the first of
+	// each day is.
+	Keep, KeepHours, KeepDays int
 	// Key signs the receipts. It's the server's.
 	Key crypto.Signer
 	Log *slog.Logger
@@ -122,7 +127,7 @@ func (s *BackupStore) Check() error {
 	if !info.IsDir() || info.Mode().Perm()&0o022 != 0 {
 		return fmt.Errorf("%s has to be a directory that only this user can write (chmod 700)", s.Dir)
 	}
-	if s.Keep < 1 || s.KeepDays < 0 || s.MaxSize < 1 {
+	if s.Keep < 1 || s.KeepHours < 0 || s.KeepDays < 0 || s.MaxSize < 1 {
 		return errors.New("a backup server keeps at least one snapshot, of at least one byte")
 	}
 	return nil
@@ -180,7 +185,9 @@ func (s *BackupStore) Upload(_ context.Context, machine Identity, digest [32]byt
 		s.uploads = map[string]*upload{}
 	}
 	for t, u := range s.uploads {
-		if now.After(u.expires) {
+		// A machine sends one snapshot at a time, so asking again ends the
+		// token it had: one that's been taken over can't hold every slot.
+		if now.After(u.expires) || u.machine == machine.ID {
 			delete(s.uploads, t)
 		}
 	}
@@ -318,9 +325,11 @@ func (s *BackupStore) place(from, to string, digest [32]byte) error {
 }
 
 // prune removes the snapshots that aren't among the Keep latest, or the
-// latest of one of the last KeepDays days. It goes by when this server got
-// them, not by what the snapshots say, which a cluster that's been taken
-// over could make up.
+// first of one of the last KeepHours hours or KeepDays days. It goes by when
+// this server got them, not by what the snapshots say, which a cluster
+// that's been taken over could make up. Keeping the first of each hour and
+// day, not the last, is what stops such a cluster from pushing out the
+// snapshots it sent before: however many it sends, they come after.
 func (s *BackupStore) prune(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -341,14 +350,20 @@ func (s *BackupStore) prune(dir string) error {
 		}
 		all = append(all, kept{e.Name(), info.ModTime()})
 	}
-	slices.SortFunc(all, func(a, b kept) int { return b.time.Compare(a.time) })
-	oldest := s.now().UTC().Truncate(24*time.Hour).AddDate(0, 0, 1-s.KeepDays)
-	days := map[string]bool{}
+	// Oldest first, so the first of each hour and day is seen first.
+	slices.SortFunc(all, func(a, b kept) int { return a.time.Compare(b.time) })
+	now := s.now().UTC()
+	hours := now.Truncate(time.Hour).Add(-time.Duration(s.KeepHours-1) * time.Hour)
+	days := now.Truncate(24*time.Hour).AddDate(0, 0, 1-s.KeepDays)
+	hour, day := map[time.Time]bool{}, map[time.Time]bool{}
 	for i, k := range all {
-		day := k.time.UTC().Format(time.DateOnly)
-		keep := i < s.Keep
-		if !days[day] && !k.time.Before(oldest) && s.KeepDays > 0 {
-			days[day], keep = true, true
+		t := k.time.UTC()
+		keep := len(all)-i <= s.Keep
+		if h := t.Truncate(time.Hour); s.KeepHours > 0 && !t.Before(hours) && !hour[h] {
+			hour[h], keep = true, true
+		}
+		if d := t.Truncate(24 * time.Hour); s.KeepDays > 0 && !t.Before(days) && !day[d] {
+			day[d], keep = true, true
 		}
 		if keep {
 			continue

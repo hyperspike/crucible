@@ -108,8 +108,12 @@ boot key.
    ```
 
    It keeps each cluster's snapshots in a directory of its own, never
-   overwrites one, and deletes them only by its own rule: the latest 48,
-   and the latest of each day for 30 days (`--keep`, `--keep-days`).
+   overwrites one, and deletes them only by its own rule: the latest 4,
+   the first it got in each hour for 48 hours, and the first in each day
+   for 30 days (`--keep`, `--keep-hours`, `--keep-days`). It goes by the
+   first, not the latest, of an hour or day so that a cluster that's been
+   taken over can't push out what it sent before: sending many replaces
+   only the latest 4.
 3. Name the servers in the control-plane nodes' machine configs, with the
    public half of each one's `--key`:
 

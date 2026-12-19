@@ -1051,7 +1051,8 @@ certificate for it.
    ID, where to send it, and a deadline. One node at a time, so there's
    one snapshot for each run, not one per member.
 2. The agent asks its own member for a snapshot through etcd's HTTP
-   gateway, checks etcd's hash, seals it, and sends it to each target.
+   gateway, checks etcd's hash, seals it, and sends it to every target at
+   once, within what's left of the deadline.
 3. It says on its `Node` which targets have it, its revision and its size.
    The operator writes that to the `Cluster`'s status.
 
@@ -1089,8 +1090,9 @@ been taken over mustn't be able to destroy its own backups:
   object lock and versioning, and its lifecycle rules, not the cluster,
   delete old snapshots. crucible checks neither, and says so in the docs.
 - A site server never overwrites a snapshot, and deletes them only by its
-  own rule: the last 48 and one a day for 30 days, per cluster, by
-  default.
+  own rule: the last 4, the first of each hour for 48 hours and the first
+  of each day for 30 days, per cluster, by default. Sending many pushes
+  out only the last 4; the first of an hour or a day stays.
 
 **Integrity.** Anyone who can write to a target can put something there
 that opens with the recovery key: the seal hides what's in it, but doesn't

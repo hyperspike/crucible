@@ -15,7 +15,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -35,6 +35,9 @@ use crate::{Result, etcd, log};
 const DIR: &str = "/var/lib/crucible/backup";
 /// A snapshot of a large etcd takes a while, and so does sending it.
 const PATIENCE: Duration = Duration::from_secs(25 * 60);
+/// What's left of the order's time once the snapshot is sent, to report it:
+/// the operator ignores a report that comes after `before`.
+const MARGIN: Duration = Duration::from_secs(60);
 const SHA256: usize = 32;
 
 /// What internal/controller/backup.go orders: v1alpha1.BackupOrder.
@@ -159,13 +162,9 @@ fn take(order: &Order, setup: &Setup, node: &str, machine: &str) -> Report {
         Ok((revision, size)) => {
             report.revision = revision;
             report.size = size;
-            for target in &order.targets {
-                if target.site_servers {
-                    to_site_servers(&file, &setup.servers, &mut report.targets);
-                    continue;
-                }
-                let sent = send(&file, target).map_err(|e| e.to_string()).err().unwrap_or_default();
-                report.targets.insert(target.location.clone(), sent);
+            match time_left(order.before, SystemTime::now()) {
+                Ok(left) => report.targets = to_targets(&file, &order.targets, &setup.servers, left),
+                Err(e) => report.error = e.to_string(),
             }
         }
         Err(e) => report.error = e.to_string(),
@@ -253,27 +252,82 @@ fn snapshot(stream: impl BufRead, out: &mut impl Write) -> Result<u64> {
     Ok(total)
 }
 
-/// Sends the file to every backup server, each of which is a target of its
-/// own: `site:` and the server's address, then where it keeps it.
-fn to_site_servers(file: &Path, servers: &[(String, String)], targets: &mut BTreeMap<String, String>) {
+/// How long sending may take, so the report comes before the order's
+/// `before`, a time in seconds since the epoch.
+fn time_left(before: u64, now: SystemTime) -> Result<Duration> {
+    let now = now.duration_since(UNIX_EPOCH)?.as_secs();
+    let left = Duration::from_secs(before.saturating_sub(now)).saturating_sub(MARGIN);
+    if left.is_zero() {
+        return Err("the order's time ran out before the snapshot could be sent".into());
+    }
+    Ok(left.min(PATIENCE))
+}
+
+/// Sends the file to every target at once, each within `left`: one after
+/// another, a large snapshot to a few targets would take longer than the
+/// order lasts.
+fn to_targets(
+    file: &Path,
+    targets: &[Target],
+    servers: &[(String, String)],
+    left: Duration,
+) -> BTreeMap<String, String> {
+    std::thread::scope(|scope| {
+        let sending: Vec<_> = targets
+            .iter()
+            .map(|target| {
+                let sent = scope.spawn(move || {
+                    if target.site_servers {
+                        return to_site_servers(file, servers, left);
+                    }
+                    let sent = send(file, target, left).map_err(|e| e.to_string()).err().unwrap_or_default();
+                    vec![(target.location.clone(), sent)]
+                });
+                (target, sent)
+            })
+            .collect();
+        sending
+            .into_iter()
+            .flat_map(|(target, sent)| {
+                let name = if target.site_servers { "siteServers" } else { &target.location };
+                sent.join().unwrap_or_else(|_| vec![(name.to_string(), "sending it panicked".into())])
+            })
+            .collect()
+    })
+}
+
+/// Sends the file to every backup server at once, each of which is a target
+/// of its own: `site:` and the server's address, then where it keeps it.
+fn to_site_servers(file: &Path, servers: &[(String, String)], left: Duration) -> Vec<(String, String)> {
     if servers.is_empty() {
-        targets.insert("siteServers".into(), "the machine config names no backupServers".into());
-        return;
+        return vec![("siteServers".into(), "the machine config names no backupServers".into())];
     }
     let digest = match digest(file) {
         Ok(digest) => digest,
-        Err(e) => {
-            targets.insert("siteServers".into(), e.to_string());
-            return;
-        }
+        Err(e) => return vec![("siteServers".into(), e.to_string())],
     };
-    for (url, key) in servers {
-        let server = format!("site:{}", url.trim_start_matches("http://").trim_end_matches('/'));
-        match crucible_attest::send_backup(url, key, file, &digest, PATIENCE, log) {
-            Ok(location) => targets.insert(format!("{server}/{location}"), String::new()),
-            Err(e) => targets.insert(server, e.to_string()),
-        };
-    }
+    let digest = &digest;
+    std::thread::scope(|scope| {
+        let sending: Vec<_> = servers
+            .iter()
+            .map(|(url, key)| {
+                let server = format!("site:{}", url.trim_start_matches("http://").trim_end_matches('/'));
+                // The error isn't Send, so it comes back as a string.
+                let sent = scope.spawn(move || {
+                    crucible_attest::send_backup(url, key, file, digest, left, log).map_err(|e| e.to_string())
+                });
+                (server, sent)
+            })
+            .collect();
+        sending
+            .into_iter()
+            .map(|(server, sent)| match sent.join() {
+                Ok(Ok(location)) => (format!("{server}/{location}"), String::new()),
+                Ok(Err(e)) => (server, e),
+                Err(_) => (server, "sending it panicked".into()),
+            })
+            .collect()
+    })
 }
 
 fn digest(file: &Path) -> Result<[u8; 32]> {
@@ -291,14 +345,14 @@ fn digest(file: &Path) -> Result<[u8; 32]> {
 }
 
 /// Uploads the file with the URL the operator presigned.
-fn send(file: &Path, target: &Target) -> Result<()> {
+fn send(file: &Path, target: &Target, left: Duration) -> Result<()> {
     let mut tls = TlsConfig::builder();
     if !target.ca_bundle.is_empty() {
         let certs = pem_certificates(&target.ca_bundle)?;
         tls = tls.root_certs(RootCerts::new_with_certs(&certs));
     }
     let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(PATIENCE))
+        .timeout_global(Some(left))
         .max_redirects(0)
         .proxy(None)
         .tls_config(tls.build())
@@ -365,8 +419,7 @@ mod tests {
         assert!(site.site_servers && site.url.is_empty());
 
         // Without servers in the machine config, the target says so.
-        let mut targets = BTreeMap::new();
-        to_site_servers(Path::new("/nonexistent"), &[], &mut targets);
+        let targets = to_targets(Path::new("/nonexistent"), &[site], &[], PATIENCE);
         assert_eq!(targets["siteServers"], "the machine config names no backupServers");
         let report = Report {
             id: order.id,
@@ -378,6 +431,15 @@ mod tests {
             serde_json::to_string(&report).unwrap(),
             r#"{"id":"20270101T000000Z","size":10,"targets":{"s3://b/hub/20270101T000000Z.backup":""}}"#
         );
+    }
+
+    #[test]
+    fn sends_within_the_orders_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(time_left(1_000_000 + 3600, now).unwrap(), PATIENCE, "never longer than PATIENCE");
+        assert_eq!(time_left(1_000_000 + 600, now).unwrap(), Duration::from_secs(540), "less MARGIN");
+        assert!(time_left(1_000_000 + 60, now).is_err());
+        assert!(time_left(999_000, now).is_err(), "it's past");
     }
 
     #[test]

@@ -32,8 +32,10 @@ func runBackupServe(ctx context.Context, args []string) error {
 	fs.StringVar(&store.Withdrawn, "withdrawn", "",
 		"a key server's --keys directory on this machine, so that a machine withdrawn from it sends no snapshots")
 	fs.IntVar(&store.Keep, "keep", attest.DefaultKeep, "how many of each cluster's latest snapshots to keep")
+	fs.IntVar(&store.KeepHours, "keep-hours", attest.DefaultKeepHours,
+		"for how many hours to keep the first snapshot of each hour as well")
 	fs.IntVar(&store.KeepDays, "keep-days", attest.DefaultKeepDays,
-		"for how many days to keep the latest snapshot of each day as well")
+		"for how many days to keep the first snapshot of each day as well")
 	fs.Int64Var(&store.MaxSize, "max-size", attest.DefaultMaxBackup, "the most a snapshot may be, in bytes")
 	if err := fs.Parse(args); err != nil {
 		return err

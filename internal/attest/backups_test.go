@@ -10,6 +10,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -172,6 +173,16 @@ func TestAControlPlaneNodeSendsASnapshot(t *testing.T) {
 		g.Expect(w.attest(g, change)).To(BeNil(), why)
 	}
 
+	// A machine has one token at a time, so it can't hold every slot.
+	first, second := w.token(g, snapshot), w.token(g, snapshot)
+	code, _ = w.put(first, snapshot)
+	g.Expect(code).To(Equal(http.StatusForbidden), "a machine's earlier token")
+	code, _ = w.put(second, snapshot)
+	g.Expect(code).To(Equal(http.StatusOK))
+	for range maxUploads + 1 {
+		g.Expect(w.token(g, snapshot)).NotTo(BeEmpty())
+	}
+
 	// The token runs out.
 	token = w.token(g, snapshot)
 	w.clock = w.clock.Add(uploadTime + time.Second)
@@ -205,36 +216,50 @@ func TestOnlyControlPlaneNodesThatArentWithdrawnSendSnapshots(t *testing.T) {
 	g.Expect(err).To(MatchError(ContainSubstring("isn't one of machines")))
 }
 
-func TestABackupServerKeepsTheLatestAndOneADay(t *testing.T) {
+func TestABackupServerKeepsTheFirstOfEachHourAndDay(t *testing.T) {
 	g := NewWithT(t)
 	w := newBackupWorld(t, g)
+	w.store.Keep, w.store.KeepHours, w.store.KeepDays = 2, 3, 2
 	dir := filepath.Join(w.store.Dir, "one")
 	g.Expect(os.MkdirAll(dir, 0o700)).To(Succeed())
-	w.clock = time.Date(2027, 1, 10, 12, 0, 0, 0, time.UTC)
-	at := map[string]time.Time{}
-	for _, f := range []struct {
-		name string
-		ago  time.Duration
-	}{
-		{"a", 0}, {"b", time.Hour}, {"c", 2 * time.Hour}, {"d", 3 * time.Hour}, // today
-		{"e", 24 * time.Hour}, {"f", 25 * time.Hour}, // yesterday
-		{"g", 48 * time.Hour}, // the day before
+	w.clock = time.Date(2027, 1, 10, 12, 30, 0, 0, time.UTC)
+	add := func(name string, at time.Time) {
+		path := filepath.Join(dir, name+".backup")
+		g.Expect(os.WriteFile(path, []byte(name), 0o600)).To(Succeed())
+		g.Expect(os.Chtimes(path, at, at)).To(Succeed())
+	}
+	today := func(h, m int) time.Time { return time.Date(2027, 1, 10, h, m, 0, 0, time.UTC) }
+	for name, at := range map[string]time.Time{
+		"a": today(12, 25), "b": today(12, 20), "c": today(12, 5), // the two latest, and the first of 12:00
+		"d": today(11, 50), "e": today(11, 10), // e is the first of 11:00
+		"f": today(10, 40), // the first of 10:00, the last of the three hours
+		"g": today(9, 30),  // in no hour that's kept
+		"h": today(0, 10),  // the first of today
+		"i": time.Date(2027, 1, 9, 8, 0, 0, 0, time.UTC), "j": time.Date(2027, 1, 9, 20, 0, 0, 0, time.UTC),
+		"k": time.Date(2027, 1, 8, 12, 0, 0, 0, time.UTC), // more than two days back
 	} {
-		path := filepath.Join(dir, f.name+".backup")
-		g.Expect(os.WriteFile(path, []byte(f.name), 0o600)).To(Succeed())
-		at[f.name] = w.clock.Add(-f.ago)
-		g.Expect(os.Chtimes(path, at[f.name], at[f.name])).To(Succeed())
+		add(name, at)
 	}
 	g.Expect(os.WriteFile(filepath.Join(dir, "notes.txt"), nil, 0o600)).To(Succeed())
-	g.Expect(w.store.prune(dir)).To(Succeed())
-	left, err := filepath.Glob(filepath.Join(dir, "*"))
-	g.Expect(err).NotTo(HaveOccurred())
-	for i := range left {
-		left[i] = filepath.Base(left[i])
+	left := func() []string {
+		g.Expect(w.store.prune(dir)).To(Succeed())
+		left, err := filepath.Glob(filepath.Join(dir, "*"))
+		g.Expect(err).NotTo(HaveOccurred())
+		for i := range left {
+			left[i] = filepath.Base(left[i])
+		}
+		return left
 	}
-	// The three latest, and the latest of yesterday; the day before is more
-	// than two days back.
-	g.Expect(left).To(ConsistOf("a.backup", "b.backup", "c.backup", "e.backup", "notes.txt"))
+	g.Expect(left()).To(ConsistOf("a.backup", "b.backup", "c.backup", "e.backup", "f.backup", "h.backup",
+		"i.backup", "notes.txt"))
+
+	// A cluster that's been taken over sends many: they push out the latest,
+	// but not what came first in an hour or a day.
+	for i := range 10 {
+		add(fmt.Sprintf("junk%d", i), today(12, 26).Add(time.Duration(i)*time.Second))
+	}
+	g.Expect(left()).To(ConsistOf("junk8.backup", "junk9.backup", "c.backup", "e.backup", "f.backup", "h.backup",
+		"i.backup", "notes.txt"))
 }
 
 func ecdhKey() (hpke.PublicKey, error) {
