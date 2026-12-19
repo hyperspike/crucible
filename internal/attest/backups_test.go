@@ -70,7 +70,7 @@ func (w *backupWorld) snapshot(g Gomega, id, machine string) []byte {
 	key, err := ecdhKey()
 	g.Expect(err).NotTo(HaveOccurred())
 	var out bytes.Buffer
-	s, err := backup.Seal(&out, key, &backup.Header{Cluster: "hub", Node: "cp1", Machine: machine, ID: id, Time: w.clock})
+	s, err := backup.Seal(&out, key, &backup.Header{Cluster: "hub", Node: testNode, Machine: machine, ID: id, Time: w.clock})
 	g.Expect(err).NotTo(HaveOccurred())
 	_, err = s.Write([]byte("etcd's snapshot"))
 	g.Expect(err).NotTo(HaveOccurred())

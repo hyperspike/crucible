@@ -78,6 +78,12 @@ pub fn forget() -> Result<()> {
 }
 
 impl Ca {
+    /// The cluster's CA from its keys, such as those of a snapshot.
+    pub fn from_keys(keys: &crate::handover::Keys) -> Result<Self> {
+        let get = |name: &str| keys.get(name).cloned().ok_or_else(|| format!("there's no {name}"));
+        Ok(Self { certificate: get("ca.crt")?, key: Zeroizing::new(get("ca.key")?) })
+    }
+
     pub fn make(now: SystemTime) -> Result<Self> {
         let key = SigningKey::generate();
         let spki = SubjectPublicKeyInfoOwned::from_key(key.verifying_key())?;

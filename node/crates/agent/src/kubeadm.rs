@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use crate::handover::{Keys, PKI};
 use crate::{Result, host};
-use crucible_config::{Action, Kubeadm};
+use crucible_config::{Action, Machine};
 
 /// Written once kubeadm has succeeded. Until then a failed or interrupted
 /// attempt is undone and made again.
@@ -30,7 +30,8 @@ pub fn hold_kubelet() -> Result<()> {
 
 /// Runs `kubeadm init` or `kubeadm join`, with the configuration as given, and
 /// keys that kubeadm is to use instead of making its own.
-pub fn bootstrap(kubeadm: &Kubeadm, config: &str, keys: &Keys) -> Result<()> {
+pub fn bootstrap(machine: &Machine, config: &str, keys: &Keys) -> Result<()> {
+    let kubeadm = &machine.kubeadm;
     if fs::read_dir("/etc/kubernetes")?.next().is_some() {
         // What an attempt that didn't finish left behind. Nothing of value
         // can be in it: a node that ever joined has DONE.
@@ -44,19 +45,27 @@ pub fn bootstrap(kubeadm: &Kubeadm, config: &str, keys: &Keys) -> Result<()> {
     }
     // Only ever in memory, because it can hold a token: /run is a tmpfs.
     host::write(Path::new(CONFIG), config, 0o600)?;
+    if kubeadm.action == Action::Restore {
+        crate::restore::etcd(CONFIG)?;
+    }
     let action = match kubeadm.action {
-        Action::Init => "init",
+        Action::Init | Action::Restore => "init",
         Action::Join => "join",
     };
     crate::log(&format!("running kubeadm {action}"));
     // kubeadm's output carries the join command, and with it a token, when
     // it isn't told to leave it out.
-    let hide: &[&str] = if kubeadm.action == Action::Init { &["--skip-token-print"] } else { &[] };
-    run(&[&[action, "--config", CONFIG], hide].concat())?;
+    let hide: &[&str] = if kubeadm.action.is_first() { &["--skip-token-print"] } else { &[] };
+    // Over the data that was just restored.
+    let keep: &[&str] =
+        if kubeadm.action == Action::Restore { &["--ignore-preflight-errors=DirAvailable--var-lib-etcd"] } else { &[] };
+    run(&[&[action, "--config", CONFIG], hide, keep].concat())?;
     fs::remove_file(CONFIG)?;
     host::write(Path::new(DONE), "", 0o644)?;
-    if kubeadm.action == Action::Init {
-        crate::ca::forget()?; // kubeadm keeps it from here on
+    match kubeadm.action {
+        Action::Init => crate::ca::forget()?, // kubeadm keeps it from here on
+        Action::Restore => crate::restore::forget()?,
+        Action::Join => {}
     }
     crate::log(&format!("kubeadm {action} is done"));
     Ok(())
@@ -64,7 +73,7 @@ pub fn bootstrap(kubeadm: &Kubeadm, config: &str, keys: &Keys) -> Result<()> {
 
 /// Runs kubeadm with its output in the agent's own, which crucible-init
 /// keeps, and its last lines in the error.
-fn run(args: &[&str]) -> Result<()> {
+pub(crate) fn run(args: &[&str]) -> Result<()> {
     let output = Command::new("/usr/bin/kubeadm").args(args).stdin(Stdio::null()).output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     print!("{text}");

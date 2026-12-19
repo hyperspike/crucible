@@ -154,6 +154,44 @@ crucible backup open --private-key recovery.key --to crucible-seed-public-1:... 
 
 It opens a file from a site server just as well, given its path.
 
+**To restore a cluster** that has lost every control-plane node, or too
+many for a majority ([how it works](self-managed.md#restoring)):
+
+1. Make a seed key, `crucible keygen --private-key-out seed.key`, and open
+   the snapshot to it, as above, with the public key it prints.
+2. Sign a machine config for the machine to restore onto, with
+   `"action": "Restore"`. Its kubeadm config is one for `kubeadm init`, with
+   the cluster's `controlPlaneEndpoint` and `certSANs`, and the default
+   `dataDir` for etcd, `/var/lib/etcd`. It has `admin`, as the first node's
+   did, and `caCertHash`, the old CA's, as `crucible backup list` shows it:
+
+   ```json
+   "kubeadm": {
+     "action": "Restore",
+     "config": "...",
+     "admin": "MFkw...",
+     "caCertHash": "sha256:..."
+   }
+   ```
+
+   Give it an old control-plane node's hostname and address, so that the
+   workers find it where they knew that one.
+3. Serve the boot as for the site's first cluster, with the snapshot:
+
+   ```sh
+   crucible netboot --interface eth0 --machines machines/ --secrets secrets/ \
+     --secrets-key server.key --site-key site.pub --kernel-certificate db.crt \
+     --restore restore.backup --seed-key seed.key
+   ```
+
+   It gives the snapshot only to a machine whose signed config says
+   `Restore` with the snapshot's CA. Once the machine has attested,
+   `secrets/<machine ID>.admin.crt` is a certificate for `admin`'s key, good
+   for a day.
+4. Once the API server answers and the operator is Ready, stop the seed,
+   and [retire](node-trust.md#replacing-a-control-plane-node) the lost
+   control-plane nodes' `Machine`s so that new ones can join.
+
 ## Seed
 
 On a hub only. Asks the hub to bootstrap one workload cluster; see

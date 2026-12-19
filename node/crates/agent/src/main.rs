@@ -14,6 +14,7 @@ mod host;
 mod kubeadm;
 mod orders;
 mod recovery;
+mod restore;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -98,13 +99,13 @@ fn main() {
     if !kubeadm::is_done() {
         match &machine.secrets {
             Some(from) => join_with_secrets(&machine, from),
-            None => retry("bootstrap", || kubeadm::bootstrap(&machine.kubeadm, &machine.kubeadm.config, &Keys::new())),
+            None => retry("bootstrap", || kubeadm::bootstrap(&machine, &machine.kubeadm.config, &Keys::new())),
         }
     }
     retry("listen for new control-plane nodes", handover::start);
     if let Some(servers) = servers {
         retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
-        let control_plane = machine.kubeadm.action == Action::Init || machine.kubeadm.control_plane;
+        let control_plane = machine.kubeadm.action.is_first() || machine.kubeadm.control_plane;
         let mac = machine.primary_mac();
         retry("listen for orders", || {
             let backup = backup::Setup {
@@ -135,7 +136,15 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
     let mut config = String::new();
     let mut ca = None;
     let mut keys = Keys::new();
-    if machine.kubeadm.admin.is_some() {
+    if machine.kubeadm.action == Action::Restore {
+        // Before the token, as for a control-plane node that joins.
+        retry("get the snapshot to restore the cluster from, from the seed", || {
+            can_attest()?;
+            keys = restore::fetch(machine, from)?;
+            ca = Some(ca::Ca::from_keys(&keys)?);
+            Ok(())
+        });
+    } else if machine.kubeadm.admin.is_some() {
         retry("make the cluster's CA", || {
             ca = Some(ca::load_or_make()?);
             Ok(())
@@ -174,7 +183,7 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
     }
     let deadline = Instant::now() + TOKEN_LIFE;
     retry("bootstrap", || {
-        let result = kubeadm::bootstrap(&machine.kubeadm, &config, &keys);
+        let result = kubeadm::bootstrap(machine, &config, &keys);
         if let Err(e) = &result
             && Instant::now() > deadline
         {
