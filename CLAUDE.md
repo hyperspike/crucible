@@ -67,8 +67,10 @@ another cluster's cloud resources.
 - `internal/attest/` — gives nodes their join token once their TPM has proved
   what they booted; `docs/node-attestation.md` is the protocol.
 - `internal/attest/` — the server's side of `docs/node-attestation.md`, for
-  `crucible netboot` (machines from a cluster or a directory) and `crucible
-  keyserver` (`KeyStore`: boot keys, on a machine apart from the nodes).
+  `crucible netboot` (machines from a cluster or a directory), `crucible
+  keyserver` (`KeyStore`: boot keys, on a machine apart from the nodes) and
+  `crucible backup serve` (`BackupStore`: snapshots of etcd, on the same
+  machines).
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them, `crates/var` what opens

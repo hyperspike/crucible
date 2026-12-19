@@ -177,11 +177,15 @@ type BackupOrder struct {
 type BackupOrderTarget struct {
 	// Location names it, as in a Cluster's status.
 	Location string `json:"location"`
-	// URL takes one upload with PUT, until the order runs out.
-	URL string `json:"url"`
+	// URL takes one upload with PUT, until the order runs out. It's empty
+	// for SiteServers.
+	URL string `json:"url,omitempty"`
 	// CABundle, PEM, is what the server's certificate is checked against,
 	// instead of the usual ones.
 	CABundle string `json:"caBundle,omitempty"`
+	// SiteServers sends it to every server in the node's backupServers,
+	// in place of a URL. The node reports each one as a target of its own.
+	SiteServers bool `json:"siteServers,omitempty"`
 }
 
 // BackupReport is what AnnotationBackedUp holds.

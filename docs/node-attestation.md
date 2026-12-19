@@ -97,7 +97,7 @@ the node use that session's keys again.
 | Field | What it is |
 | --- | --- |
 | `session` | From the first answer |
-| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`, `vouch`. It's empty only with `giveBootKey` |
+| `want` | What it asks for, a list: `joinToken`, `varKey`, `bootKey`, `vouch`, `backup`. It's empty only with `giveBootKey` |
 | `quote` | `TPMS_ATTEST`: PCRs 0 to 7 and 14 of the SHA-256 bank, signed by the AK |
 | `signature` | `TPMT_SIGNATURE` |
 | `pcrs` | The nine PCR values, in that order |
@@ -105,6 +105,7 @@ the node use that session's keys again.
 | `cluster` | Only from a node that makes a cluster, see [below](#a-new-cluster) |
 | `bootKeyID`, `giveBootKey` | Only to a [key server](#boot-keys) |
 | `vouchNonce` | Only with `vouch`: 32 bytes, see [below](#being-vouched-for) |
+| `backupDigest`, `backupSize` | Only with `backup`, to a [backup server](#backups) |
 
 The quote's `extraData` is
 `SHA-256("crucible attest v1 quote\n" || session secret)`, so it's fresh and
@@ -154,6 +155,7 @@ Inside is JSON with what the node asked for, and nothing else:
 | `varKey` | The key of a `/var` that another machine made, encrypted to this machine's TPM by `crucible recovery transfer`, in base64 |
 | `vouch` | The server's [word](#being-vouched-for) that the machine attested, in base64 |
 | `bootKey` | The [boot key](#boot-keys) with the ID in `bootKeyID`, 32 bytes in base64 |
+| `backup` | A token that uploads [one snapshot](#backups) |
 
 If one of them isn't there the server refuses the request. The node refuses
 fields it doesn't know, and an answer without what it asked for.
@@ -236,6 +238,40 @@ that the file doesn't list is no business of that cluster's, and nothing is
 written. Either way the answer, once that's done, has `signature`, the server's,
 over `"crucible keyserver v1 withdrawn\n" || withdrawal`, so only the server
 can say that it's done. Saying it again is fine.
+
+## Backups
+
+A control-plane node sends each snapshot of etcd to the site's backup
+servers ([Backup and restore](self-managed.md#where-it-goes)). They're in its
+machine config as `backupServers`, a list like `secrets`, and nowhere else:
+
+1. It attests to each with `want` `backup`, and `backupDigest` and
+   `backupSize`, the SHA-256 of the sealed snapshot, 32 bytes in base64, and
+   its size in bytes. `backup` in the answer is a token for that snapshot
+   alone, for 30 minutes. A machine has one token at a time: attesting
+   again ends the one it had.
+2. It sends the snapshot with `PUT /v1/backups/<token>`, once: the token is
+   spent whether that works or not.
+3. The server checks that it has that digest and size, and that its
+   [header](self-managed.md#whats-in-a-snapshot) names the machine that
+   attested and an ID that can name a file. It writes it to its disk as
+   `<cluster>/<ID>.backup`, where `<cluster>` is the name of the cluster's
+   file, and answers with `location`, that path, and `signature`, the
+   server's, over `"crucible backup v1 kept\n" || digest || location`. The
+   node believes only that.
+
+A snapshot already there with that name isn't replaced: the same one again
+gets the same answer, another one is refused.
+
+The digest is in the attested request, so nobody on the way can change the
+snapshot, and the snapshot is sealed to the site's recovery key already, so
+none of this needs TLS.
+
+`crucible backup serve` is that server. It reads the [key
+server's](#boot-keys) `clusters/` files, and takes snapshots only from the
+machines in a file's `controlPlane` (`crucible keyserver cluster-file
+--control-plane`), which have to be in its `machines` too. With `--withdrawn`
+and the key server's `keys/`, it refuses a withdrawn machine.
 
 ## A new cluster
 

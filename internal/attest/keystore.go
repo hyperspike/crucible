@@ -47,6 +47,9 @@ type ClusterFile struct {
 	Kernels []string `json:"kernels"`
 	// Machines are the IDs of the machines it has accepted.
 	Machines []string `json:"machines"`
+	// ControlPlane are those of Machines that are its control-plane nodes.
+	// A backup server takes snapshots of etcd only from them.
+	ControlPlane []string `json:"controlPlane,omitempty"`
 	// WithdrawKey is the public half of the key that the cluster's operator
 	// signs withdrawals with, in DER. It can only take machines away. Without
 	// it, the cluster can't withdraw any.
@@ -65,6 +68,11 @@ func (c ClusterFile) Policy() (Policy, error) {
 	if len(c.WithdrawKey) > 0 {
 		if _, err := parseP256(c.WithdrawKey); err != nil {
 			return Policy{}, fmt.Errorf("withdrawKey: %w", err)
+		}
+	}
+	for _, id := range c.ControlPlane {
+		if !slices.Contains(c.Machines, id) {
+			return Policy{}, fmt.Errorf("controlPlane: %s isn't one of machines", id)
 		}
 	}
 	p := Policy{Certificate: certificate, Site: c.SiteKey}
@@ -96,16 +104,28 @@ func (k *KeyStore) Check() error {
 
 // For implements Policies.
 func (k *KeyStore) For(_ context.Context, machine Identity) (Policy, error) {
-	switch withdrawn, err := k.Withdrawn(machine.ID); {
-	case err != nil:
-		return Policy{}, err
-	case withdrawn:
-		k.Log.Warn("a withdrawn machine asked", "machine", machine.ID)
-		return Policy{}, ErrNotAccepted
+	_, policy, err := findCluster(k.Clusters, k.Keys, k.Log, machine, func(c *ClusterFile) []string { return c.Machines })
+	return policy, err
+}
+
+// findCluster finds the one cluster in the directory whose list, of those
+// that list picks, has the machine, unless the machine was withdrawn, as
+// the files in withdrawn say. It returns the cluster's name and policy.
+func findCluster(
+	clusters, withdrawn string, log *slog.Logger, machine Identity, list func(*ClusterFile) []string,
+) (string, Policy, error) {
+	if withdrawn != "" {
+		switch gone, err := (&KeyStore{Keys: withdrawn}).Withdrawn(machine.ID); {
+		case err != nil:
+			return "", Policy{}, err
+		case gone:
+			log.Warn("a withdrawn machine asked", "machine", machine.ID)
+			return "", Policy{}, ErrNotAccepted
+		}
 	}
-	files, err := filepath.Glob(filepath.Join(k.Clusters, "*.json"))
+	files, err := filepath.Glob(filepath.Join(clusters, "*.json"))
 	if err != nil {
-		return Policy{}, err
+		return "", Policy{}, err
 	}
 	var found []string
 	var policy Policy
@@ -113,21 +133,21 @@ func (k *KeyStore) For(_ context.Context, machine Identity) (Policy, error) {
 		cluster, p, err := readCluster(path)
 		if err != nil {
 			// The other clusters' nodes have to start all the same.
-			k.Log.Error("can't use a cluster's file", "file", path, "error", err)
+			log.Error("can't use a cluster's file", "file", path, "error", err)
 			continue
 		}
-		if slices.Contains(cluster.Machines, machine.ID) {
+		if slices.Contains(list(cluster), machine.ID) {
 			found = append(found, strings.TrimSuffix(filepath.Base(path), ".json"))
 			policy = p
 		}
 	}
 	switch len(found) {
 	case 0:
-		return Policy{}, ErrNotAccepted
+		return "", Policy{}, ErrNotAccepted
 	case 1:
-		return policy, nil
+		return found[0], policy, nil
 	}
-	return Policy{}, fmt.Errorf("more than one cluster says the machine is its own: %s", strings.Join(found, ", "))
+	return "", Policy{}, fmt.Errorf("more than one cluster says the machine is its own: %s", strings.Join(found, ", "))
 }
 
 func readCluster(path string) (*ClusterFile, Policy, error) {

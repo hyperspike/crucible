@@ -7,6 +7,7 @@
 //	crucible netboot --interface eth0 --images dist/node --machines machines/
 //	crucible keyserver --address :8081 --key server.key --clusters clusters/ --keys keys/
 //	crucible recovery keygen --private-key-out recovery.key
+//	crucible backup serve --address :8445 --key server.key --clusters clusters/ --dir backups/
 //
 // bootstrap is run once, from outside, to create a hub. seed is the
 // entrypoint of a seed instance or function, which a hub launches in a
@@ -15,7 +16,8 @@
 // seed installed by hand. netboot installs bare-metal machines that boot from
 // the network. keyserver keeps the keys that some nodes need to open their
 // /var, away from those nodes. recovery makes the offline key that opens a node's /var when its
-// TPM is lost, opens one with it, and gives one to a new machine.
+// TPM is lost, opens one with it, and gives one to a new machine. backup lists
+// and opens snapshots of etcd, and keeps them on a site server.
 package main
 
 import (
@@ -73,8 +75,9 @@ Usage:
   crucible recovery keygen|open|transfer [flags]              make the site's offline recovery key, and with it
                                                              open the disk of a node whose TPM is lost, or
                                                              give it to a new machine
-  crucible backup list|open [flags]                           list a cluster's snapshots of etcd, and seal one
-                                                             to a seed that restores it, with the recovery key
+  crucible backup list|open|serve [flags]                     list a cluster's snapshots of etcd, seal one to a
+                                                             seed that restores it, with the recovery key, or
+                                                             keep them on a site server
   crucible version
 
 Run "crucible <command> -h" for a command's flags.

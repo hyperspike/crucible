@@ -71,6 +71,9 @@ const (
 	// WantVouch is this server's signature that the node attested, for a
 	// control-plane node that the cluster's keys are asked of. It's no secret.
 	WantVouch Secret = "vouch"
+	// WantBackup is a token that uploads one snapshot of etcd, with the
+	// SHA-256 and size that the request names, to a backup server.
+	WantBackup Secret = "backup"
 )
 
 // Secrets is what a node is given: what it asked for, and nothing else.
@@ -82,6 +85,8 @@ type Secrets struct {
 	BootKey []byte `json:"bootKey,omitempty"`
 	// Vouch comes from the Server itself too.
 	Vouch []byte `json:"vouch,omitempty"`
+	// Backup is in no --secrets file either: only Backups give them.
+	Backup string `json:"backup,omitempty"`
 }
 
 // ErrNotAccepted means a machine isn't one of the site's.
@@ -325,6 +330,10 @@ type finishRequest struct {
 	VouchNonce []byte `json:"vouchNonce,omitempty"`
 	// Cluster is a NewCluster as JSON, as the bytes that the quote covers.
 	Cluster []byte `json:"cluster,omitempty"`
+	// BackupDigest and BackupSize are the SHA-256 and size of the snapshot
+	// that the node wants to upload.
+	BackupDigest []byte `json:"backupDigest,omitempty"`
+	BackupSize   int64  `json:"backupSize,omitempty"`
 }
 
 type finishAnswer struct {
@@ -391,7 +400,19 @@ func (s *Server) secrets(ctx context.Context, session *session, req *finishReque
 			return nil, err
 		}
 	}
-	others := slices.DeleteFunc(slices.Clone(req.Want), func(w Secret) bool { return w == WantBootKey || w == WantVouch })
+	others := slices.DeleteFunc(slices.Clone(req.Want), func(w Secret) bool {
+		return w == WantBootKey || w == WantVouch || w == WantBackup
+	})
+	if slices.Contains(req.Want, WantBackup) {
+		backups, ok := s.machines.(Backups)
+		if !ok {
+			return nil, errors.New("this server keeps no backups")
+		}
+		var err error
+		if out.Backup, err = backups.Upload(ctx, session.machine, [32]byte(req.BackupDigest), req.BackupSize); err != nil {
+			return nil, err
+		}
+	}
 	if slices.Contains(req.Want, WantBootKey) || len(req.GiveBootKey) > 0 {
 		keys, ok := s.machines.(BootKeys)
 		if !ok {
@@ -420,7 +441,11 @@ func (r *finishRequest) checkWant() error {
 	if slices.Contains(want, WantVouch) != (len(r.VouchNonce) > 0) || len(r.VouchNonce) > 0 && len(r.VouchNonce) != 32 {
 		return errors.New("to be vouched for takes a nonce of 32 bytes")
 	}
-	known := []Secret{WantJoinToken, WantVarKey, WantBootKey, WantVouch}
+	if slices.Contains(want, WantBackup) != (len(r.BackupDigest) > 0) ||
+		len(r.BackupDigest) > 0 && (len(r.BackupDigest) != sha256.Size || r.BackupSize <= 0) {
+		return errors.New("an upload takes the SHA-256 and the size of what's uploaded")
+	}
+	known := []Secret{WantJoinToken, WantVarKey, WantBootKey, WantVouch, WantBackup}
 	for i, w := range want {
 		if !slices.Contains(known, w) || slices.Contains(want[:i], w) {
 			return fmt.Errorf("it wants %q, which isn't a secret, or asks for it twice", w)

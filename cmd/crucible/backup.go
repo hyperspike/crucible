@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -24,9 +25,11 @@ func runBackup(ctx context.Context, args []string, out io.Writer) error {
 			return runBackupList(ctx, args[1:], out)
 		case "open":
 			return runBackupOpen(ctx, args[1:], out)
+		case "serve":
+			return runBackupServe(ctx, args[1:])
 		}
 	}
-	return errors.New("usage: crucible backup list|open [flags]")
+	return errors.New("usage: crucible backup list|open|serve [flags]")
 }
 
 // bucketFlags are how a bucket is reached. Its credentials are the person's
@@ -68,9 +71,16 @@ func (f bucketFlags) bucket(name, prefix string) (*backup.Bucket, error) {
 
 func runBackupList(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("backup list", flag.ExitOnError)
-	where := fs.String("bucket", "", "s3://bucket/prefix, as the Cluster's target names it (required)")
+	where := fs.String("bucket", "", "s3://bucket/prefix, as the Cluster's target names it")
+	dir := fs.String("dir", "", "instead of a bucket, a cluster's directory on a site server: <serve --dir>/<cluster>")
 	flags := addBucketFlags(fs)
 	_ = fs.Parse(args)
+	if (*where == "") == (*dir == "") {
+		return errors.New("backup list needs --bucket or --dir")
+	}
+	if *dir != "" {
+		return listDir(*dir, out)
+	}
 	name, prefix, found := strings.Cut(strings.TrimPrefix(*where, "s3://"), "/")
 	if !strings.HasPrefix(*where, "s3://") || name == "" {
 		return errors.New("--bucket must be s3://bucket or s3://bucket/prefix")
@@ -154,4 +164,38 @@ func runBackupOpen(ctx context.Context, args []string, out io.Writer) error {
 		"Only that seed can open it. Give it to `crucible seed` with the restore action.\n",
 		h.ID, h.Cluster, h.Node, h.Revision, *dest)
 	return err
+}
+
+// listDir lists the snapshots that a site server keeps of a cluster.
+func listDir(dir string, out io.Writer) error {
+	files, err := filepath.Glob(filepath.Join(dir, "*.backup"))
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "TIME\tCLUSTER\tNODE\tREVISION\tSIZE\tCA\tLOCATION")
+	for _, path := range files {
+		size, h, err := fileHeader(path)
+		if err != nil {
+			_, _ = fmt.Fprintf(w, "?\t?\t?\t?\t%d\t%v\t%s\n", size, err, path)
+			continue
+		}
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%d\t%d\t%s\t%s\n", h.Time.UTC().Format(time.RFC3339), h.Cluster, h.Node,
+			h.Revision, size, h.CAHash, path)
+	}
+	return w.Flush()
+}
+
+func fileHeader(path string) (int64, *backup.Header, error) {
+	f, err := os.Open(path) //nolint:gosec // a person's own file
+	if err != nil {
+		return 0, nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, nil, err
+	}
+	h, _, err := backup.ReadHeader(f)
+	return info.Size(), h, err
 }

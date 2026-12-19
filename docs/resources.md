@@ -83,7 +83,54 @@ for the design.
 
 The operator orders each snapshot from a Ready control-plane node, which
 takes it, seals it and uploads it with a URL the operator presigned: the
-nodes never get the bucket's credentials. `status.backup.latest` is the
+nodes never get the bucket's credentials.
+
+**To the site servers as well,** or instead. They need no credentials: the
+node [attests](node-attestation.md#backups) to each one, as it does for its
+boot key.
+
+1. On each site server, list the cluster's control-plane machines in its
+   file, with `--control-plane` (each is one of its machines too):
+
+   ```sh
+   crucible keyserver cluster-file --site-key site.pub --kernel-certificate db.crt \
+     --kernel dist/node/BOOTX64.EFI --control-plane <machine ID> ... > clusters/hub.json
+   ```
+
+2. Run the backup service, a program of its own beside the key server. It
+   reads the same files, and with `--withdrawn` the key server's `--keys`
+   directory, so that a [withdrawn](node-trust.md#withdrawing-a-machine)
+   machine sends none:
+
+   ```sh
+   crucible backup serve --address :8445 --key backup.key --clusters clusters/ \
+     --dir /srv/crucible/backups --withdrawn keys/
+   ```
+
+   It keeps each cluster's snapshots in a directory of its own, never
+   overwrites one, and deletes them only by its own rule: the latest 4,
+   the first it got in each hour for 48 hours, and the first in each day
+   for 30 days (`--keep`, `--keep-hours`, `--keep-days`). It goes by the
+   first, not the latest, of an hour or day so that a cluster that's been
+   taken over can't push out what it sent before: sending many replaces
+   only the latest 4.
+3. Name the servers in the control-plane nodes' machine configs, with the
+   public half of each one's `--key`:
+
+   ```json
+   "backupServers": [{"url": "http://10.0.0.5:8445", "key": "MFkw..."}]
+   ```
+
+4. Add the target, which has no settings:
+
+   ```yaml
+         targets:
+           - siteServers: {}
+   ```
+
+The node reports each server as a target of its own, such as
+`site:10.0.0.5:8445/hub/20270101T000000Z.backup`, so a snapshot has reached
+every target only once every server has it. `status.backup.latest` is the
 latest that reached every target, and the `BackedUp` condition turns False
 when that's older than twice `every`. The metric
 `crucible_etcd_backup_last_success_timestamp_seconds` is when it was taken.
@@ -94,6 +141,7 @@ To see what's there, with credentials that can read the bucket in
 
 ```sh
 crucible backup list --bucket s3://crucible-backups/hub/ --endpoint https://minio.site.example:9000
+crucible backup list --dir /srv/crucible/backups/hub   # on a site server
 ```
 
 Where the recovery key is kept, `crucible backup open` seals one to the
@@ -103,6 +151,8 @@ seed that will restore it, without writing it anywhere in the clear:
 crucible backup open --private-key recovery.key --to crucible-seed-public-1:... \
   --out restore.backup s3://crucible-backups/hub/20270101T000000Z.backup
 ```
+
+It opens a file from a site server just as well, given its path.
 
 ## Seed
 

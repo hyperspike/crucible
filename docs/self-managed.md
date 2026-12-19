@@ -1004,8 +1004,8 @@ operator must, or the cluster fails in a way nothing above prevents.
 
 ## Backup and restore
 
-Status: snapshots to S3 are built; the site servers as a target, and the
-restore, are not yet. Item 5 of
+Status: snapshots to S3 and to the site servers are built; the restore
+isn't yet. Item 5 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster comes back after losing one control-plane node, and after losing
 all of them.
@@ -1051,7 +1051,8 @@ certificate for it.
    ID, where to send it, and a deadline. One node at a time, so there's
    one snapshot for each run, not one per member.
 2. The agent asks its own member for a snapshot through etcd's HTTP
-   gateway, checks etcd's hash, seals it, and sends it to each target.
+   gateway, checks etcd's hash, seals it, and sends it to every target at
+   once, within what's left of the deadline.
 3. It says on its `Node` which targets have it, its revision and its size.
    The operator writes that to the `Cluster`'s status.
 
@@ -1071,13 +1072,16 @@ presigned `PUT` URL for one new object in the order, which lasts as long
 as the order does.
 
 **The [site servers](#site-servers)**, with a backup service of its own,
-apart from the others, as the key server is. The agent sends a snapshot
-over an [attestation](node-attestation.md), as it asks for its boot key, so
-the server knows which machine sent it. It takes snapshots only from
-machines that the cluster's list says are control-plane nodes, and keeps
-each cluster's apart. The site servers hold no cluster's credentials, so
-this needs none. Each server gets every snapshot, and neither needs the
-other.
+`crucible backup serve`, apart from the others, as the key server is. The
+agent sends a snapshot over an [attestation](node-attestation.md#backups),
+as it asks for its boot key, so the server knows which machine sent it. It
+takes snapshots only from the machines that the cluster's file on the server
+lists as control-plane nodes, the file the key server reads, and keeps each
+cluster's apart. The site servers hold no cluster's credentials, so this
+needs none. Each server gets every snapshot, and neither needs the other.
+The servers are in the node's signed machine config, `backupServers`, not in
+the operator's order, so whoever can change the `Cluster` can't send
+snapshots anywhere else.
 
 **The cluster can add snapshots but not remove them.** A cluster that's
 been taken over mustn't be able to destroy its own backups:
@@ -1086,8 +1090,9 @@ been taken over mustn't be able to destroy its own backups:
   object lock and versioning, and its lifecycle rules, not the cluster,
   delete old snapshots. crucible checks neither, and says so in the docs.
 - A site server never overwrites a snapshot, and deletes them only by its
-  own rule: the last 48 and one a day for 30 days, per cluster, by
-  default.
+  own rule: the last 4, the first of each hour for 48 hours and the first
+  of each day for 30 days, per cluster, by default. Sending many pushes
+  out only the last 4; the first of an hour or a day stays.
 
 **Integrity.** Anyone who can write to a target can put something there
 that opens with the recovery key: the seal hides what's in it, but doesn't
@@ -1166,7 +1171,7 @@ spec:
             caBundle: |       # optional: the store's private CA
               -----BEGIN CERTIFICATE-----
             credentialsSecretRef: {name: backup-s3}
-        # - siteServers: {}   # not yet
+        - siteServers: {}     # the machine configs' backupServers
 status:
   backup:
     latest: {id: ..., time: ..., node: ..., revision: ..., size: ..., locations: [s3://...]}
@@ -1180,9 +1185,11 @@ status:
 **What the operator and the agent say to each other**, on the `Node`:
 `crucible.hyperspike.io/backup` is the order, as JSON: the ID, the
 cluster's name and the time for the header, when it runs out, and an
-upload URL for each target. `crucible.hyperspike.io/backed-up` is the
-agent's answer: the ID, etcd's revision, the size, and each target's error
-or `""`. The operator takes the order off once it's answered or runs out,
+upload URL for each bucket, or `siteServers` for the site servers. The node
+reports each site server as a target of its own,
+`site:<address>/<cluster>/<ID>.backup`. `crucible.hyperspike.io/backed-up`
+is the agent's answer: the ID, etcd's revision, the size, and each target's
+error or `""`. The operator takes the order off once it's answered or runs out,
 after 30 minutes. One that fails is ordered again 5 minutes later, from the
 first control-plane node that's Ready.
 
