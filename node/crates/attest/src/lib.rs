@@ -1,6 +1,7 @@
 //! The node's side of docs/node-attestation.md.
 
 mod announce;
+mod backup;
 mod bootkey;
 
 use std::fs;
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub use announce::{Announced, Facts, Orders, announce};
+pub use backup::send_backup;
 pub use bootkey::{boot_key_id, fetch_boot_key, give_boot_key};
 
 const EVENT_LOG: &str = "/sys/kernel/security/tpm0/binary_bios_measurements";
@@ -44,6 +46,8 @@ pub enum Want {
     /// The server's word that this machine attested. `get_vouched_for` asks
     /// for it.
     Vouch,
+    /// A token that uploads one snapshot of etcd. `send_backup` asks for it.
+    Backup,
 }
 
 /// The answer, with what was asked for.
@@ -59,6 +63,7 @@ struct Sealed {
     var_key: Option<String>,
     boot_key: Option<String>,
     vouch: Option<String>,
+    backup: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -97,6 +102,10 @@ struct Finish {
     give_boot_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vouch_nonce: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_size: Option<u64>,
 }
 
 /// What the node that makes a cluster tells the site about it. Both are
@@ -139,6 +148,8 @@ struct Ask<'a> {
     boot_key_id: Option<&'a str>,
     give_boot_key: Option<&'a Secret>,
     vouch_nonce: Option<&'a [u8]>,
+    /// The SHA-256 and size of a snapshot to upload.
+    backup: Option<(&'a [u8; 32], u64)>,
 }
 
 /// Attests, and returns the server's signature that says so to whoever made the
@@ -181,6 +192,8 @@ fn exchange(url: &str, server: &str, ask: &Ask, timeout: Duration, log: impl Fn(
             None => None,
         },
         vouch_nonce: ask.vouch_nonce.map(|n| STANDARD.encode(n)),
+        backup_digest: ask.backup.map(|(digest, _)| STANDARD.encode(digest)),
+        backup_size: ask.backup.map(|(_, size)| size),
     })?;
     let answer = post(url, "attest/finish", &finish, timeout)?;
     let secrets = open(&answer, &server, &secret, &transcript(&[&begin, &challenged, &finish]))?;
@@ -188,6 +201,7 @@ fn exchange(url: &str, server: &str, ask: &Ask, timeout: Duration, log: impl Fn(
         || secrets.var_key.is_some() != ask.want.contains(&Want::VarKey)
         || secrets.boot_key.is_some() != ask.want.contains(&Want::BootKey)
         || secrets.vouch.is_some() != ask.want.contains(&Want::Vouch)
+        || secrets.backup.is_some() != ask.want.contains(&Want::Backup)
     {
         return Err("the answer isn't what this node asked for".into());
     }

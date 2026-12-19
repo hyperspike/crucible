@@ -125,17 +125,29 @@ type EtcdBackup struct {
 	// targets are where each snapshot goes. It goes to all of them.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=4
+	// +kubebuilder:validation:XValidation:rule="self.filter(t, has(t.siteServers)).size() <= 1",message="siteServers is one target, however many servers there are"
 	// +required
 	Targets []BackupTarget `json:"targets"`
 }
 
 // BackupTarget is one place snapshots go.
-// +kubebuilder:validation:XValidation:rule="has(self.s3)",message="a target needs s3"
+// +kubebuilder:validation:XValidation:rule="has(self.s3) != has(self.siteServers)",message="a target is either s3 or siteServers"
 type BackupTarget struct {
 	// s3 is a bucket of any S3-compatible store.
 	// +optional
 	S3 *S3BackupTarget `json:"s3,omitempty"`
+
+	// siteServers are the backup servers that each control-plane node's
+	// signed machine config names in backupServers. The node attests to
+	// each, as it does for its boot key, so they need no credentials, and
+	// whoever can change this object can't send snapshots anywhere else.
+	// +optional
+	SiteServers *SiteServersBackupTarget `json:"siteServers,omitempty"`
 }
+
+// SiteServersBackupTarget has no settings: the servers come from the
+// machine configs, and each keeps snapshots by its own rule.
+type SiteServersBackupTarget struct{}
 
 // S3BackupTarget is a bucket. The operator presigns an upload of each
 // snapshot for the node that takes it, so only the operator has the

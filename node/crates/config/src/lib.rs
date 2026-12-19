@@ -31,6 +31,12 @@ pub struct Machine {
     pub recovery_key: Option<String>,
     /// Servers that the node needs to open /var.
     pub boot_key: Option<BootKey>,
+    /// The site servers that a control-plane node sends snapshots of etcd to,
+    /// for a Cluster whose backup has a siteServers target. They come from
+    /// here, not from the operator's order, so that whoever can write the
+    /// order can't send them anywhere else.
+    #[serde(default)]
+    pub backup_servers: Vec<Secrets>,
     /// The API servers of the cluster's control-plane nodes. The agent passes
     /// connections to 127.0.0.1:7443 on to one that answers.
     #[serde(default)]
@@ -178,6 +184,17 @@ impl Machine {
             if m.recovery_key.is_none() {
                 return Err("bootKey needs a recoveryKey, or losing the servers would lose /var".into());
             }
+        }
+        if !m.backup_servers.is_empty() && !m.kubeadm.control_plane && m.kubeadm.action != Action::Init {
+            return Err("backupServers are for control-plane nodes: only they take snapshots".into());
+        }
+        if !m.backup_servers.is_empty() && m.recovery_key.is_none() {
+            return Err("backupServers needs a recoveryKey, which snapshots are sealed to".into());
+        }
+        // Attesting needs no TLS: what's sent is sealed, and bound to the
+        // attestation, and the server signs what it has.
+        if let Some(server) = m.backup_servers.iter().find(|s| !s.url.starts_with("http://")) {
+            return Err(format!("backupServers: {:?} isn't an http:// URL", server.url).into());
         }
         if m.api_servers.iter().any(|s| s.ip().is_loopback() || s.ip().is_unspecified() || s.port() == 0) {
             return Err("apiServers are the control-plane nodes' own addresses and ports".into());
@@ -376,6 +393,25 @@ mod tests {
             assert_eq!(parse(&format!(r#"{recovery}, "bootKey": {servers}"#)).is_ok(), good, "{url}");
         }
         assert!(parse(&format!(r#", "bootKey": {{{servers}}}"#)).is_err(), "no recovery key");
+    }
+
+    #[test]
+    fn backup_servers_are_for_control_plane_nodes_with_a_recovery_key() {
+        let parse = |fields: &str| {
+            Machine::parse(&format!(
+                r#"{{"hostname": "n1", "network": {{"interfaces": []}}, "secrets": {{"url": "http://10.0.0.5", "key": ""}},
+                    "kubeadm": {{"action": "Init", "admin": "MFkw", "config": "{JOIN_TOKEN}"}}{fields}}}"#
+            ))
+        };
+        let recovery = format!(r#", "recoveryKey": "crucible-recovery-public-1:{}""#, "A".repeat(1622));
+        let servers = r#", "backupServers": [{"url": "http://10.0.0.5:8445", "key": "AAAA"}]"#;
+        assert_eq!(parse(&format!("{recovery}{servers}")).unwrap().backup_servers[0].url, "http://10.0.0.5:8445");
+        assert!(parse(&recovery).unwrap().backup_servers.is_empty());
+        assert!(parse(servers).is_err(), "no recovery key");
+        assert!(parse(&format!(r#"{recovery}, "backupServers": [{{"url": "10.0.0.5:8445", "key": ""}}]"#)).is_err());
+        let worker = json("n1", NODE0);
+        let worker = Machine::parse(&format!("{}{recovery}{servers}}}", worker.strip_suffix('}').unwrap()));
+        assert!(worker.unwrap_err().to_string().contains("control-plane"));
     }
 
     #[test]

@@ -107,7 +107,11 @@ fn main() {
         let control_plane = machine.kubeadm.action == Action::Init || machine.kubeadm.control_plane;
         let mac = machine.primary_mac();
         retry("listen for orders", || {
-            orders::start(&machine.hostname, machine.wipe, control_plane, mac.clone(), machine.recovery_key.clone())
+            let backup = backup::Setup {
+                recovery_key: machine.recovery_key.clone(),
+                servers: machine.backup_servers.iter().map(|s| (s.url.clone(), s.key.clone())).collect(),
+            };
+            orders::start(&machine.hostname, machine.wipe, control_plane, mac.clone(), backup)
         });
     }
     watch();

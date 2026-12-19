@@ -42,6 +42,10 @@ const (
 	s3SecretAccessKey = "secretAccessKey"
 	s3SessionToken    = "sessionToken"
 
+	// siteServers names the site servers in an order, before the node
+	// reports where each one keeps it.
+	siteServers = "siteServers"
+
 	reasonBackedUp     = "BackedUp"
 	reasonNoSnapshot   = "NoSnapshot"
 	reasonTooOld       = "TooOld"
@@ -275,6 +279,12 @@ func (r *BackupReconciler) order(ctx context.Context, c *v1alpha1.Cluster, now t
 	before := now.Add(backupLasts)
 	o := v1alpha1.BackupOrder{ID: id, Cluster: c.Name, Time: now.UTC().Format(time.RFC3339), Before: before.Unix()}
 	for _, t := range c.Spec.SelfManaged.Backup.Targets {
+		if t.SiteServers != nil {
+			// The node knows the servers from its own machine config, and
+			// reports each one.
+			o.Targets = append(o.Targets, v1alpha1.BackupOrderTarget{Location: siteServers, SiteServers: true})
+			continue
+		}
 		if t.S3 == nil {
 			continue
 		}

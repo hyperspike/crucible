@@ -59,17 +59,73 @@ func TestBackupDue(t *testing.T) {
 	}
 }
 
+// backupTestVersion is any version a Cluster takes.
+const backupTestVersion = "1.35"
+
 var _ = Describe("etcd backup", func() {
 	It("accepts a Cluster without a cloud only if it's self-managed", func() {
 		ns := newNamespace()
 		c := &v1alpha1.Cluster{Namespace: ns, Name: "bare"}
-		c.Spec.Role, c.Spec.Version = v1alpha1.ClusterRole("Hub"), "1.35"
+		c.Spec.Role, c.Spec.Version = v1alpha1.ClusterRole("Hub"), backupTestVersion
 		Expect(k8sClient.Create(ctx, c)).NotTo(Succeed())
 		c.Spec.SelfManaged = &v1alpha1.SelfManagedCluster{}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		n := &v1alpha1.Network{Namespace: ns, Name: "net"}
 		n.Spec.CIDR = "10.0.0.0/16"
 		Expect(k8sClient.Create(ctx, n)).NotTo(Succeed(), "a Network needs a providerConfigRef")
+	})
+
+	It("orders snapshots to the site servers that the node's machine config names", func() {
+		ns := newNamespace()
+		bucket := &v1alpha1.S3BackupTarget{Bucket: "backups", CredentialsSecretRef: v1alpha1.LocalReference{Name: "s3"}}
+		site := &v1alpha1.SiteServersBackupTarget{}
+		cluster := func(name string, targets ...v1alpha1.BackupTarget) *v1alpha1.Cluster {
+			c := &v1alpha1.Cluster{Namespace: ns, Name: name}
+			c.Spec.Role, c.Spec.Version = v1alpha1.ClusterRole("Hub"), backupTestVersion
+			c.Spec.SelfManaged = &v1alpha1.SelfManagedCluster{Backup: &v1alpha1.EtcdBackup{Targets: targets}}
+			return c
+		}
+		Expect(k8sClient.Create(ctx, cluster("both", v1alpha1.BackupTarget{S3: bucket, SiteServers: site}))).
+			NotTo(Succeed(), "a target is one or the other")
+		Expect(k8sClient.Create(ctx, cluster("neither", v1alpha1.BackupTarget{}))).NotTo(Succeed())
+		Expect(k8sClient.Create(ctx, cluster("twice",
+			v1alpha1.BackupTarget{SiteServers: site}, v1alpha1.BackupTarget{SiteServers: site}))).NotTo(Succeed())
+
+		clock := time.Now().Truncate(time.Second)
+		n := &corev1.Node{Name: "backup-site-cp", Labels: map[string]string{controlPlaneLabel: ""}}
+		Expect(k8sClient.Create(ctx, n)).To(Succeed())
+		DeferCleanup(func() { Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, n))).To(Succeed()) })
+		n.Status.Conditions = []corev1.NodeCondition{{
+			Type: corev1.NodeReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(clock),
+		}}
+		Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
+		c := cluster("site", v1alpha1.BackupTarget{SiteServers: site})
+		Expect(k8sClient.Create(ctx, c)).To(Succeed())
+
+		r := &BackupReconciler{Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }}
+		look := func() {
+			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
+			Expect(err).NotTo(HaveOccurred())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(c), c)).To(Succeed())
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(n), n)).To(Succeed())
+		}
+		look()
+		Expect(c.Status.Backup.Ordered).NotTo(BeNil(), "it needs no credentials")
+		id := c.Status.Backup.Ordered.ID
+		var order v1alpha1.BackupOrder
+		Expect(json.Unmarshal([]byte(n.Annotations[v1alpha1.AnnotationBackup]), &order)).To(Succeed())
+		Expect(order.Targets).To(Equal([]v1alpha1.BackupOrderTarget{{Location: siteServers, SiteServers: true}}))
+
+		// The node reports each server as a target.
+		locations := []string{"site:10.0.0.2:8445/hub/" + id + ".backup", "site:10.0.0.3:8445/hub/" + id + ".backup"}
+		report, _ := json.Marshal(v1alpha1.BackupReport{
+			ID: id, Revision: 7, Size: 100, Targets: map[string]string{locations[1]: "", locations[0]: ""},
+		})
+		n.Annotations[v1alpha1.AnnotationBackedUp] = string(report)
+		Expect(k8sClient.Update(ctx, n)).To(Succeed())
+		look()
+		Expect(c.Status.Backup.Latest).NotTo(BeNil())
+		Expect(c.Status.Backup.Latest.Locations).To(Equal(locations))
 	})
 
 	It("orders snapshots from a control-plane node and records its answer", func() {
@@ -93,7 +149,7 @@ var _ = Describe("etcd backup", func() {
 		cp := node("backup-c-cp", true, corev1.ConditionTrue)
 
 		c := &v1alpha1.Cluster{Namespace: ns, Name: "backed-up"}
-		c.Spec.Role, c.Spec.Version = v1alpha1.ClusterRole("Hub"), "1.35"
+		c.Spec.Role, c.Spec.Version = v1alpha1.ClusterRole("Hub"), backupTestVersion
 		c.Spec.SelfManaged = &v1alpha1.SelfManagedCluster{Backup: &v1alpha1.EtcdBackup{
 			Targets: []v1alpha1.BackupTarget{{S3: &v1alpha1.S3BackupTarget{
 				Endpoint: "https://minio.site.example:9000", Bucket: "backups", Prefix: "hub/",

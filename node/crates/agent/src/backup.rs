@@ -6,7 +6,9 @@
 //! a member is. The operator holds the buckets' credentials and gives this
 //! node only a URL that takes one upload. The recovery key comes from this
 //! node's own signed machine config, never from the order: whoever can write
-//! the order can't have a snapshot sealed to a key of their own.
+//! the order can't have a snapshot sealed to a key of their own, and so do
+//! the site's backup servers, so they can't have it sent to a server of
+//! their own either.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
@@ -51,9 +53,22 @@ pub struct Order {
 #[serde(rename_all = "camelCase")]
 pub struct Target {
     pub location: String,
+    #[serde(default)]
     pub url: String,
     #[serde(default)]
     pub ca_bundle: String,
+    /// Every server in the machine config's backupServers, in place of a URL.
+    #[serde(default)]
+    pub site_servers: bool,
+}
+
+/// What the node's signed machine config says about its snapshots.
+#[derive(Clone, Debug, Default)]
+pub struct Setup {
+    /// The site's recovery key, which they're sealed to.
+    pub recovery_key: Option<String>,
+    /// The backup servers' URLs and public keys.
+    pub servers: Vec<(String, String)>,
 }
 
 /// What it answers: v1alpha1.BackupReport.
@@ -93,13 +108,7 @@ static TAKEN: Mutex<Option<String>> = Mutex::new(None);
 
 /// Carries out an order in a thread of its own, unless it's under way or
 /// done. `answer` reports how it went.
-pub fn start(
-    order: Order,
-    recovery_key: Option<String>,
-    node: String,
-    machine: String,
-    answer: impl FnOnce(Report) + Send + 'static,
-) {
+pub fn start(order: Order, setup: Setup, node: String, machine: String, answer: impl FnOnce(Report) + Send + 'static) {
     {
         let mut taken = TAKEN.lock().unwrap_or_else(|e| e.into_inner());
         if taken.as_deref() == Some(&order.id) {
@@ -109,7 +118,7 @@ pub fn start(
     }
     let spawned = std::thread::Builder::new().name("backup".into()).spawn(move || {
         log(&format!("taking snapshot {} of etcd", order.id));
-        let report = take(&order, recovery_key.as_deref(), &node, &machine);
+        let report = take(&order, &setup, &node, &machine);
         if report.error.is_empty() {
             log(&format!("took snapshot {} of etcd: {} bytes, sent to {:?}", order.id, report.size, report.targets));
         } else {
@@ -122,11 +131,12 @@ pub fn start(
     }
 }
 
-fn take(order: &Order, recovery_key: Option<&str>, node: &str, machine: &str) -> Report {
+fn take(order: &Order, setup: &Setup, node: &str, machine: &str) -> Report {
     let mut report = Report { id: order.id.clone(), ..Report::default() };
     let file = Path::new(DIR).join(format!("{}.backup", order.id.replace(['/', '.'], "_")));
     let taken = (|| -> Result<(i64, i64)> {
-        let recovery_key = recovery_key.ok_or("the machine config has no recoveryKey to seal it to")?;
+        let recovery_key =
+            setup.recovery_key.as_deref().ok_or("the machine config has no recoveryKey to seal it to")?;
         let (revision, learner) = status()?;
         if learner {
             return Err("this node's etcd member is a learner, which may be behind".into());
@@ -150,6 +160,10 @@ fn take(order: &Order, recovery_key: Option<&str>, node: &str, machine: &str) ->
             report.revision = revision;
             report.size = size;
             for target in &order.targets {
+                if target.site_servers {
+                    to_site_servers(&file, &setup.servers, &mut report.targets);
+                    continue;
+                }
                 let sent = send(&file, target).map_err(|e| e.to_string()).err().unwrap_or_default();
                 report.targets.insert(target.location.clone(), sent);
             }
@@ -239,6 +253,43 @@ fn snapshot(stream: impl BufRead, out: &mut impl Write) -> Result<u64> {
     Ok(total)
 }
 
+/// Sends the file to every backup server, each of which is a target of its
+/// own: `site:` and the server's address, then where it keeps it.
+fn to_site_servers(file: &Path, servers: &[(String, String)], targets: &mut BTreeMap<String, String>) {
+    if servers.is_empty() {
+        targets.insert("siteServers".into(), "the machine config names no backupServers".into());
+        return;
+    }
+    let digest = match digest(file) {
+        Ok(digest) => digest,
+        Err(e) => {
+            targets.insert("siteServers".into(), e.to_string());
+            return;
+        }
+    };
+    for (url, key) in servers {
+        let server = format!("site:{}", url.trim_start_matches("http://").trim_end_matches('/'));
+        match crucible_attest::send_backup(url, key, file, &digest, PATIENCE, log) {
+            Ok(location) => targets.insert(format!("{server}/{location}"), String::new()),
+            Err(e) => targets.insert(server, e.to_string()),
+        };
+    }
+}
+
+fn digest(file: &Path) -> Result<[u8; 32]> {
+    let mut hash = Sha256::new();
+    let mut f = BufReader::with_capacity(1 << 20, File::open(file)?);
+    loop {
+        let read = f.fill_buf()?;
+        if read.is_empty() {
+            return Ok(hash.finalize().into());
+        }
+        hash.update(read);
+        let n = read.len();
+        f.consume(n);
+    }
+}
+
 /// Uploads the file with the URL the operator presigned.
 fn send(file: &Path, target: &Target) -> Result<()> {
     let mut tls = TlsConfig::builder();
@@ -309,6 +360,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(order.targets[0].ca_bundle, "");
+        assert!(!order.targets[0].site_servers);
+        let site: Target = serde_json::from_str(r#"{"location":"siteServers","siteServers":true}"#).unwrap();
+        assert!(site.site_servers && site.url.is_empty());
+
+        // Without servers in the machine config, the target says so.
+        let mut targets = BTreeMap::new();
+        to_site_servers(Path::new("/nonexistent"), &[], &mut targets);
+        assert_eq!(targets["siteServers"], "the machine config names no backupServers");
         let report = Report {
             id: order.id,
             size: 10,

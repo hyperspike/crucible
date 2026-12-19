@@ -50,13 +50,7 @@ struct Metadata {
 /// and takes snapshots, which it seals to `recovery_key`, its config's.
 /// `mac` is the NIC with the node's address, which the operator can't tell
 /// from the Machine's list of them.
-pub fn start(
-    node: &str,
-    wipe: bool,
-    control_plane: bool,
-    mac: Option<String>,
-    recovery_key: Option<String>,
-) -> Result<()> {
+pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, backup: backup::Setup) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
     let node = node.to_string();
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
@@ -88,7 +82,7 @@ pub fn start(
                 && control_plane
             {
                 let path = path.clone();
-                backup::start(order.clone(), recovery_key.clone(), node.clone(), machine.clone(), move |done| {
+                backup::start(order.clone(), backup.clone(), node.clone(), machine.clone(), move |done| {
                     let answer = serde_json::to_string(&done).map(Some);
                     if let Err(e) =
                         answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(BACKED_UP, a)])))

@@ -231,13 +231,24 @@ spec:
                               - bucket
                               - credentialsSecretRef
                               type: object
+                            siteServers:
+                              description: |-
+                                siteServers are the backup servers that each control-plane node's
+                                signed machine config names in backupServers. The node attests to
+                                each, as it does for its boot key, so they need no credentials, and
+                                whoever can change this object can't send snapshots anywhere else.
+                              type: object
                           type: object
                           x-kubernetes-validations:
-                          - message: a target needs s3
-                            rule: has(self.s3)
+                          - message: a target is either s3 or siteServers
+                            rule: has(self.s3) != has(self.siteServers)
                         maxItems: 4
                         minItems: 1
                         type: array
+                        x-kubernetes-validations:
+                        - message: siteServers is one target, however many servers
+                            there are
+                          rule: self.filter(t, has(t.siteServers)).size() <= 1
                     required:
                     - targets
                     type: object

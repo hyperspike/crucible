@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"time"
 
 	"hyperspike.io/crucible/internal/attest"
@@ -106,7 +107,20 @@ func runClusterFile(args []string, stdout io.Writer) error {
 		if raw, err := hex.DecodeString(id); err != nil || len(raw) != 32 || hex.EncodeToString(raw) != id {
 			return errors.New("a machine ID is 64 characters of lower-case hex")
 		}
-		c.Machines = append(c.Machines, id)
+		if !slices.Contains(c.Machines, id) {
+			c.Machines = append(c.Machines, id)
+		}
+		return nil
+	})
+	fs.Func("control-plane", "the ID of a machine that's one of the cluster's control-plane nodes, which a backup "+
+		"server takes snapshots of etcd from (again for each one; it's one of --machine too)", func(id string) error {
+		if raw, err := hex.DecodeString(id); err != nil || len(raw) != 32 || hex.EncodeToString(raw) != id {
+			return errors.New("a machine ID is 64 characters of lower-case hex")
+		}
+		c.ControlPlane = append(c.ControlPlane, id)
+		if !slices.Contains(c.Machines, id) {
+			c.Machines = append(c.Machines, id)
+		}
 		return nil
 	})
 	withdraw := fs.String("withdraw-key", "",
