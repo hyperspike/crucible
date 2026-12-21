@@ -971,10 +971,10 @@ operator must, or the cluster fails in a way nothing above prevents.
   backed up.
 - **Certificate expiry.** kubeadm's certificates last a year and are
   renewed on upgrade, so a cluster that isn't upgraded for a year stops.
-  The operator renews them ahead of expiry (`kubeadm certs renew`, then a
-  restart of the control-plane static pods) whether or not an upgrade is
-  due, and does the same for agent certificates from the machine CA. The
-  CAs themselves last ten years, and rotating them is an open question.
+  The operator has each control-plane node renew them ahead of expiry, one
+  at a time, whether or not an upgrade is due. See [Certificate
+  renewal](#certificate-renewal). The CAs themselves last ten years, and
+  rotating them is an open question.
 - **Break-glass access.** crucible-operator runs inside the cluster, so when
   the whole cluster is down nothing drives recovery. A `crucible node`
   CLI talks to the agents' gRPC APIs directly, with a machine-CA client
@@ -1234,6 +1234,154 @@ first control-plane node that's Ready.
 - **Persistent volumes.** Ceph's data isn't etcd's, and backing it up is
   Rook's and Velero's job.
 - **Clouds.** A managed control plane is backed up by its cloud.
+
+## Certificate renewal
+
+Status: proposed. Item 6 of
+[#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
+cluster that's never upgraded renews its certificates before they expire.
+
+kubeadm's certificates last a year. It renews them on `kubeadm upgrade`, so
+a cluster that's upgraded more often than that never notices. One that
+isn't stops: first the API server can't reach etcd, then nothing can reach
+the API server. A cluster shouldn't have to be upgraded to keep running.
+
+### Which certificates
+
+| Certificate | Where | Who renews it |
+| --- | --- | --- |
+| The API server's, its clients' for kubelets and etcd, the front proxy's client | Control-plane nodes, `/etc/kubernetes/pki` | This: `kubeadm certs renew` |
+| etcd's server, peer and health-check certificates | Control-plane nodes, `/etc/kubernetes/pki/etcd` | This |
+| `admin.conf`, `super-admin.conf`, `controller-manager.conf`, `scheduler.conf` | Control-plane nodes, `/etc/kubernetes` | This |
+| kubelet's client certificate | Every node, `/var/lib/kubelet/pki` | kubelet itself |
+| kubelet's serving certificate | Every node | Nobody, and nothing checks it |
+| The CAs | Control-plane nodes | Nobody yet: ten years, an [open question](#open-questions) |
+| The admin's certificate from the first node, or from a restore | The person or the seed | Nobody: it lasts a day |
+
+**kubelet renews its own client certificate.** kubeadm's default
+`KubeletConfiguration` has `rotateCertificates: true`, and crucible's sets
+only the cgroup driver, so it stays on. kubelet asks for a new certificate
+through a CSR at a random point between 70% and 90% of the old one's life, the controller
+manager signs it with the cluster's CA, and kubeadm's RBAC approves it.
+`kubelet.conf` points at the file kubelet rotates, so `kubeadm certs renew`
+leaves it alone. This is how workers renew everything they have. It needs
+the API server, so a node that's off for most of a year comes back with an
+expired certificate and must be reinstalled, as a node that's lost its
+`/var` is.
+
+**kubelet's serving certificate** is one it signs itself, at its first
+start, for a year. The API server doesn't check it, and kubelet doesn't
+renew it. Anything that does check it, such as metrics-server without
+`--kubelet-insecure-tls`, needs `serverTLSBootstrap` and an approver of
+serving CSRs. That's not in this.
+
+### Who renews them
+
+**A control-plane node's agent, on the operator's order,** one node at a
+time, as it [takes a snapshot](#who-takes-it). Renewing restarts the
+control plane's pods, and doing it on two nodes at once could take the API
+server or etcd's quorum away. Only control-plane nodes have the CA keys
+kubeadm signs with. The operator doesn't get them.
+
+1. **Every node's agent says when its certificates run out,** on its own
+   `Node`, each time it looks for orders: the earliest `notAfter` of
+   everything in the table above that's on the node, and which file it is.
+   It reads the files itself, as `kubeadm certs check-expiration` would.
+   Workers report too, so a kubelet whose rotation is failing shows up.
+2. **The operator orders a renewal** when a control-plane node's earliest
+   certificate expires within `renewBefore`, 30 days by default. It picks
+   the one that expires first, of those that are Ready, and orders no
+   other while that order is open.
+3. **The agent renews.** It checks that etcd is healthy and has quorum
+   without its own member, as an upgrade does, and refuses the order if not.
+   Then it runs `kubeadm certs renew all` and restarts the static pods one
+   at a time: etcd, the API server, the controller manager, the scheduler.
+   It moves each manifest out of `/etc/kubernetes/manifests`, waits for
+   kubelet to stop the pod, moves it back, and waits for the component to
+   answer on its local health endpoint (etcd's `/health`, the others'
+   `/livez` or `/healthz`) before the next. The agent's [API
+   proxy](#more-control-plane-nodes) leaves the node's own API server out
+   while it's down.
+4. **The agent answers** on its `Node` with the order's ID, the new
+   earliest `notAfter`, and an error or `""`. The operator writes it to the
+   `Cluster`'s status, takes the order off, and moves on to the next node
+   that's due.
+
+`kubeadm certs renew` keeps each certificate's key and names, so nothing
+that trusts the CA notices. The admin's kubeconfig in `admin.conf` is
+renewed too, and the operator never reads it.
+
+**An order runs out** after 15 minutes. A renewal that fails, or an order
+that runs out, is ordered again an hour later, from whichever node expires
+first then. A node that's down or not Ready when its turn comes is passed
+over until it's back: its certificates don't run out while it's off, and
+once it's back it's the first that's due. kubeadm needs only the CA keys,
+which are on the node, so a node whose certificates have already expired
+still renews; it gets the order through the proxy from any other
+control-plane node's API server.
+
+**A restore** brings back the orders and answers of the time of the
+snapshot. Their deadlines have run out, so the agent ignores them. The
+restored node's `kubeadm init` makes new certificates for a year, and its
+agent reports them anew.
+
+**When every control-plane node is past expiry,** nothing can order a
+renewal, because no API server answers. That only happens to a cluster
+whose operator hasn't run for the month before. The agent then renews by
+itself, once a certificate on its node has less than a day left and no
+order has come: a cluster where all the API servers restart together is
+better than one that's stopped.
+
+### The API
+
+```yaml
+kind: Cluster
+spec:
+  selfManaged:
+    certificates:
+      renewBefore: 720h       # 30 days, the default
+status:
+  certificates:
+    expires: {node: cp2, time: ..., file: apiserver.crt}   # the earliest of all
+    ordered: {id: ..., node: ..., before: ...}
+    lastRenewed: {node: ..., time: ..., expires: ...}
+    lastFailure: ...
+  conditions:
+    - type: CertificatesValid
+```
+
+`CertificatesValid` turns false when any node's earliest certificate
+expires within half of `renewBefore`, so someone is told while there's
+still time, and says which node. A worker counts, because its kubelet should
+have rotated by then.
+
+**What the operator and the agent say to each other**, on the `Node`:
+`crucible.hyperspike.io/certificates-expire` is the agent's report, as
+JSON: the time and the file. `crucible.hyperspike.io/renew-certificates` is
+the order: an ID and when it runs out. `crucible.hyperspike.io/renewed-certificates`
+is the answer: the ID, the new earliest time, and an error or `""`.
+
+### How it's tested
+
+- **A VM test** sets `renewBefore` longer than a year, so every
+  control-plane node is due at once. It checks that they renew one at a
+  time, that each one's certificates now run out later, and that the API
+  server answers and objects can be written throughout.
+- It also stops one control-plane node before its turn, and checks that the
+  others go on and it renews once it's back.
+- **envtest** runs the operator's choice of node, its orders, the retries
+  and `CertificatesValid` against agents that a test plays.
+- **Unit tests** in the agent read the expiry of the files kubeadm writes,
+  and refuse an order that has run out or would leave etcd without quorum.
+
+### Not in this
+
+- **Rotating the CAs**, the Kubernetes one or the machine CA. They last ten
+  years. See [Open questions](#open-questions).
+- **kubelet's serving certificates**, signed by the cluster's CA. Above.
+- **The admin's certificates** people use. They come from the CA by
+  whatever a site uses for people, not from crucible.
+- **Clouds.** A managed control plane's certificates are its cloud's.
 
 ## Init
 
