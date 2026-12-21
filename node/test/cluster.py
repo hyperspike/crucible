@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Makes a cluster of four blank VMs, and checks that it survives a reboot and
-the loss of any one of its three control-plane nodes, and that broken nodes are
-repaired.
+the loss of any one of its three control-plane nodes, that broken nodes are
+repaired, and that it's restored from a snapshot after losing all three.
 
-    cluster.py <image dir> <key dir> [servers | router] [outages] [repairs] [powers] [replacements]
+    cluster.py <image dir> <key dir> [servers | router] [outages] [repairs] [powers] [replacements] [restores]
 
-Without a part it runs them all, one after the other, on one cluster. The
+Without a part it runs them all, one after the other, on one cluster:
+restores last, as it leaves one control-plane node of three. The
 site's DHCP and DNS are crucible's own, on a site server (servers, the
 default), or a RouterOS router's (router).
 
@@ -62,8 +63,13 @@ DOMAIN = "site.test"
 ADDRESS, ADDRESS_NAME = "10.20.0.1", f"k8s.{DOMAIN}"
 # Addresses for machines nobody knows yet, until they're installed.
 RANGE = (f"{NETWORK}.100", f"{NETWORK}.149")
-# The crucible Cluster whose tags the router's entries carry.
+# The crucible Cluster whose tags the router's entries carry, and whose
+# snapshots of etcd are taken.
 CLUSTER_NAME = "test"
+# `crucible backup serve`, on the site server's address.
+BACKUP_PORT = 8081
+# SeaweedFS's S3 API, here, where the nodes reach it through their gateway.
+S3 = f"http://{NETWORK}.1:8333"
 NODES_ASN, ROUTER_ASN = 64512, 64513
 ADDONS = {"CRUCIBLE_API_ADDRESS": ADDRESS, "CRUCIBLE_BGP_ASN": str(NODES_ASN),
           "CRUCIBLE_BGP_ROUTER": f"{NETWORK}.1", "CRUCIBLE_BGP_ROUTER_ASN": str(ROUTER_ASN),
@@ -356,6 +362,8 @@ class Cluster:
         self.key, self.kubeconfig = work / "admin.key", work / "kubeconfig"
         run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", self.key)
         self.admin = base64.b64encode(run("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")).decode()
+        # Where the control-plane nodes send snapshots, if they do.
+        self.backups = None
 
     def use(self, ca, admin):
         """Trusts a CA, and uses the certificate it made for the admin."""
@@ -438,6 +446,10 @@ class Node:
         # order would get them the wrong way round.
         self.taps = {bridge: tap(bridge, index) for bridge in ("storage", "node")}
         self.vm = None
+        # The Machine's name, once it's announced itself.
+        self.id = None
+        # Whether its config restores the cluster from a snapshot.
+        self.restores = False
 
     def blank(self):
         """An empty disk, a new TPM and the firmware's first variables: a new
@@ -452,6 +464,12 @@ class Node:
 
     def config(self):
         server, network = self.cluster.server, self.cluster.network
+        kubeadm = {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
+                   "admin": self.cluster.admin if self.name == "cp1" else None,
+                   "controlPlane": self.name in CONTROL_PLANES[1:]}
+        if self.restores:
+            kubeadm |= {"action": "Restore", "caCertHash": self.cluster.ca_hash}
+        backups = self.cluster.backups
         return {
             "hostname": self.name,
             "network": {
@@ -463,14 +481,13 @@ class Node:
                 ],
                 "nameservers": network.nameservers,
             },
-            "kubeadm": {"action": "Init" if self.name == "cp1" else "Join", "config": self.cluster.kubeadm(self.name),
-                        "admin": self.cluster.admin if self.name == "cp1" else None,
-                        "controlPlane": self.name in CONTROL_PLANES[1:]},
+            "kubeadm": kubeadm,
             # They learn of the others from the cluster.
             "apiServers": [f"{NODES['cp1']}:6443"],
             "wipe": self.name not in CONTROL_PLANES,
             "secrets": {"url": f"http://{network.boot}:{server.port}", "key": server.public()},
-        }
+        } | ({"recoveryKey": backups.recovery, "backupServers": backups.servers(network.boot)}
+             if backups and self.name in CONTROL_PLANES else {})
 
     def start(self, network=False, installer=False):
         (self.work / "qmp").unlink(missing_ok=True)
@@ -547,6 +564,86 @@ class Operator:
     def stop(self):
         self.process.terminate()
         self.process.wait()
+
+
+class Backups:
+    """Where the control-plane nodes send snapshots of etcd: a site server's
+    `crucible backup serve`, and a bucket in SeaweedFS. Their machine configs
+    name the server and the site's recovery key, so both are made before any
+    machine is installed."""
+
+    BUCKET, PREFIX = "crucible-backups", f"{CLUSTER_NAME}/"
+    # The operator's may only write. SeaweedFS can't tell writing from
+    # deleting, so the test doesn't check that it can't delete.
+    OPERATOR, ADMIN = ("operator", "operator-secret"), ("admin", "admin-secret")
+
+    def __init__(self, cluster, image):
+        self.cluster, self.program = cluster, image / "crucible"
+        self.work = cluster.work / "backups"
+        self.work.mkdir()
+        self.recovery_key = self.work / "recovery.key"
+        self.recovery = run(self.program, "recovery", "keygen", "--private-key-out", self.recovery_key).decode().strip()
+        self.key = self.work / "server.key"
+        run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", self.key)
+        self.public = base64.b64encode(run("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")).decode()
+        self.kept = self.work / "kept"
+        self.processes = []
+
+    def servers(self, boot):
+        """The machine configs' backupServers."""
+        return [{"url": f"http://{boot}:{BACKUP_PORT}", "key": self.public}]
+
+    def start(self, image, keys, control_planes):
+        """Starts both. The server takes snapshots only from these machines."""
+        clusters = self.work / "clusters"
+        clusters.mkdir()
+        (clusters / f"{CLUSTER_NAME}.json").write_bytes(run(
+            self.program, "keyserver", "cluster-file", "--site-key", self.cluster.site_key,
+            "--kernel-certificate", keys / "db.crt", "--kernel", image / "kernel.signed.efi",
+            *[a for m in control_planes for a in ("--control-plane", m)]))
+        self.log = self.work / "serve.log"
+        self.processes.append(subprocess.Popen(
+            [self.program, "backup", "serve", "--address", f"{self.cluster.network.boot}:{BACKUP_PORT}",
+             "--key", self.key, "--clusters", clusters, "--dir", self.kept], stderr=open(self.log, "wb")))
+        (self.work / "s3.json").write_text(json.dumps({"identities": [
+            {"name": name, "credentials": [{"accessKey": name, "secretKey": secret}], "actions": actions}
+            for (name, secret), actions in ((self.OPERATOR, ["Write"]), (self.ADMIN, ["Admin", "Read", "Write", "List"]))]}))
+        (self.work / "s3").mkdir()
+        self.s3_log = self.work / "s3.log"
+        address = S3.removeprefix("http://").split(":")[0]
+        self.processes.append(subprocess.Popen(
+            ["weed", "server", f"-dir={self.work / 's3'}", f"-ip={address}", f"-ip.bind={address}",
+             "-master.volumeSizeLimitMB=64", "-volume.max=4", "-s3", f"-s3.port={S3.rsplit(':', 1)[1]}",
+             f"-s3.config={self.work / 's3.json'}"], stdout=open(self.s3_log, "wb"), stderr=subprocess.STDOUT))
+        deadline = time.monotonic() + TIMEOUT
+        while "keeping snapshots of etcd" not in self.log.read_text():
+            assert all(p.poll() is None for p in self.processes), self.log.read_text() + self.s3_log.read_text()[-2000:]
+            assert time.monotonic() < deadline, "crucible backup serve didn't start"
+            time.sleep(0.5)
+        # Its S3 API starts after the rest, and a bucket needs the rest.
+        while "created bucket" not in subprocess.run(
+                ["weed", "shell", f"-master={address}:9333"], input=f"s3.bucket.create -name {self.BUCKET}\n",
+                capture_output=True, text=True).stdout:
+            assert time.monotonic() < deadline, f"SeaweedFS has no bucket: {self.s3_log.read_text()[-2000:]}"
+            time.sleep(1)
+
+    def crucible(self, *args, check=True):
+        """crucible, with the bucket's admin's credentials."""
+        name, secret = self.ADMIN
+        done = subprocess.run([str(a) for a in (self.program, *args)], capture_output=True, text=True,
+                              env={**os.environ, "AWS_ACCESS_KEY_ID": name, "AWS_SECRET_ACCESS_KEY": secret})
+        assert not check or done.returncode == 0, f"crucible {' '.join(map(str, args[:2]))}: {done.stderr[-600:]}"
+        return done
+
+    def describe(self):
+        for name, log in (("crucible backup serve", self.work / "serve.log"), ("SeaweedFS", self.work / "s3.log")):
+            if log.exists():
+                print(f"--- {name} ---", log.read_text()[-3000:], sep="\n")
+
+    def stop(self):
+        for p in self.processes:
+            p.terminate()
+            p.wait()
 
 
 def on_host(cluster, name, node, script):
@@ -897,8 +994,134 @@ def replacements(program, cluster, checks, nodes, step):
         operator.stop()
 
 
-# What to do to the cluster once it's made. None needs another.
-PARTS = {"outages": outages, "repairs": repairs, "powers": powers, "replacements": replacements}
+def restores(program, cluster, checks, nodes, step):
+    """Snapshots of etcd go to a site server and to a bucket. Once every
+    control-plane node is lost, a seed restores the cluster from one onto a new
+    machine in the first one's place, and the worker comes back by itself."""
+    backups, network = cluster.backups, cluster.network
+    first, *_, worker = nodes
+    lost = nodes[:len(CONTROL_PLANES)]
+    cluster.ask(first.name)
+    uids = eventually("nodes are Ready", checks.nodes, nodes)
+    backups.start(program.parent, first.keys, [n.id for n in lost])
+    name, secret = backups.OPERATOR
+    pid = worker.vm.process.pid
+    cluster.apply(json.dumps({
+        "apiVersion": "v1", "kind": "Secret", "metadata": {"name": "backup-s3", "namespace": "default"},
+        "stringData": {"accessKeyID": name, "secretAccessKey": secret}}))
+    checks.write("before the snapshot")
+    clusters = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters"
+    cluster.apply(json.dumps({
+        "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "Cluster",
+        "metadata": {"name": CLUSTER_NAME, "namespace": "default"},
+        "spec": {"role": "Hub", "version": KUBERNETES[1:].rsplit(".", 1)[0], "selfManaged": {"backup": {
+            "every": "1h",
+            "targets": [{"s3": {"endpoint": S3, "bucket": backups.BUCKET, "prefix": backups.PREFIX,
+                                "credentialsSecretRef": {"name": "backup-s3"}}},
+                        {"siteServers": {}}]}}}}))
+
+    def backed_up():
+        status = cluster.get(f"{clusters}/{CLUSTER_NAME}").get("status", {})
+        backup = status.get("backup", {})
+        assert "latest" in backup, backup
+        conditions = {c["type"]: c for c in status.get("conditions", [])}
+        assert conditions["BackedUp"]["status"] == "True", conditions["BackedUp"]
+        return backup["latest"]
+
+    operator = Operator(program, cluster, "Off")
+    try:
+        latest = eventually("a snapshot reaches both targets", backed_up, nodes)
+    except AssertionError:
+        print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
+        raise
+    finally:
+        operator.stop()
+    s3 = f"s3://{backups.BUCKET}/{backups.PREFIX}{latest['id']}.backup"
+    site = f"site:{network.boot}:{BACKUP_PORT}/{CLUSTER_NAME}/{latest['id']}.backup"
+    assert sorted(latest["locations"]) == sorted([s3, site]), latest
+    assert latest["node"] in CONTROL_PLANES, latest
+    listed = {
+        "bucket": backups.crucible("backup", "list", "--bucket", f"s3://{backups.BUCKET}/{backups.PREFIX}",
+                                   "--endpoint", S3).stdout,
+        "site server": backups.crucible("backup", "list", "--dir", backups.kept / CLUSTER_NAME).stdout,
+    }
+    for where, said in listed.items():
+        rows = [l.split() for l in said.splitlines()[1:]]
+        assert [(r[1], r[2], r[5]) for r in rows] == [(CLUSTER_NAME, latest["node"], cluster.ca_hash)], \
+            f"the {where} has {said}"
+    step("a control-plane node sent a snapshot of etcd to the bucket and to the site server")
+
+    # What's written after the snapshot is lost with the cluster.
+    checks.write("after the snapshot")
+    for n in lost:
+        n.vm.stop()  # as a power cut would
+    step("every control-plane node is lost")
+
+    seed_key = backups.work / "seed.key"
+    seed = run(backups.program, "keygen", "--private-key-out", seed_key).decode().strip()
+    another = backups.work / "another.key"
+    run(backups.program, "recovery", "keygen", "--private-key-out", another)
+    sealed = backups.work / "restore.backup"
+    opened = backups.crucible("backup", "open", "--private-key", another, "--to", seed, "--out", sealed,
+                              backups.kept / CLUSTER_NAME / f"{latest['id']}.backup", check=False)
+    assert opened.returncode != 0 and not sealed.exists(), f"another recovery key opened it: {opened.stdout}"
+    said = backups.crucible("backup", "open", "--private-key", backups.recovery_key, "--to", seed, "--out", sealed,
+                            "--endpoint", S3, s3).stdout
+    assert latest["id"] in said, said
+    step("only the recovery key opens the snapshot, which it seals to the seed")
+
+    # The seed is the site's boot server, as it was for the first machine,
+    # with no cluster to ask.
+    cluster.server.withdraw(first.id)  # its config claims the MAC the new machine has
+    cluster.server.stop()
+    cluster.server = CrucibleServer(program.parent / "crucible", program.parent, first.keys, cluster.site,
+                                    network.interface, network.boot, 80, machines=network.machines, dhcp=network.dhcp,
+                                    restore=["--restore", sealed, "--seed-key", seed_key])
+    old, ca, up = first.id, cluster.ca_hash, [first, worker]
+    first.blank()
+    first.announce()
+    found = re.search(r"a machine announced itself.* machine=(\w+) .*serial=cp1 ", cluster.server.log.read_text())
+    assert found and found[1] != old, "the new machine didn't announce itself to the seed"
+    first.id, first.restores = found[1], True
+    cluster.server.accept(first.id)
+    restored = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime())
+    first.install(first.id)
+    first.vm.wait(r"crucible-agent: kubeadm init is done", PANIC, timeout=MINUTES)
+    made = cluster.server.made(first.id)
+    eventually("the seed has the admin's certificate", lambda: [f.read_bytes() for f in made], up)
+    output = first.vm.output()
+    for line in ("got the snapshot to restore the cluster from", f"restored etcd's data, as member {first.name}",
+                 "kubeadm init is done"):
+        assert line in output, f"{first.name} never said {line!r}"
+    assert "sent the snapshot to restore from" in cluster.server.log.read_text(), "the seed never sent it"
+    cluster.use(*[f.rename(cluster.work / f.name) for f in made])
+    assert cluster.ca_hash == ca, "the restored cluster has another CA"
+    step("a new machine attested to the seed, got the snapshot, and restored etcd from it")
+
+    eventually("the API server has what was written before the snapshot",
+               lambda: checks.written("before the snapshot"), up)
+    revision = json.loads(checks.etcdctl(first.name, "endpoint", "status"))[0]["Status"]["header"]["revision"]
+    assert revision > 1_000_000_000, f"etcd's revision is {revision}: it went back"
+    assert checks.member_names(first.name) == [first.name], "etcd has other members"
+    assert checks.machine(worker.name), "the cluster's Machines aren't back"
+    step("the cluster has what it had at the snapshot, and etcd's revision jumped")
+
+    def back():
+        found = {n["metadata"]["name"]: n for n in cluster.get("/api/v1/nodes")["items"]}
+        for n in up:
+            ready = next(c for c in found[n.name]["status"]["conditions"] if c["type"] == "Ready")
+            assert ready["status"] == "True", f"{n.name}: {ready['message']}"
+            assert found[n.name]["metadata"]["uid"] == uids[n.name], f"{n.name} registered anew"
+    eventually("the worker and the new node are Ready", back, up)
+    eventually("the worker reports", lambda: checks.renewed(restored, [worker.name]), up)
+    assert worker.vm.process.pid == pid, "the worker's VM was restarted"
+    step("the worker came back by itself, without being touched")
+
+
+# What to do to the cluster once it's made. None needs another, and restores
+# leaves only one control-plane node.
+PARTS = {"outages": outages, "repairs": repairs, "powers": powers, "replacements": replacements,
+         "restores": restores}
 
 
 class Checks:
@@ -1074,6 +1297,8 @@ def main():
         make_networks()
         router = start_router(Path(tmp))
         network = cluster.network = SITES[sites[0]](cluster, image)
+        if "restores" in parts:
+            cluster.backups = Backups(cluster, image)
         cp1, *others = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
         makers = Path(tmp) / "makers"
         certify_tpm(others[0].work / "tpm", makers)  # the rest have no certificate
@@ -1090,8 +1315,9 @@ def main():
             machine = re.search(r"a machine announced itself.* machine=(\w+) .*serial=cp1 ",
                                 cluster.server.log.read_text())
             assert machine, "the boot server never heard of cp1"
-            cluster.server.accept(machine[1])
-            cp1.install(machine[1])
+            cp1.id = machine[1]
+            cluster.server.accept(cp1.id)
+            cp1.install(cp1.id)
             step("the first machine was installed")
             made = cluster.server.made(machine[1])
             cp1.vm.wait(r"crucible-agent: attested", PANIC, timeout=MINUTES)
@@ -1112,7 +1338,7 @@ def main():
             for n, certificate in zip(others, ("Verified", "Missing", "Missing")):
                 n.announce()
                 machine = checks.machine(n.name)
-                machines[n.name] = machine["metadata"]["name"]
+                machines[n.name] = n.id = machine["metadata"]["name"]
                 assert machine["status"]["certificate"] == certificate, machine["status"]
                 assert MAC[n.name] in machine["status"]["macs"], machine["status"]
                 assert not machine.get("spec", {}).get("accepted"), f"nobody accepted {n.name}"
@@ -1148,6 +1374,8 @@ def main():
             print(f"FAIL: {e}")
             describe(cluster)
             network.describe()
+            if cluster.backups:
+                cluster.backups.describe()
             print("--- crucible netboot ---", cluster.server.log.read_text()[-4000:], sep="\n")
             for n in nodes:
                 # CRI-O logs its whole configuration each time it starts.
@@ -1159,6 +1387,8 @@ def main():
                 if n.vm:
                     n.vm.stop()
             cluster.server.stop()
+            if cluster.backups:
+                cluster.backups.stop()
             network.stop()
             router.kill()
 

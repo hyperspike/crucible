@@ -138,4 +138,6 @@ jobs:
             target: node-test-cluster CLUSTER_TESTS=powers
           - name: Cluster through a router, replacements
             target: node-test-cluster CLUSTER_SITE=router CLUSTER_TESTS=replacements
+          - name: Cluster, backup and restore
+            target: node-test-cluster CLUSTER_TESTS=restores
     steps: *steps
