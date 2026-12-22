@@ -9,6 +9,17 @@ k8sServiceHost: ${CRUCIBLE_API_HOST}
 k8sServicePort: 443
 eni:
   enabled: true
+  # The CiliumENI policy lets cilium-operator create only interfaces
+  # tagged as this cluster's, and change only those (see docs/aws.md).
+  # The tag goes on at creation, so the policy can require it.
+  eniTags:
+    crucible.hyperspike.io/cluster: ${CRUCIBLE_CLUSTER_NAME}
+  # Garbage-collect only this cluster's detached interfaces. Cilium's
+  # default tags would name the cluster by an instance tag it needs
+  # ec2:DescribeTags to read, and fall back to "default", shared by every
+  # cluster.
+  gcTags:
+    crucible.hyperspike.io/cluster: ${CRUCIBLE_CLUSTER_NAME}
 ipam:
   mode: eni
 routingMode: native

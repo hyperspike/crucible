@@ -13,28 +13,50 @@ const ec2CreateTags = "ec2:CreateTags"
 // builtinPolicy renders one of the built-in policies for an Identity of
 // cluster in region. It's written as an inline policy named
 // "crucible-<policy>", and kept current like any other part of the role.
-func (p *Provider) builtinPolicy(name v1alpha1.AWSBuiltinPolicy, cluster, region string) (string, error) {
+// vpcID is the cluster's VPC, which only CiliumENI needs.
+func (p *Provider) builtinPolicy(name v1alpha1.AWSBuiltinPolicy, cluster, region, vpcID string) (string, error) {
 	switch name {
 	case v1alpha1.AWSPolicyKarpenter:
 		return p.karpenterControllerPolicy(cluster, region), nil
 	case v1alpha1.AWSPolicyCiliumENI:
-		return p.ciliumENIPolicy(region), nil
+		if vpcID == "" {
+			return "", fmt.Errorf("the %s policy is scoped to cluster %s's VPC, which isn't known yet", name, cluster)
+		}
+		return p.ciliumENIPolicy(cluster, region, vpcID), nil
 	}
 	return "", fmt.Errorf("unknown built-in policy %q", name)
 }
 
-// ciliumENIPolicy is cilium-operator's policy in ENI IPAM mode, following
-// the privileges Cilium's ENI documentation lists. EC2's describe calls
-// can't be scoped to resources; the rest are limited to the region's
-// network interfaces, instances, subnets and security groups.
+// ciliumENIPolicy is cilium-operator's policy in ENI IPAM mode, for the
+// calls Cilium's ENI allocator makes, scoped to one cluster:
 //
-// It isn't scoped to the cluster's instances: Cilium creates the
-// interfaces before it can tag them, and doesn't tag instances, so there
-// is no condition that holds for exactly the cluster's resources.
-func (p *Provider) ciliumENIPolicy(region string) string {
+//   - It may create network interfaces only tagged TagCluster=<cluster>,
+//     which Cilium adds when it creates them (eni.eniTags in
+//     config/addons/aws/cilium.values.yaml), in the cluster's VPC's
+//     subnets and security groups.
+//   - It may attach, detach, modify, delete and assign addresses on
+//     interfaces tagged so: the ones Cilium made for the cluster.
+//   - It may attach and detach interfaces only on the cluster's
+//     instances: those EKS's managed node groups tag
+//     eks:cluster-name=<cluster>, and those tagged
+//     kubernetes.io/cluster/<cluster>=owned, as Karpenter must tag the
+//     instances it launches (see karpenterControllerPolicy).
+//   - It may assign and unassign addresses on any interface in the
+//     cluster's VPC. Cilium also gives pods addresses on each node's
+//     primary interface, which EC2 makes with the instance and which
+//     neither a managed node group nor crucible tags, so a condition can't
+//     tell the cluster's primary interfaces from other interfaces in the
+//     VPC.
+//
+// EC2's describe calls can't be scoped to resources at all.
+func (p *Provider) ciliumENIPolicy(cluster, region, vpcID string) string {
 	ec2ARN := func(res string) string {
 		return fmt.Sprintf("arn:%s:ec2:%s:%s:%s", p.partition, region, p.account, res)
 	}
+	eni := ec2ARN("network-interface/*")
+	inVPC := map[string]any{stringEquals: map[string]any{"ec2:Vpc": ec2ARN("vpc/" + vpcID)}}
+	addresses := []string{"ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses"}
+	onInstances := []string{"ec2:AttachNetworkInterface", "ec2:DetachNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute"}
 	return policy(
 		statement{
 			Sid:    "CiliumDescribe",
@@ -46,15 +68,65 @@ func (p *Provider) ciliumENIPolicy(region string) string {
 			Resource: "*",
 		},
 		statement{
-			Sid:    "CiliumManageInterfaces",
-			Effect: allow,
-			Action: []string{
-				"ec2:CreateNetworkInterface", "ec2:AttachNetworkInterface", "ec2:DetachNetworkInterface",
-				"ec2:DeleteNetworkInterface", "ec2:ModifyNetworkInterfaceAttribute",
-				"ec2:AssignPrivateIpAddresses", "ec2:UnassignPrivateIpAddresses", ec2CreateTags,
+			Sid:      "CiliumCreateInterfaces",
+			Effect:   allow,
+			Action:   "ec2:CreateNetworkInterface",
+			Resource: eni,
+			Condition: map[string]any{
+				stringEquals: map[string]any{"aws:RequestTag/" + v1alpha1.TagCluster: cluster},
 			},
-			Resource: []string{
-				ec2ARN("network-interface/*"), ec2ARN("instance/*"), ec2ARN("subnet/*"), ec2ARN("security-group/*"),
+		},
+		statement{
+			Sid:      "CiliumTagNewInterfaces",
+			Effect:   allow,
+			Action:   ec2CreateTags,
+			Resource: eni,
+			Condition: map[string]any{
+				stringEquals: map[string]any{
+					"ec2:CreateAction":                      "CreateNetworkInterface",
+					"aws:RequestTag/" + v1alpha1.TagCluster: cluster,
+				},
+			},
+		},
+		statement{
+			Sid:       "CiliumSubnetsAndSecurityGroups",
+			Effect:    allow,
+			Action:    "ec2:CreateNetworkInterface",
+			Resource:  []string{ec2ARN("subnet/*"), ec2ARN("security-group/*")},
+			Condition: inVPC,
+		},
+		statement{
+			Sid:      "CiliumOwnInterfaces",
+			Effect:   allow,
+			Action:   append(append([]string{"ec2:DeleteNetworkInterface"}, onInstances...), addresses...),
+			Resource: eni,
+			Condition: map[string]any{
+				stringEquals: map[string]any{"aws:ResourceTag/" + v1alpha1.TagCluster: cluster},
+			},
+		},
+		statement{
+			Sid:       "CiliumPrimaryInterfaceAddresses",
+			Effect:    allow,
+			Action:    addresses,
+			Resource:  eni,
+			Condition: inVPC,
+		},
+		statement{
+			Sid:      "CiliumNodeGroupInstances",
+			Effect:   allow,
+			Action:   onInstances,
+			Resource: ec2ARN("instance/*"),
+			Condition: map[string]any{
+				stringEquals: map[string]any{"aws:ResourceTag/eks:cluster-name": cluster},
+			},
+		},
+		statement{
+			Sid:      "CiliumKarpenterInstances",
+			Effect:   allow,
+			Action:   onInstances,
+			Resource: ec2ARN("instance/*"),
+			Condition: map[string]any{
+				stringEquals: map[string]any{"aws:ResourceTag/kubernetes.io/cluster/" + cluster: tagOwned},
 			},
 		},
 	).String()

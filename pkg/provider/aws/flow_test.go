@@ -264,6 +264,7 @@ func TestNetworkMigratesToZonalNAT(t *testing.T) {
 
 const (
 	testNamespace = "crucible-system"
+	testCluster   = "prod"
 	karpenter     = "karpenter"
 )
 
@@ -271,7 +272,7 @@ func identity() *v1alpha1.Identity {
 	return &v1alpha1.Identity{
 		Name: karpenter, Namespace: testNamespace,
 		Spec: v1alpha1.IdentitySpec{
-			ClusterRef:     v1alpha1.LocalReference{Name: "prod"},
+			ClusterRef:     v1alpha1.LocalReference{Name: testCluster},
 			ServiceAccount: v1alpha1.ServiceAccountReference{Namespace: "kube-system", Name: karpenter},
 			AWS: &v1alpha1.AWSIdentity{
 				PolicyARNs:      []string{"arn:aws:iam::111111111111:policy/extra"},

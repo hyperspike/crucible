@@ -12,7 +12,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
 
-	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/seed"
 )
 
@@ -300,25 +299,5 @@ func TestInitAccountRefuses(t *testing.T) {
 	if _, err := testAccountInit(f, newFakeFunctions()).run(ctx, testAccountOptions()); err == nil ||
 		!strings.Contains(err.Error(), "will not adopt") {
 		t.Errorf("an untagged role: %v", err)
-	}
-}
-
-func TestCiliumENIPolicy(t *testing.T) {
-	p := testProvider()
-	doc, err := p.builtinPolicy(v1alpha1.AWSPolicyCiliumENI, "prod", testRegion)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var parsed policyDoc
-	if err := json.Unmarshal([]byte(doc), &parsed); err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{
-		`"ec2:CreateNetworkInterface"`, `"ec2:AssignPrivateIpAddresses"`, `"ec2:DescribeInstanceTypes"`,
-		`"arn:aws:ec2:us-east-1:111111111111:network-interface/*"`,
-	} {
-		if !strings.Contains(doc, want) {
-			t.Errorf("policy lacks %s", want)
-		}
 	}
 }

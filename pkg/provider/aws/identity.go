@@ -3,6 +3,7 @@ package aws
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -43,7 +44,7 @@ func (c *identities) Observe(ctx context.Context, id *v1alpha1.Identity) (provid
 		return provider.Observation{}, nil
 	}
 	obs := provider.Observation{Exists: true}
-	want, err := c.role(id, region)
+	want, err := c.role(ctx, r, id, region)
 	if err != nil {
 		return obs, err
 	}
@@ -81,7 +82,7 @@ func (c *identities) Update(ctx context.Context, id *v1alpha1.Identity) error {
 
 func (c *identities) ensure(ctx context.Context, id *v1alpha1.Identity) error {
 	r, region := c.p.in(id)
-	want, err := c.role(id, region)
+	want, err := c.role(ctx, r, id, region)
 	if err != nil {
 		return err
 	}
@@ -170,7 +171,7 @@ func (c *identities) load(ctx context.Context, r *regional, id *v1alpha1.Identit
 }
 
 // role is the IAM role the Identity should have.
-func (c *identities) role(id *v1alpha1.Identity, region string) (roleSpec, error) {
+func (c *identities) role(ctx context.Context, r *regional, id *v1alpha1.Identity, region string) (roleSpec, error) {
 	cluster := id.Spec.ClusterRef.Name
 	spec := roleSpec{
 		name: identityRoleName(cluster, id.Name),
@@ -185,8 +186,15 @@ func (c *identities) role(id *v1alpha1.Identity, region string) (roleSpec, error
 		if a.InlinePolicy != "" {
 			spec.inline[inlinePolicyName] = a.InlinePolicy
 		}
+		var vpcID string
+		if slices.Contains(a.BuiltinPolicies, v1alpha1.AWSPolicyCiliumENI) {
+			var err error
+			if vpcID, err = clusterVPC(ctx, r, cluster); err != nil {
+				return spec, err
+			}
+		}
 		for _, b := range a.BuiltinPolicies {
-			doc, err := c.p.builtinPolicy(b, cluster, region)
+			doc, err := c.p.builtinPolicy(b, cluster, region, vpcID)
 			if err != nil {
 				return spec, err
 			}
@@ -206,4 +214,17 @@ func (p *Provider) podIdentityTrust() string {
 		Action:    []string{"sts:AssumeRole", "sts:TagSession"},
 		Condition: map[string]any{stringEquals: map[string]any{"aws:SourceAccount": p.account}},
 	}).String()
+}
+
+// clusterVPC is the VPC of the EKS cluster called name, which must be
+// crucible's.
+func clusterVPC(ctx context.Context, r *regional, name string) (string, error) {
+	ekc, err := clusterFor(ctx, r, name)
+	if err != nil {
+		return "", err
+	}
+	if ekc == nil || ekc.ResourcesVpcConfig == nil || aws.ToString(ekc.ResourcesVpcConfig.VpcId) == "" {
+		return "", fmt.Errorf("EKS cluster %s doesn't exist yet, and the CiliumENI policy is scoped to its VPC", name)
+	}
+	return aws.ToString(ekc.ResourcesVpcConfig.VpcId), nil
 }
