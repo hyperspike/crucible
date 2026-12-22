@@ -247,6 +247,9 @@ func runSeed(ctx context.Context, args []string) error {
 	droplet := fs.Bool("droplet", false,
 		"run as a DigitalOcean seed Droplet: read the token and payload from the Droplet's user data, "+
 			"and tag the Droplet with the outcome")
+	keepAccess := fs.Bool("keep-access", false,
+		"keep the seed's own access to the cluster's API server after the install; "+
+			"by default the seed removes it where the cloud lets it (EKS), and takes it back when it next needs it")
 	_ = fs.Parse(args)
 
 	token, err := readToken(*tokenFile)
@@ -274,11 +277,12 @@ func runSeed(ctx context.Context, args []string) error {
 		return err
 	}
 	opts := seed.Options{
-		Timeout:      *timeout,
-		Log:          log,
-		Installer:    &seed.KubeInstaller{Operator: op, Agents: agents, Addons: addons, Wait: *wait},
-		ClusterToken: token,
-		SeedKey:      key,
+		Timeout:       *timeout,
+		Log:           log,
+		Installer:     &seed.KubeInstaller{Operator: op, Agents: agents, Addons: addons, Wait: *wait},
+		ClusterToken:  token,
+		SeedKey:       key,
+		ReleaseAccess: !*keepAccess,
 	}
 	if *droplet {
 		return (&digitalocean.SeedDroplet{}).Run(ctx, opts)

@@ -96,6 +96,25 @@ how the seed installs crucible-operator. `Kubeconfig` hands the seed a
 15-minute EKS token for its own identity; nothing long-lived is written
 down.
 
+### The seed's access to the cluster
+
+A seed doesn't keep its access entry. Once it has installed everything and
+the cluster's own crucible-operator and argocd-agent are running, it
+deletes the access entry of its own role, and only that one: the nodes',
+Karpenter's, and any you add yourself stay. From then on the seed's role
+has no access to the cluster's API server. When the seed runs again (a hub
+renewing the agent's certificate, or a Seed launched again), it creates
+the entry anew, with `AmazonEKSClusterAdminPolicy` for the whole cluster,
+does what it came to, and deletes it again. If a run fails, the entry
+stays, for the next run.
+
+This takes away standing access, not the power to get it back: the seed's
+role can still create access entries (it holds `eks:*` in its account, to
+create clusters), so anyone who can act as that role can give it access
+again, and AWS CloudTrail records it when they do. `crucible bootstrap`
+doesn't do this, so whoever bootstraps a hub keeps their access; neither
+does `crucible seed --keep-access`.
+
 ## The seed function
 
 On AWS a hub bootstraps a workload cluster by invoking a Lambda function
@@ -123,7 +142,9 @@ It creates, or brings in line:
   and EKS, IAM roles named `crucible-*` (and passing them), SQS queues and
   EventBridge rules named `crucible-*`, and the EKS service-linked roles.
   EKS gives this role an admin access entry on each cluster it creates,
-  which is how the seed installs crucible-operator;
+  which is how the seed installs crucible-operator, and the seed deletes
+  it once it has handed over (see
+  [The seed's access to the cluster](#the-seeds-access-to-the-cluster));
 - the function `crucible-seed` from the image, with a **timeout of 900
   seconds** (the maximum), **reserved concurrency of 1**, so that a second
   invocation (one the hub makes after it restarts, say) is throttled until
@@ -328,4 +349,3 @@ With `deletionPolicy: Delete`, resources are deleted in the order AWS needs:
   supported.
 - Scoping the `CiliumENI` policy to the cluster's own instances: Cilium
   doesn't tag what it makes in a way a condition could match.
-- Removing the seed's admin access entry after handover.

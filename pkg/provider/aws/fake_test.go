@@ -224,6 +224,9 @@ type fakeEKS struct {
 	clusters map[string]*ekstypes.Cluster
 	assocs   map[string]*ekstypes.PodIdentityAssociation
 	nextID   int
+	// entries are access entries by cluster and principal, each with the
+	// access policies associated with it.
+	entries map[string][]string
 }
 
 func (f *fakeEKS) ListPodIdentityAssociations(_ context.Context, in *eks.ListPodIdentityAssociationsInput, _ ...func(*eks.Options)) (*eks.ListPodIdentityAssociationsOutput, error) {

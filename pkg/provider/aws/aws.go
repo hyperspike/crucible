@@ -77,6 +77,8 @@ type Provider struct {
 	region    string
 	account   string
 	partition string
+	// caller is the ARN of the credentials' identity.
+	caller string
 
 	iam iamAPI
 
@@ -128,6 +130,7 @@ func New(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provider.Creden
 		region:    pc.Spec.Region,
 		account:   pc.Spec.AWS.AccountID,
 		partition: partitionOf(aws.ToString(id.Arn)),
+		caller:    aws.ToString(id.Arn),
 		iam:       iam.NewFromConfig(cfg),
 	}
 	p.newRegional = p.sdkRegional

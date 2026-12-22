@@ -49,7 +49,13 @@ type Options struct {
 	Git *GitAccess
 	// RenewAgent runs the seed in renewal mode: see Payload.RenewAgent.
 	RenewAgent bool
-	Log        logr.Logger
+	// ReleaseAccess has the seed give up its access to the cluster's API
+	// server once it has installed (or renewed) what it came to, on a
+	// provider that supports it (ClusterAccess), and take it back the
+	// next time it needs it. The seed entrypoints set it; the bootstrap
+	// of a hub doesn't, so whoever ran it keeps their access.
+	ReleaseAccess bool
+	Log           logr.Logger
 }
 
 // Result is what Run made.
@@ -112,20 +118,25 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 		}
 	}
 
-	kubeconfig, err := prov.Kubeconfig(ctx, plan.Cluster)
-	if err != nil {
-		return nil, fmt.Errorf("kubeconfig for Cluster %s: %w", name, err)
-	}
-	res := &Result{Plan: plan, Kubeconfig: kubeconfig}
 	if opts.Installer == nil {
+		kubeconfig, err := prov.Kubeconfig(ctx, plan.Cluster)
+		if err != nil {
+			return nil, fmt.Errorf("kubeconfig for Cluster %s: %w", name, err)
+		}
 		opts.Log.Info("skipping install: no installer")
-		return res, nil
+		return &Result{Plan: plan, Kubeconfig: kubeconfig}, nil
 	}
-	opts.Log.Info("installing crucible-operator and handing over", "cluster", name)
-	if err := opts.Installer.Install(ctx, kubeconfig, plan); err != nil {
-		return res, fmt.Errorf("install on Cluster %s: %w", name, err)
+	kubeconfig, err := withAccess(ctx, prov, plan.Cluster, opts, func(kubeconfig []byte) error {
+		opts.Log.Info("installing crucible-operator and handing over", "cluster", name)
+		if err := opts.Installer.Install(ctx, kubeconfig, plan); err != nil {
+			return fmt.Errorf("install on Cluster %s: %w", name, err)
+		}
+		return nil
+	})
+	if kubeconfig == nil {
+		return nil, err
 	}
-	return res, nil
+	return &Result{Plan: plan, Kubeconfig: kubeconfig}, err
 }
 
 // AgentRenewer is an Installer that can also renew a workload's
@@ -161,13 +172,15 @@ func renewAgent(ctx context.Context, plan *Plan, opts Options) (*Result, error) 
 	if obs.ExternalID != "" {
 		plan.Cluster.Status.ExternalID = obs.ExternalID
 	}
-	kubeconfig, err := prov.Kubeconfig(ctx, plan.Cluster)
+	kubeconfig, err := withAccess(ctx, prov, plan.Cluster, opts, func(kubeconfig []byte) error {
+		opts.Log.Info("renewing argocd-agent's credentials", "cluster", name)
+		if err := renewer.RenewAgent(ctx, kubeconfig, plan); err != nil {
+			return fmt.Errorf("renew agent on Cluster %s: %w", name, err)
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, fmt.Errorf("kubeconfig for Cluster %s: %w", name, err)
-	}
-	opts.Log.Info("renewing argocd-agent's credentials", "cluster", name)
-	if err := renewer.RenewAgent(ctx, kubeconfig, plan); err != nil {
-		return nil, fmt.Errorf("renew agent on Cluster %s: %w", name, err)
+		return nil, err
 	}
 	return &Result{Plan: plan, Kubeconfig: kubeconfig}, nil
 }
