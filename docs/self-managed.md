@@ -1221,15 +1221,24 @@ a [restore](#restoring).
 
 ### How it's tested
 
-- **VM tests** build two releases of the image, the second with a newer
-  Kubernetes patch. The cluster of three control-plane nodes and a worker
-  rolls forward to it with kexec while a workload writes to it, and the
-  test checks that no write is lost and that each node runs the new release
-  from slot B. It rolls back by setting the old release.
-- A third release has a kernel that never brings kubelet up. The first node
-  falls back to its old slot, the rollout stops with `NodeFailed`, and no
-  other node changes.
-- A node installed with one slot upgrades by reinstalling, and keeps `/var`.
+- **A VM test** (`make node-test-upgrade`, `upgrades` in
+  `node/test/cluster.py`) builds three releases: the first with Kubernetes
+  1.37.3, the image's own with 1.37.4, and one whose kubelet exits at once
+  (`TEST_BROKEN_KUBELET`, for this test only). A cluster of three
+  control-plane nodes and a worker is made on the first. Then it checks:
+  - it rolls forward to the second with kexec, one node at a time, while
+    the cluster takes a write every second through whichever API server
+    answers;
+  - every node runs the second release from slot B, and ran kubeadm from
+    it;
+  - the bad release stops the rollout with `NodeFailed` at the first node,
+    and no other node changes;
+  - setting the second release again brings that node back.
+- The bad release's node doesn't fall back to its old slot by itself: its
+  kernel runs, and only kubelet fails, so nothing reboots it. It waits for a
+  person, as above.
+- Not tested yet: a node with one slot upgrading by reinstalling, and a
+  bad kernel that falls back through `BootOrder`.
 - **envtest** runs the operator's ordering, the skew check, the deadline and
   the conditions against agents that a test plays.
 

@@ -210,6 +210,26 @@ node-test-cluster: node-image node-addons ## Make a Kubernetes cluster of four b
 	cat config/crd/bases/*.yaml >"$(NODE_IMAGE)/crds.yaml"
 	$(NODE_TOOLS) python3 /node/test/cluster.py /image /keys $(CLUSTER_SITE) $(CLUSTER_TESTS)
 
+# The release node-test-upgrade starts from: the patch of Kubernetes before
+# the image's own, so the upgrade runs kubeadm.
+UPGRADE_FROM = --build-arg KUBERNETES_VERSION=1.37.3 \
+	--build-arg KUBELET_SHA256=2e70bce3577027e4c841a960cf357f6225995deb7e00a3b1a411723a820f36ae \
+	--build-arg KUBEADM_SHA256=7c3088f320de24b5bbf14998b2e4c6f04bf723e6346d923c843a671c3eae8e44
+
+.PHONY: node-test-upgrade
+node-test-upgrade: node-tools node-addons ## Make a cluster of four node VMs on Kubernetes 1.37.3, upgrade it to the image's release with kexec, stop at a bad release and go back (slow without KVM).
+	mkdir -p "$(NODE_IMAGE)" "$(NODE_KEYS)"
+	rm -rf "$(NODE_IMAGE)/next" "$(NODE_IMAGE)/broken"
+	$(NODE_BUILD) --target image $(UPGRADE_FROM) --build-arg RELEASE_VERSION=from -o type=local,dest="$(NODE_IMAGE)" node
+	$(NODE_BUILD) --target image --build-arg RELEASE_VERSION=next -o type=local,dest="$(NODE_IMAGE)/next" node
+	$(NODE_BUILD) --target image --build-arg RELEASE_VERSION=broken --build-arg TEST_BROKEN_KUBELET=1 \
+		-o type=local,dest="$(NODE_IMAGE)/broken" node
+	for release in . next broken; do $(NODE_TOOLS) sh /node/image/sign.sh /image/$$release /keys; done
+	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
+	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/manager" ./cmd
+	cat config/crd/bases/*.yaml >"$(NODE_IMAGE)/crds.yaml"
+	$(NODE_TOOLS) env CLUSTER_KUBERNETES=v1.37.3 python3 /node/test/cluster.py /image /keys $(CLUSTER_SITE) upgrades
+
 ##@ Build
 
 .PHONY: build

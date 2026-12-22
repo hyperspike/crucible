@@ -153,4 +153,6 @@ jobs:
             target: node-test-cluster CLUSTER_TESTS=renewals
           - name: Cluster, backup and restore
             target: node-test-cluster CLUSTER_TESTS=restores
+          - name: Cluster, upgrades
+            target: node-test-upgrade
     steps: *steps

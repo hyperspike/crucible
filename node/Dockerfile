@@ -151,9 +151,17 @@ COPY --from=glibc /usr/lib64/ld-linux-x86-64.so.2 root/usr/lib64/
 COPY --from=glibc /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/libpthread.so.0 \
     /usr/lib/x86_64-linux-gnu/libresolv.so.2 root/usr/lib/x86_64-linux-gnu/
 COPY --from=binaries /out/ root/usr/bin/
+# The release's version is in its root, so two releases never have the same
+# root, and so the same partitions' UUIDs. TEST_BROKEN_KUBELET is only for
+# node/test/cluster.py's bad release: its kubelet is cp, which exits at once
+# whatever kubelet is given. Nothing else may set it.
+ARG RELEASE_VERSION=dev TEST_BROKEN_KUBELET=
 # The hash tree has no superblock and no salt; crates/init/src/verity.rs
 # says why. Times and UUID are fixed, so the same files make the same hash.
 RUN set -eu; \
+    case "$RELEASE_VERSION" in *[!A-Za-z0-9._+-]*|"") echo "bad RELEASE_VERSION"; exit 1;; esac; \
+    install -D -m 0644 /dev/null root/usr/lib/crucible/release; echo "$RELEASE_VERSION" > root/usr/lib/crucible/release; \
+    if [ -n "$TEST_BROKEN_KUBELET" ]; then cp root/usr/bin/cp root/usr/bin/kubelet; fi; \
     cd root; \
     mkdir -p dev proc sys run tmp var usr/lib/modules usr/libexec/kubernetes/kubelet-plugins/volume/exec; \
     ln -s usr/bin bin; ln -s usr/bin sbin; ln -s bin usr/sbin; ln -s usr/lib lib; ln -s usr/lib64 lib64; \
