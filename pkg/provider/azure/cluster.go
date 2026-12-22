@@ -45,6 +45,10 @@ const (
 // none: spec.version is the only thing that changes Kubernetes. Node
 // images are patched by AKS (NodeImage channel), which never changes the
 // Kubernetes version.
+//
+// With spec.azure.nodeAutoProvisioning, AKS's Node Auto Provisioning
+// (Karpenter, run by AKS) makes the cluster's workload nodes. Its nodes
+// follow the control plane's version, as NodePools do.
 type clusters struct{ p *Provider }
 
 type clusterState struct {
@@ -131,6 +135,9 @@ func (c *clusters) drift(cl *v1alpha1.Cluster, st *clusterState) []string {
 	}
 	if !workloadIdentityOn(st.mc) {
 		d = append(d, "OIDC issuer or workload identity off")
+	}
+	if !napMatches(st.mc, cl) {
+		d = append(d, "node auto-provisioning")
 	}
 	if bootstrapRemovable(st.mc, cl) {
 		d = append(d, "bootstrap agent pool not removed yet")
@@ -219,6 +226,17 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 		}
 		return nil
 	}
+	if !napMatches(mc, cl) {
+		props.NodeProvisioningProfile = napProfile(cl)
+		if err := c.p.aks.PutCluster(ctx, rg, cl.Name, *mc); err != nil {
+			if cl.Spec.Azure.NodeAutoProvisioningOf() == nil {
+				// AKS refuses while Karpenter's nodes remain.
+				return fmt.Errorf("turn off node auto-provisioning on AKS cluster %s (set every Karpenter NodePool's limits.cpu to 0 and remove its nodes first): %w", cl.Name, err)
+			}
+			return fmt.Errorf("node auto-provisioning on AKS cluster %s: %w", cl.Name, err)
+		}
+		return nil
+	}
 	if bootstrapRemovable(mc, cl) {
 		if err := c.p.aks.DeleteAgentPool(ctx, rg, cl.Name, bootstrapPool); err != nil && !isNotFound(err) {
 			return fmt.Errorf("delete bootstrap agent pool of AKS cluster %s: %w", cl.Name, err)
@@ -262,8 +280,9 @@ func (c *clusters) create(ctx context.Context, cl *v1alpha1.Cluster, region, cpI
 			AADProfile: &armcontainerservice.ManagedClusterAADProfile{
 				Managed: new(true), EnableAzureRBAC: new(true), TenantID: new(c.p.tenant),
 			},
-			OidcIssuerProfile: &armcontainerservice.ManagedClusterOIDCIssuerProfile{Enabled: new(true)},
-			SecurityProfile:   withWorkloadIdentity(nil),
+			OidcIssuerProfile:       &armcontainerservice.ManagedClusterOIDCIssuerProfile{Enabled: new(true)},
+			SecurityProfile:         withWorkloadIdentity(nil),
+			NodeProvisioningProfile: napProfile(cl),
 			AutoUpgradeProfile: &armcontainerservice.ManagedClusterAutoUpgradeProfile{
 				UpgradeChannel:       new(armcontainerservice.UpgradeChannelNone),
 				NodeOSUpgradeChannel: new(armcontainerservice.NodeOSUpgradeChannelNodeImage),
@@ -396,6 +415,42 @@ func bootstrapRemovable(mc *armcontainerservice.ManagedCluster, cl *v1alpha1.Clu
 		}
 	}
 	return boot && other
+}
+
+// napProfile is the node provisioning profile the spec wants: Auto, with
+// AKS's default Karpenter NodePools or none, or Manual, which is AKS's
+// default and means no Node Auto Provisioning.
+func napProfile(cl *v1alpha1.Cluster) *armcontainerservice.ManagedClusterNodeProvisioningProfile {
+	nap := cl.Spec.Azure.NodeAutoProvisioningOf()
+	if nap == nil {
+		return &armcontainerservice.ManagedClusterNodeProvisioningProfile{Mode: new(armcontainerservice.NodeProvisioningModeManual)}
+	}
+	return &armcontainerservice.ManagedClusterNodeProvisioningProfile{
+		Mode:             new(armcontainerservice.NodeProvisioningModeAuto),
+		DefaultNodePools: new(armcontainerservice.NodeProvisioningDefaultNodePools(nap.DefaultPools())),
+	}
+}
+
+// napMatches reports whether the cluster's Node Auto Provisioning is the
+// spec's. AKS leaves the profile out, or the default pools out, when they
+// are its defaults: Manual, and Auto.
+func napMatches(mc *armcontainerservice.ManagedCluster, cl *v1alpha1.Cluster) bool {
+	mode := armcontainerservice.NodeProvisioningModeManual
+	pools := armcontainerservice.NodeProvisioningDefaultNodePoolsAuto
+	if np := mc.Properties.NodeProvisioningProfile; np != nil {
+		if np.Mode != nil {
+			mode = *np.Mode
+		}
+		if np.DefaultNodePools != nil {
+			pools = *np.DefaultNodePools
+		}
+	}
+	nap := cl.Spec.Azure.NodeAutoProvisioningOf()
+	if nap == nil {
+		return mode == armcontainerservice.NodeProvisioningModeManual
+	}
+	return mode == armcontainerservice.NodeProvisioningModeAuto &&
+		pools == armcontainerservice.NodeProvisioningDefaultNodePools(nap.DefaultPools())
 }
 
 // rangesMatch reports whether the cluster's pod and Service ranges are the

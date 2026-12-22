@@ -90,6 +90,9 @@ type fakeAzure struct {
 	// hold keeps AKS operations in progress until it's cleared.
 	hold     bool
 	aksCalls int
+	// napNodes is how many nodes Node Auto Provisioning runs in each
+	// cluster; AKS won't turn it off while there are any.
+	napNodes map[string]int
 
 	identities map[string]*armmsi.Identity
 	fics       map[string]*armmsi.FederatedIdentityCredential
@@ -112,6 +115,7 @@ func newFakeAzure() *fakeAzure {
 		vnets:  map[string]*armnetwork.VirtualNetwork{}, nats: map[string]*armnetwork.NatGateway{},
 		ips:      map[string]*armnetwork.PublicIPAddress{},
 		clusters: map[string]*armcontainerservice.ManagedCluster{}, pools: map[string]map[string]*armcontainerservice.AgentPool{},
+		napNodes:   map[string]int{},
 		identities: map[string]*armmsi.Identity{}, fics: map[string]*armmsi.FederatedIdentityCredential{},
 		fresh: map[string]bool{}, assignments: map[string]*armauthorization.RoleAssignment{},
 		roleNames: map[string]string{
@@ -506,6 +510,9 @@ func (f *fakeAzure) createCluster(name string, mc *armcontainerservice.ManagedCl
 			}
 		}
 	}
+	if err := checkNAP(props); err != nil {
+		return err
+	}
 	f.created = clone(mc)
 	f.created.Properties = clone(props)
 	stored := clone(mc)
@@ -579,8 +586,34 @@ func (f *fakeAzure) updateCluster(name string, cur, mc *armcontainerservice.Mana
 			Enabled: new(true), IssuerURL: new("https://" + testRegion + ".oic.prod-aks.azure.com/" + testTenant + "/" + name + "/"),
 		}
 	}
+	if err := checkNAP(props); err != nil {
+		return err
+	}
+	if napAuto(cur.Properties) && !napAuto(props) && f.napNodes[name] > 0 {
+		return apiErr(400, "NodeAutoProvisioningNodesExist")
+	}
+	cur.Properties.NodeProvisioningProfile = props.NodeProvisioningProfile
 	cur.Properties.SecurityProfile = props.SecurityProfile
 	cur.Properties.ProvisioningState = new(state)
+	return nil
+}
+
+func napAuto(props *armcontainerservice.ManagedClusterProperties) bool {
+	np := props.NodeProvisioningProfile
+	return np != nil && deref(np.Mode) == armcontainerservice.NodeProvisioningModeAuto
+}
+
+// checkNAP refuses Node Auto Provisioning without Azure CNI Overlay and
+// Cilium, as AKS does.
+func checkNAP(props *armcontainerservice.ManagedClusterProperties) error {
+	if !napAuto(props) {
+		return nil
+	}
+	n := props.NetworkProfile
+	if n == nil || deref(n.NetworkPluginMode) != armcontainerservice.NetworkPluginModeOverlay ||
+		deref(n.NetworkDataplane) != armcontainerservice.NetworkDataplaneCilium {
+		return apiErr(400, "NodeAutoProvisioningNeedsOverlayAndCilium")
+	}
 	return nil
 }
 

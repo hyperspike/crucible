@@ -50,6 +50,10 @@ spec:
   hub:
     principal: agent.hub.example.com:8443
     mode: Autonomous
+  # Node Auto Provisioning: AKS runs Karpenter for the workload nodes, and
+  # makes its default NodePools.
+  azure:
+    nodeAutoProvisioning: {}
 ---
 # Agent pool names are at most 12 lowercase letters and digits.
 apiVersion: crucible.hyperspike.io/v1alpha1
