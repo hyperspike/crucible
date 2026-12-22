@@ -265,7 +265,16 @@ func (f *fakeDO) CreateCluster(_ context.Context, req *godo.KubernetesClusterCre
 		return nil, apiErr(http.StatusUnprocessableEntity, "no such version")
 	}
 	f.created = req
+	// DOKS picks its default ranges when the request has none.
+	pods, svcs := req.ClusterSubnet, req.ServiceSubnet
+	if pods == "" {
+		pods = "10.244.0.0/16"
+	}
+	if svcs == "" {
+		svcs = "10.245.0.0/16"
+	}
 	kc := &godo.KubernetesCluster{
+		ClusterSubnet: pods, ServiceSubnet: svcs,
 		ID: f.id("k8s"), Name: req.Name, RegionSlug: req.RegionSlug, VersionSlug: req.VersionSlug,
 		Tags: append(slices.Clone(req.Tags), "k8s"), VPCUUID: req.VPCUUID, HA: req.HA != nil && *req.HA,
 		AutoUpgrade: req.AutoUpgrade, SurgeUpgrade: req.SurgeUpgrade, IsolatedWorkers: req.IsolatedWorkers,

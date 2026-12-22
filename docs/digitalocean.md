@@ -25,8 +25,25 @@ and DOKS node pools for system nodes. Three things shape it:
 | `NodePool` | A DOKS node pool, autoscaled by DOKS between `minSize` and `maxSize`. |
 | `Identity` | Nothing: an Identity is reported as unsupported (reason `UnsupportedKind`). |
 
-Pods and Services get DOKS's own ranges, which are outside the VPC. A VPC is
-regional, so a Network's `zones` has no effect.
+Pods and Services get their addresses from ranges outside the VPC. Unset,
+DOKS picks them (`10.244.0.0/16` for pods and `10.245.0.0/16` for Services,
+at the time of writing); a Cluster's `spec.digitalOcean` picks them instead,
+so they can't collide with other networks the cluster's pods reach, such as
+another cluster's:
+
+```yaml
+spec:
+  digitalOcean:
+    podCIDR: 10.112.0.0/16
+    serviceCIDR: 10.113.0.0/16
+```
+
+crucible refuses to create a cluster whose ranges overlap each other or the
+Network's `cidr`, and says which; DOKS checks the rest, such as their sizes.
+The cluster's `status.serviceCIDR` is the Service range it has, whoever
+picked it. DOKS sets both when it creates the cluster, and can't change them.
+
+A VPC is regional, so a Network's `zones` has no effect.
 
 The API server is public: DOKS has no private endpoint, so a Cluster's
 `endpointAccess` must be `Public`. Any other value is reported as
@@ -71,6 +88,9 @@ condition instead:
 - a Network's `cidr`. Create a new Network.
 - a Cluster's `networkRef`, or isolated workers turned off behind crucible's
   back. Create a new Cluster.
+- a Cluster's `spec.digitalOcean.podCIDR` or `serviceCIDR`, once the cluster
+  exists. Set them back, or create a new Cluster. Setting one that was unset
+  to the range DOKS picked is not a change.
 - a Cluster's `version` backwards. DOKS never downgrades. Upgrading by more
   than one minor version works, a minor version per reconcile, because DOKS
   offers one at a time.
@@ -243,7 +263,6 @@ With `deletionPolicy: Delete`:
 
 ## Not yet
 
-- Pod and Service ranges of your choosing: DOKS's defaults are used.
 - Assigning resources to a DigitalOcean project: they land in the team's
   default project.
 - Workload nodes: DOKS's cluster autoscaler scales node pools, and Karpenter

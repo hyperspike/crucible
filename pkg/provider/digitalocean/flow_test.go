@@ -258,6 +258,84 @@ func TestClusterUpgradesAMinorAtATime(t *testing.T) {
 	}
 }
 
+func TestClusterRanges(t *testing.T) {
+	const pods, svcs = "172.16.0.0/16", "172.17.0.0/20"
+	ctx := context.Background()
+	f := newFakeDO()
+	p := f.provider()
+	n := network()
+	ensureReady(t, p.Networks(), n)
+	cl := cluster()
+	cl.Spec.DigitalOcean = &v1alpha1.DigitalOceanCluster{PodCIDR: pods, ServiceCIDR: svcs}
+	ensureReady(t, p.Clusters(), cl)
+	if req := f.created; req.ClusterSubnet != pods || req.ServiceSubnet != svcs {
+		t.Errorf("created with pods %q, Services %q", req.ClusterSubnet, req.ServiceSubnet)
+	}
+	if cl.Status.ServiceCIDR != svcs {
+		t.Errorf("status serviceCIDR %q", cl.Status.ServiceCIDR)
+	}
+
+	// A new operator adopts it as it is.
+	calls := f.calls
+	ensureReady(t, p.Clusters(), fresh(cl))
+	if f.calls != calls {
+		t.Errorf("adopting made %d calls", f.calls-calls)
+	}
+
+	// DOKS can't change them: the change is reported, and nothing is sent.
+	moved := cl.DeepCopy()
+	moved.Spec.DigitalOcean.PodCIDR = "172.18.0.0/16"
+	obs, err := p.Clusters().Observe(ctx, moved)
+	if err != nil || obs.UpToDate || !strings.Contains(obs.Message, "pod range 172.16.0.0/16, want 172.18.0.0/16") {
+		t.Errorf("observed %+v, %v; want the pod range as drift", obs, err)
+	}
+	calls = f.calls
+	if _, err := provider.Ensure(ctx, p.Clusters(), moved); err == nil || !strings.Contains(err.Error(), "can't change a cluster's pod or Service range") {
+		t.Errorf("got %v, want a range error", err)
+	}
+	if f.calls != calls {
+		t.Errorf("a range change made %d calls", f.calls-calls)
+	}
+
+	// Unset, DOKS's own ranges are used, and aren't drift.
+	f2 := newFakeDO()
+	_, def := ready(t, f2)
+	if req := f2.created; req.ClusterSubnet != "" || req.ServiceSubnet != "" {
+		t.Errorf("sent ranges %q, %q; want DOKS's defaults", req.ClusterSubnet, req.ServiceSubnet)
+	}
+	if def.Status.ServiceCIDR != "10.245.0.0/16" {
+		t.Errorf("status serviceCIDR %q, want DOKS's", def.Status.ServiceCIDR)
+	}
+}
+
+func TestClusterRefusesBadRanges(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		pods, svcs string
+		want       string
+	}{
+		{"pods in the VPC", "10.100.128.0/17", "", "pod range 10.100.128.0/17 overlaps Network main's 10.100.0.0/16"},
+		{"Services in the VPC", "", "10.0.0.0/8", "Service range 10.0.0.0/8 overlaps Network main's"},
+		{"pods over Services", "172.16.0.0/12", "172.17.0.0/16", "overlaps Service range"},
+		{"not a range", "172.16.0.0", "", "podCIDR \"172.16.0.0\" is not an IPv4 range"},
+		{"IPv6", "", "fd00::/108", "serviceCIDR \"fd00::/108\" is not an IPv4 range"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeDO()
+			p := f.provider()
+			ensureReady(t, p.Networks(), network())
+			cl := cluster()
+			cl.Spec.DigitalOcean = &v1alpha1.DigitalOceanCluster{PodCIDR: tc.pods, ServiceCIDR: tc.svcs}
+			if _, err := provider.Ensure(context.Background(), p.Clusters(), cl); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got %v, want %q", err, tc.want)
+			}
+			if len(f.clusters) != 0 {
+				t.Error("created a cluster")
+			}
+		})
+	}
+}
+
 func TestClusterNeedsItsNetwork(t *testing.T) {
 	p := newFakeDO().provider()
 	if _, err := provider.Ensure(context.Background(), p.Clusters(), cluster()); err == nil || !strings.Contains(err.Error(), "does not exist") {
