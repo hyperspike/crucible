@@ -26,6 +26,10 @@ pub enum Request {
     Logs(String),
     Reboot,
     PowerOff,
+    /// Stops every service, then starts the kernel at this absolute path with
+    /// kexec, without the firmware. crucible-init loads it before it answers,
+    /// so a kernel the running one refuses is an error and nothing stops.
+    Kexec(String),
 }
 
 impl Request {
@@ -39,6 +43,7 @@ impl Request {
             ["logs", s] => Self::Logs(s.into()),
             ["reboot"] => Self::Reboot,
             ["poweroff"] => Self::PowerOff,
+            ["kexec", k] if k.starts_with('/') => Self::Kexec(k.into()),
             _ => return Err("unknown request".into()),
         })
     }
@@ -52,6 +57,7 @@ impl Request {
             Self::Logs(s) => format!("logs {s}\n"),
             Self::Reboot => "reboot\n".into(),
             Self::PowerOff => "poweroff\n".into(),
+            Self::Kexec(k) => format!("kexec {k}\n"),
         }
     }
 }
@@ -129,6 +135,7 @@ mod tests {
             Request::Logs("agent".into()),
             Request::Reboot,
             Request::PowerOff,
+            Request::Kexec("/run/crucible/esp/EFI/crucible/b.efi".into()),
         ] {
             assert_eq!(Request::parse(&r.encode()), Ok(r));
         }
@@ -136,7 +143,7 @@ mod tests {
 
     #[test]
     fn bad_requests_are_refused() {
-        for l in ["", "status now", "start", "start a b", "exec /bin/sh"] {
+        for l in ["", "status now", "start", "start a b", "exec /bin/sh", "kexec", "kexec b.efi"] {
             assert!(Request::parse(l).is_err(), "{l:?}");
         }
     }

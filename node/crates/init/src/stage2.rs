@@ -22,7 +22,7 @@ use nix::unistd::{Pid, sync};
 use crate::control::{self, Client, Progress};
 use crate::service::SERVICES;
 use crate::supervisor::Supervisor;
-use crate::{Result, block, cmdline, failed_boots, log, watchdog};
+use crate::{Result, block, cmdline, failed_boots, kexec, log, watchdog};
 
 /// The GPT name of the persistent partition.
 const VAR: &str = "crucible-var";
@@ -209,6 +209,15 @@ fn handle(
             let off = request == Request::PowerOff;
             log::info(if off { "asked to power off" } else { "asked to reboot" });
             shutdown.get_or_insert(if off { RebootMode::RB_POWER_OFF } else { RebootMode::RB_AUTOBOOT });
+            supervisor.shut_down();
+        }
+        Request::Kexec(kernel) => {
+            if shutdown.is_some() {
+                return Err("already shutting down".into());
+            }
+            kexec::load(Path::new(&kernel))?;
+            log::info(&format!("asked to kexec into {kernel}"));
+            *shutdown = Some(RebootMode::RB_KEXEC);
             supervisor.shut_down();
         }
     }
