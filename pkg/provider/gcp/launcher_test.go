@@ -239,12 +239,13 @@ func TestJobName(t *testing.T) {
 	}
 }
 
-func TestLaunchRefusesInstance(t *testing.T) {
-	l := newTestLauncher(&fakeRun{})
+func TestLaunchInstanceNeedsInstance(t *testing.T) {
+	f := &fakeRun{}
+	l := newTestLauncher(f)
 	s := testSeed("")
 	s.Spec.Method = v1alpha1.SeedInstance
-	if _, err := l.Launch(context.Background(), s, seed.Payload{}); err == nil {
-		t.Fatal("method Instance launched")
+	if _, err := l.Launch(context.Background(), s, seed.Payload{}); err == nil || !strings.Contains(err.Error(), "spec.image") || len(f.runs) != 0 {
+		t.Fatalf("method Instance without an instance: %v, %d runs", err, len(f.runs))
 	}
 }
 

@@ -17,7 +17,9 @@ const (
 	SeedFunction SeedMethod = "Function"
 	// SeedInstance launches a short-lived VM from the crucible seed image
 	// (an AMI on AWS, a Droplet image on DigitalOcean), which runs the
-	// seed and is deleted. It is the only method on DigitalOcean.
+	// seed and is deleted. It is the only method on DigitalOcean. On GCP
+	// the hub starts the seed instance `crucible account init` made,
+	// which runs the seed and powers off.
 	SeedInstance SeedMethod = "Instance"
 )
 
@@ -72,7 +74,10 @@ type SeedSpec struct {
 
 	// image is the seed VM image, for method Instance: an AMI ID on AWS, or
 	// on DigitalOcean a custom image's or snapshot's numeric ID, or an
-	// image slug.
+	// image slug. On GCP it is the seed instance `crucible account init
+	// gcp --instance-zone` made, zones/<zone>/instances/<name> or
+	// projects/<project>/zones/<zone>/instances/<name>: its image is fixed
+	// there, out of the hub's reach.
 	// +optional
 	Image string `json:"image,omitempty"`
 

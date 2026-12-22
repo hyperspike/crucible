@@ -1,0 +1,27 @@
+# The GCP seed instance's one job: run the seed in the newest version of
+# its payload secret, label the instance with the outcome for the hub, and
+# power off. Install it, enabled, in the seed instance's image; see
+# docs/gcp.md#the-seed-instance.
+#
+# With no payload yet, as on the first boot after `crucible account init`,
+# or with a payload it already ran, the seed has nothing to do, and the
+# instance powers off at once.
+[Unit]
+Description=crucible seed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/crucible seed --gce-instance \
+  --operator /etc/crucible/install.yaml \
+  --agent-autonomous /etc/crucible/agent-autonomous.yaml \
+  --agent-managed /etc/crucible/agent-managed.yaml \
+  --addons /etc/crucible/addons
+# Whatever the outcome, the instance stops: the hub starts it again for
+# the next seed, and reads the outcome from its labels meanwhile.
+ExecStopPost=/usr/bin/systemctl --no-block poweroff
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

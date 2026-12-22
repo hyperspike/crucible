@@ -144,6 +144,11 @@ func accountInitGCP(ctx context.Context, args []string) error {
 	fs.StringVar(&opts.Image, "image", "", "the seed image (make seed-image, then push it to Artifact Registry)")
 	fs.StringVar(&opts.HubPrincipal, "hub-principal", "",
 		"the hub crucible-operator's Workload Identity principal (principal://...), the one member allowed to run the job")
+	fs.StringVar(&opts.InstanceZone, "instance-zone", "",
+		"also make the seed instance, for method Instance, in this zone of --region")
+	fs.StringVar(&opts.InstanceImage, "instance-image", "",
+		"the seed instance's Compute Engine image (projects/<project>/global/images/<image>); required with --instance-zone")
+	fs.StringVar(&opts.MachineType, "machine-type", gcp.DefaultSeedMachineType, "the seed instance's machine type")
 	_ = fs.Parse(args)
 	if opts.Project == "" || opts.Region == "" || opts.Image == "" || opts.HubPrincipal == "" {
 		return errors.New("--project, --region, --image and --hub-principal are required")
@@ -163,6 +168,19 @@ Name the job and the seed's public key in each Seed for this project:
      function: %s
      publicKey: %s
 `, res.Job, res.ServiceAccount, res.Job, res.PublicKey)
+	if res.Instance != "" {
+		fmt.Printf(`
+Seed instance:   %s
+
+The hub can read and start the instance and add a payload for it, and
+nothing else. To seed with it instead, name it in the Seed:
+
+   spec:
+     method: Instance
+     image: %s
+     publicKey: %s
+`, res.Instance, res.Instance, res.PublicKey)
+	}
 	return nil
 }
 

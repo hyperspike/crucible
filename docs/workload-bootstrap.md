@@ -189,9 +189,10 @@ run made.
 | `Instance` | EC2 from the seed AMI | Compute Engine from the seed image | VM from the seed image | Droplet from the seed image |
 
 Written so far: `Function` on AWS, Google Cloud and Azure, and `Instance` on
-AWS and DigitalOcean; see [AWS](aws.md#the-seed-function) (and
+AWS, Google Cloud and DigitalOcean; see [AWS](aws.md#the-seed-function) (and
 [its seed instance](aws.md#the-seed-instance)),
-[Google Cloud](gcp.md#the-seed-job), [Azure](azure.md#the-seed-job) and
+[Google Cloud](gcp.md#the-seed-job) (and [its seed instance](gcp.md#the-seed-instance)),
+[Azure](azure.md#the-seed-job) and
 [DigitalOcean](digitalocean.md#the-seed-droplet) for setting it up. Prefer `Function`: the
 hub only needs permission to invoke it. See
 [Architecture](architecture.md#why-seeds).

@@ -213,7 +213,7 @@ GCP supports:
 
 - `Environment`: `gcloud auth application-default login`,
   `GOOGLE_APPLICATION_CREDENTIALS`, or the service account a Cloud Run job
-  runs as. Used by `crucible bootstrap` and seeds.
+  or the seed instance runs as. Used by `crucible bootstrap` and seeds.
 - `WorkloadIdentity`: the GKE metadata server. Used by crucible-operator once
   a cluster manages itself.
 
@@ -324,6 +324,121 @@ which reads `CRUCIBLE_SEED_KEY` from Secret Manager, can open the key. Cloud Run
 caps an environment variable at 32 KB, which is plenty for one cluster's
 manifests; a Seed whose payload is larger fails to launch and says so.
 
+## The seed instance
+
+A hub can also seed a project with a Compute Engine VM, the seed instance
+(`method: Instance`), for a project where Cloud Run isn't wanted or allowed.
+The job above is simpler; prefer it.
+
+GCP lets whoever creates a VM, or sets its metadata, act as the service
+account the VM runs as, so a hub that could do either would hold the seed's
+rights to the project. The hub does neither. `crucible account init` makes
+the VM once, with its image, service account and metadata fixed, and the hub
+may only read it, start it, and add a payload to one secret that only the
+seed can read.
+
+### Building the seed instance's image
+
+The image holds `crucible`, what it installs (`make seed-manifests` writes
+it to `dist/seed`), and the systemd unit
+[`hack/seed-gce/crucible-seed.service`](../hack/seed-gce/crucible-seed.service),
+enabled. Any image with systemd will do. With `gcloud`, in the workload
+project:
+
+```sh
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o crucible ./cmd/crucible
+gcloud compute instances create crucible-seed-build --zone us-central1-b \
+  --image-family debian-12 --image-project debian-cloud
+# copy crucible, dist/seed and the unit to it, then as root:
+#   install -m 0755 crucible /usr/local/bin/crucible
+#   mkdir -p /etc/crucible && cp -r seed/. /etc/crucible/
+#   install -m 0644 crucible-seed.service /etc/systemd/system/
+#   systemctl enable crucible-seed
+gcloud compute instances stop crucible-seed-build --zone us-central1-b
+gcloud compute images create crucible-seed-v1 \
+  --source-disk crucible-seed-build --source-disk-zone us-central1-b
+gcloud compute instances delete crucible-seed-build --zone us-central1-b
+```
+
+### Installing it
+
+Enable the Compute Engine API as well, then run `account init` with a zone
+and the image:
+
+```sh
+crucible account init gcp --project example-prod --region us-central1 \
+  --image us-central1-docker.pkg.dev/example-prod/crucible/seed:v0.1.1 \
+  --hub-principal "$HUB" \
+  --instance-zone us-central1-b \
+  --instance-image projects/example-prod/global/images/crucible-seed-v1
+```
+
+Besides the job and what it needs, it creates, or brings in line:
+
+- the VPC network and subnet `crucible-seed` (`192.168.255.0/28`, with
+  Private Google Access), apart from any cluster's. They have no firewall
+  rules, so nothing can reach the instance. The instance has an ephemeral
+  external address to reach Google's APIs and the cluster's endpoint; an
+  organization policy that forbids external addresses rules the seed
+  instance out;
+- the secret `crucible-seed-payload`. The seed's service account can read
+  it; the hub can only add versions to it
+  (`roles/secretmanager.secretVersionAdder`);
+- two custom roles: `crucible_seed_launcher` (`compute.instances.get` and
+  `compute.instances.start`), granted to the hub on the instance and
+  nothing else, and `crucible_seed_reporter` (`compute.instances.get` and
+  `compute.instances.setLabels`), granted to the seed's service account on
+  the instance;
+- the instance `crucible-seed`, an `e2-small` (`--machine-type`) from the
+  image, running as the seed's service account, with the two secrets' names
+  in its metadata. It boots once, finds no payload, and powers off.
+
+It prints the instance's name. Run it again with a new image to replace the
+instance, which it does only while the instance is stopped.
+
+### On the hub
+
+The Seed names the instance as `image`, and the seed's public key, which is
+required here:
+
+```yaml
+spec:
+  providerConfigRef:
+    name: prod-usc1-seed
+  method: Instance
+  image: zones/us-central1-b/instances/crucible-seed
+  publicKey: crucible-seed-public-1:...
+```
+
+The hub checks that the instance is in `spec.gcp.project` and that
+`account init` made it.
+
+### How a seed instance runs
+
+The hub adds the payload, marked with the launch (the Seed's UID, or the
+UID and a renewal's number), as the newest version of the payload secret,
+and starts the instance. `crucible seed --gce-instance` reads that version,
+labels the instance `crucible-seed-launch: <launch>` and
+`crucible-seed-outcome: running`, runs the seed with the key from
+`crucible-seed-key`, sets the outcome to `succeeded` or `failed`, and the
+unit powers the instance off. `status.launchID` is the instance's full
+name, and the hub polls its labels:
+
+- labelled with this launch and an outcome: done, either way. A failure
+  points at the instance's serial console, which has the seed's log;
+- labelled with this launch, no outcome, and stopped: failed;
+- still running two hours after it started: failed;
+- stopped under another launch's label: this launch never ran, and the
+  hub launches it again.
+
+There is one instance per project, so it runs one seed at a time. While it
+runs another, Launch fails and says so, and the hub tries again; give each
+cluster its own project and that only happens to renewals. Starting the
+instance by hand runs nothing: it already took up the newest payload.
+
+The payload secret's versions hold the workload's manifests and the agent's
+key sealed to the seed's key; nothing deletes them.
+
 ## Creating a cluster
 
 GKE won't create a Standard cluster without a node pool, so crucible creates
@@ -357,6 +472,4 @@ With `deletionPolicy: Delete`:
 
 ## Not yet
 
-- `method: Instance`: a Compute Engine VM from a seed image. Only `Function`
-  is supported.
 - Seeding a cluster with `endpointAccess: Private`.

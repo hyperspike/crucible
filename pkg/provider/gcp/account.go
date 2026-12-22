@@ -13,6 +13,7 @@ import (
 
 	"golang.org/x/oauth2/google"
 	crm "google.golang.org/api/cloudresourcemanager/v3"
+	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/iam/v1"
 	"google.golang.org/api/option"
@@ -91,7 +92,22 @@ type AccountOptions struct {
 	// HubPrincipal is the hub crucible-operator's Workload Identity
 	// principal, the one member allowed to run the job.
 	HubPrincipal string
+
+	// InstanceZone, if set, also makes the seed instance, for method
+	// Instance, in this zone of Region.
+	InstanceZone string
+	// InstanceImage is the seed instance's Compute Engine image, such as
+	// projects/<project>/global/images/<image>; required with
+	// InstanceZone.
+	InstanceImage string
+	// MachineType is the seed instance's; empty means
+	// DefaultSeedMachineType.
+	MachineType string
 }
+
+// DefaultSeedMachineType is the seed instance's machine type. The seed is
+// one Go process that calls APIs and applies manifests.
+const DefaultSeedMachineType = "e2-small"
 
 // AccountResult is what the hub needs to launch seeds in the project.
 type AccountResult struct {
@@ -100,6 +116,9 @@ type AccountResult struct {
 	ServiceAccount string
 	// PublicKey is the seed's public key, for each Seed's spec.publicKey.
 	PublicKey string
+	// Instance is the seed instance's full name, for each Seed's
+	// spec.image with method Instance, if one was made.
+	Instance string
 }
 
 // accountInit sets up one project. Its clients are swapped out in tests.
@@ -107,6 +126,9 @@ type accountInit struct {
 	p       *Provider
 	jobs    jobsAPI
 	secrets secretsAPI
+	// instances and roles make the seed instance and its custom roles.
+	instances instancesAPI
+	roles     rolesAPI
 	// wait is how often a job that's being changed is checked.
 	wait time.Duration
 }
@@ -145,11 +167,21 @@ func InitAccount(ctx context.Context, opts AccountOptions) (*AccountResult, erro
 	if err != nil {
 		return nil, fmt.Errorf("secret manager client: %w", err)
 	}
+	cs, err := compute.NewService(ctx, o)
+	if err != nil {
+		return nil, fmt.Errorf("compute client: %w", err)
+	}
+	is, err := iam.NewService(ctx, o)
+	if err != nil {
+		return nil, fmt.Errorf("iam client: %w", err)
+	}
 	a := &accountInit{
-		p:       p,
-		jobs:    &sdkJobs{rs.Projects.Locations.Jobs},
-		secrets: &sdkSecrets{ss.Projects.Secrets},
-		wait:    2 * time.Second,
+		p:         p,
+		jobs:      &sdkJobs{rs.Projects.Locations.Jobs},
+		secrets:   &sdkSecrets{ss.Projects.Secrets},
+		instances: &sdkInstances{&sdkCompute{cs}},
+		roles:     &sdkRoles{is.Projects.Roles},
+		wait:      2 * time.Second,
 	}
 	return a.run(ctx, opts)
 }
@@ -163,6 +195,14 @@ func (a *accountInit) run(ctx context.Context, opts AccountOptions) (*AccountRes
 	}
 	if opts.Image == "" {
 		return nil, errors.New("an image is required")
+	}
+	if opts.InstanceZone != "" {
+		if !strings.HasPrefix(opts.InstanceZone, opts.Region+"-") {
+			return nil, fmt.Errorf("zone %s is not in region %s", opts.InstanceZone, opts.Region)
+		}
+		if opts.InstanceImage == "" {
+			return nil, errors.New("an instance image is required for the seed instance")
+		}
 	}
 	if !strings.HasPrefix(opts.HubPrincipal, "principal://") && !strings.HasPrefix(opts.HubPrincipal, "serviceAccount:") {
 		return nil, fmt.Errorf("hub principal %q must be a principal:// Workload Identity principal "+
@@ -199,7 +239,13 @@ func (a *accountInit) run(ctx context.Context, opts AccountOptions) (*AccountRes
 	if err := a.exclusive(ctx, "job "+opts.Job, a.jobs.GetJobPolicy, a.jobs.SetJobPolicy, job, hub); err != nil {
 		return nil, err
 	}
-	return &AccountResult{Job: job, ServiceAccount: sa.Email, PublicKey: key.PublicKey()}, nil
+	res := &AccountResult{Job: job, ServiceAccount: sa.Email, PublicKey: key.PublicKey()}
+	if opts.InstanceZone != "" {
+		if res.Instance, err = a.seedInstance(ctx, opts, owner, seedMember, sa.Email, secret); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }
 
 // accountLabels mark the job and the secret as crucible's, for this job.
@@ -259,24 +305,9 @@ func (a *accountInit) serviceAccount(ctx context.Context, id, owner string) (*ia
 // makes the secret, and a key, only if they're missing: a new key would
 // break every Seed that names the old one's public half.
 func (a *accountInit) seedKey(ctx context.Context, id, owner string) (string, *seed.SeedKey, error) {
-	name := "projects/" + a.p.project + "/secrets/" + id
-	s, err := a.secrets.GetSecret(ctx, name)
-	switch {
-	case isNotFound(err):
-		err = a.secrets.CreateSecret(ctx, a.p.project, id, &secretmanager.Secret{
-			Labels:      accountLabels(owner),
-			Replication: &secretmanager.Replication{Automatic: &secretmanager.Automatic{}},
-		})
-		if err != nil && !isConflict(err) {
-			return "", nil, fmt.Errorf("create secret %s: %w", id, err)
-		}
-		if isConflict(err) {
-			return a.seedKey(ctx, id, owner)
-		}
-	case err != nil:
-		return "", nil, fmt.Errorf("secret %s: %w", id, err)
-	case !ownsAccountLabels(s.Labels, owner):
-		return "", nil, notOurs("secret", id, owner)
+	name, err := a.ensureSecret(ctx, id, owner)
+	if err != nil {
+		return "", nil, err
 	}
 	data, err := a.secrets.AccessLatest(ctx, name)
 	if err == nil {
@@ -297,6 +328,31 @@ func (a *accountInit) seedKey(ctx context.Context, id, owner string) (string, *s
 		return "", nil, fmt.Errorf("write secret %s: %w", id, err)
 	}
 	return name, key, nil
+}
+
+// ensureSecret makes the secret id, with no version, unless it exists,
+// and returns its name. It refuses one account init didn't make.
+func (a *accountInit) ensureSecret(ctx context.Context, id, owner string) (string, error) {
+	name := "projects/" + a.p.project + "/secrets/" + id
+	s, err := a.secrets.GetSecret(ctx, name)
+	switch {
+	case isNotFound(err):
+		err = a.secrets.CreateSecret(ctx, a.p.project, id, &secretmanager.Secret{
+			Labels:      accountLabels(owner),
+			Replication: &secretmanager.Replication{Automatic: &secretmanager.Automatic{}},
+		})
+		if isConflict(err) {
+			return a.ensureSecret(ctx, id, owner)
+		}
+		if err != nil {
+			return "", fmt.Errorf("create secret %s: %w", id, err)
+		}
+	case err != nil:
+		return "", fmt.Errorf("secret %s: %w", id, err)
+	case !ownsAccountLabels(s.Labels, owner):
+		return "", notOurs("secret", id, owner)
+	}
+	return name, nil
 }
 
 // jobSpec is the job account init wants.

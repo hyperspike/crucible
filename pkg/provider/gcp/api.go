@@ -119,9 +119,12 @@ func (c *sdkCompute) wait(ctx context.Context, project string, op *compute.Opera
 	defer cancel()
 	for op.Status != "DONE" {
 		var err error
-		if op.Region != "" {
+		switch {
+		case op.Zone != "":
+			op, err = c.s.ZoneOperations.Wait(project, lastSegment(op.Zone), op.Name).Context(ctx).Do()
+		case op.Region != "":
 			op, err = c.s.RegionOperations.Wait(project, lastSegment(op.Region), op.Name).Context(ctx).Do()
-		} else {
+		default:
 			op, err = c.s.GlobalOperations.Wait(project, op.Name).Context(ctx).Do()
 		}
 		if err != nil {
