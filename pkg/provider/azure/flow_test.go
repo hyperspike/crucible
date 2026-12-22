@@ -11,6 +11,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v9"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/msi/armmsi"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources/v3"
 	"github.com/go-logr/logr"
 
 	"hyperspike.io/crucible/api/v1alpha1"
@@ -144,6 +145,14 @@ func TestNetworkLifecycle(t *testing.T) {
 	if !slices.Equal(n.Status.SubnetIDs, []string{groupID + "/providers/Microsoft.Network/virtualNetworks/main/subnets/nodes"}) {
 		t.Errorf("subnet IDs %v", n.Status.SubnetIDs)
 	}
+	// The region has zones, so egress is zone-redundant.
+	g, ip := f.nats["main-nat"], f.ips["main-nat-ip"]
+	if deref(g.SKU.Name) != armnetwork.NatGatewaySKUNameStandardV2 || len(g.Zones) != 0 {
+		t.Errorf("NAT gateway SKU %s, zones %v; want a zone-redundant StandardV2", deref(g.SKU.Name), zoneStrings(g.Zones))
+	}
+	if deref(ip.SKU.Name) != armnetwork.PublicIPAddressSKUNameStandardV2 || !slices.Equal(zoneStrings(ip.Zones), []string{"1", "2", "3"}) {
+		t.Errorf("public IP SKU %s, zones %v; want StandardV2 in every zone", deref(ip.SKU.Name), zoneStrings(ip.Zones))
+	}
 
 	calls := f.netCalls
 	if obs := ensureReady(t, nets, n); f.netCalls != calls || !obs.UpToDate {
@@ -180,6 +189,45 @@ func TestNetworkLifecycle(t *testing.T) {
 	}
 	if f.groups[testGroup] == nil {
 		t.Error("the resource group was deleted")
+	}
+}
+
+// TestNetworkWithoutZones: a region without zones gets a Standard NAT
+// gateway, since there is nothing to be redundant across.
+func TestNetworkWithoutZones(t *testing.T) {
+	f := newFakeAzure()
+	delete(f.zones, testRegion)
+	ensureReady(t, f.provider().Networks(), network())
+	g, ip := f.nats["main-nat"], f.ips["main-nat-ip"]
+	if deref(g.SKU.Name) != armnetwork.NatGatewaySKUNameStandard || deref(ip.SKU.Name) != armnetwork.PublicIPAddressSKUNameStandard || len(ip.Zones) != 0 {
+		t.Errorf("NAT gateway %s, public IP %s in zones %v", deref(g.SKU.Name), deref(ip.SKU.Name), zoneStrings(ip.Zones))
+	}
+}
+
+// TestNetworkKeepsStandardNAT: a Network made before crucible used
+// StandardV2 keeps its Standard public IP, and a NAT gateway made again
+// for it is Standard too, since a StandardV2 one can't use it. Replacing
+// the IP would change the cluster's egress address.
+func TestNetworkKeepsStandardNAT(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeAzure()
+	n := network()
+	nets := f.provider().Networks()
+	// What crucible made before: Standard, in no zone.
+	f.groups[testGroup] = &armresources.ResourceGroup{Name: new(testGroup), Location: new(testRegion)}
+	if err := f.PutPublicIP(ctx, testGroup, "main-nat-ip", armnetwork.PublicIPAddress{
+		Location: new(testRegion), Tags: tags(n, ""),
+		SKU: &armnetwork.PublicIPAddressSKU{Name: new(armnetwork.PublicIPAddressSKUNameStandard)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ensureReady(t, nets, n)
+	if g := f.nats["main-nat"]; deref(g.SKU.Name) != armnetwork.NatGatewaySKUNameStandard {
+		t.Errorf("NAT gateway %s for a Standard public IP", deref(g.SKU.Name))
+	}
+	calls := f.netCalls
+	if obs := ensureReady(t, nets, n); f.netCalls != calls || !obs.UpToDate {
+		t.Errorf("a Standard NAT gateway counted as drift (%d calls)", f.netCalls-calls)
 	}
 }
 
@@ -398,6 +446,9 @@ func TestNodePoolLifecycle(t *testing.T) {
 		deref(ap.MinCount) != 2 || deref(ap.MaxCount) != 3 || !strings.HasSuffix(deref(ap.VnetSubnetID), "/subnets/nodes") {
 		t.Errorf("agent pool %+v", ap)
 	}
+	if z := zoneStrings(ap.AvailabilityZones); !slices.Equal(z, []string{"1", "2", "3"}) {
+		t.Errorf("agent pool in zones %v, want every zone of the region", z)
+	}
 
 	calls := f.aksCalls
 	if obs := ensureReady(t, pools, np); f.aksCalls != calls || !obs.UpToDate {
@@ -458,6 +509,28 @@ func TestNodePoolLifecycle(t *testing.T) {
 	deleteAll(t, pools, np)
 	if _, ok := f.pools[testCluster][testPool]; ok {
 		t.Error("pool left behind")
+	}
+}
+
+// TestNodePoolZones: a pool made in a region without zones is regional,
+// and a pool keeps the zones it was made with, which AKS can't change,
+// even if the region's zones change.
+func TestNodePoolZones(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeAzure()
+	delete(f.zones, testRegion)
+	readyCluster(t, f)
+	np := nodePool()
+	pools := f.provider().NodePools()
+	ensureReady(t, pools, np)
+	if z := f.pools[testCluster][testPool].Properties.AvailabilityZones; len(z) != 0 {
+		t.Errorf("agent pool in zones %v in a region without zones", zoneStrings(z))
+	}
+	f.zones[testRegion] = []string{"1", "2", "3"}
+	np.Spec.MaxSize = 5
+	ensureReady(t, pools, np)
+	if obs, err := pools.Observe(ctx, np); err != nil || !obs.UpToDate {
+		t.Errorf("a pool made without zones counted as drift: %+v, %v", obs, err)
 	}
 }
 

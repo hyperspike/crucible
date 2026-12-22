@@ -3,6 +3,7 @@ package azure
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -25,6 +26,10 @@ import (
 type groupsAPI interface {
 	GetGroup(ctx context.Context, name string) (*armresources.ResourceGroup, error)
 	CreateGroup(ctx context.Context, name string, g armresources.ResourceGroup) error
+	// RegionZones is the availability zones Microsoft.Compute offers
+	// virtual machines in, in region, for this subscription. A region
+	// without zones has none.
+	RegionZones(ctx context.Context, region string) ([]string, error)
 }
 
 // networkAPI is Azure networking. Its mutating calls wait for their
@@ -129,8 +134,12 @@ func newSDKProvider(subscription string, cred azcore.TokenCredential) (*Provider
 	if err != nil {
 		return nil, fmt.Errorf("role definitions client: %w", err)
 	}
+	providers, err := armresources.NewProvidersClient(subscription, cred, nil)
+	if err != nil {
+		return nil, fmt.Errorf("resource providers client: %w", err)
+	}
 	return &Provider{
-		groups: &sdkGroups{rg},
+		groups: &sdkGroups{c: rg, providers: providers},
 		network: &sdkNetwork{
 			vnets: nf.NewVirtualNetworksClient(), subnets: nf.NewSubnetsClient(),
 			nats: nf.NewNatGatewaysClient(), ips: nf.NewPublicIPAddressesClient(),
@@ -146,7 +155,8 @@ func newSDKProvider(subscription string, cred azcore.TokenCredential) (*Provider
 // --- resource groups ---
 
 type sdkGroups struct {
-	c *armresources.ResourceGroupsClient
+	c         *armresources.ResourceGroupsClient
+	providers *armresources.ProvidersClient
 }
 
 func (g *sdkGroups) GetGroup(ctx context.Context, name string) (*armresources.ResourceGroup, error) {
@@ -160,6 +170,27 @@ func (g *sdkGroups) GetGroup(ctx context.Context, name string) (*armresources.Re
 func (g *sdkGroups) CreateGroup(ctx context.Context, name string, rg armresources.ResourceGroup) error {
 	_, err := g.c.CreateOrUpdate(ctx, name, rg, nil)
 	return err
+}
+
+func (g *sdkGroups) RegionZones(ctx context.Context, region string) ([]string, error) {
+	// Microsoft.Compute's virtualMachines zone mappings are this
+	// subscription's logical zones in each region (the mapping to physical
+	// zones differs between subscriptions, which is why it's asked here).
+	r, err := g.providers.Get(ctx, "Microsoft.Compute", nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, rt := range r.ResourceTypes {
+		if rt == nil || !strings.EqualFold(deref(rt.ResourceType), "virtualMachines") {
+			continue
+		}
+		for _, m := range rt.ZoneMappings {
+			if m != nil && normalRegion(deref(m.Location)) == normalRegion(region) {
+				return zoneStrings(m.Zones), nil
+			}
+		}
+	}
+	return nil, nil
 }
 
 // --- networking ---
