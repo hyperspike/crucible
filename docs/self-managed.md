@@ -1314,9 +1314,11 @@ renewed too, and the operator never reads it.
 
 **An order runs out** after 15 minutes. A renewal that fails, or an order
 that runs out, is ordered again an hour later, from whichever node expires
-first then. A node that's down or not Ready when its turn comes is passed
-over until it's back: its certificates don't run out while it's off, and
-once it's back it's the first that's due. kubeadm needs only the CA keys,
+first then. **No renewal is ordered while any control-plane node isn't
+Ready**: restarting etcd on another node could leave it without a quorum,
+as two of three members would be down. The renewals wait until it's back,
+or until a person retires it, and `CertificatesValid` says so if that takes
+too long. kubeadm needs only the CA keys,
 which are on the node, so a node whose certificates have already expired
 still renews; it gets the order through the proxy from any other
 control-plane node's API server.
@@ -1368,8 +1370,8 @@ is the answer: the ID, the new earliest time, and an error or `""`.
   control-plane node is due at once. It checks that they renew one at a
   time, that each one's certificates now run out later, and that the API
   server answers and objects can be written throughout.
-- It also stops one control-plane node before its turn, and checks that the
-  others go on and it renews once it's back.
+- It also stops one control-plane node first, and checks that nothing is
+  renewed until it's back, and then every node is.
 - **envtest** runs the operator's choice of node, its orders, the retries
   and `CertificatesValid` against agents that a test plays.
 - **Unit tests** in the agent read the expiry of the files kubeadm writes,

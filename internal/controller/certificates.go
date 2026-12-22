@@ -166,16 +166,21 @@ func earliest(expiries []nodeExpiry) *nodeExpiry {
 	return e
 }
 
-// dueForRenewal is the control-plane node to renew next: the one that's
-// Ready and whose certificates run out first, if that's within renewBefore.
-// A node that's down is passed over until it's back. Workers renew by
-// themselves, through kubelet.
+// dueForRenewal is the control-plane node to renew next: the one whose
+// certificates run out first, if that's within renewBefore. None is while
+// any control-plane node isn't Ready: restarting etcd on another could leave
+// it without a quorum. Workers renew by themselves, through kubelet.
 func dueForRenewal(expiries []nodeExpiry, renewBefore time.Duration, now time.Time) *nodeExpiry {
 	var due []nodeExpiry
 	for _, e := range expiries {
 		_, controlPlane := e.node.Labels[controlPlaneLabel]
-		ready, _ := readiness(e.node)
-		if controlPlane && ready && e.node.DeletionTimestamp.IsZero() && e.time.Sub(now) <= renewBefore {
+		if !controlPlane || !e.node.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if ready, _ := readiness(e.node); !ready {
+			return nil
+		}
+		if e.time.Sub(now) <= renewBefore {
 			due = append(due, e)
 		}
 	}

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,6 +19,9 @@ import (
 
 const day = 24 * time.Hour
 
+// testCertificateFile is what the agents the tests play report.
+const testCertificateFile = "pki/apiserver.crt"
+
 func expiryNode(name string, controlPlane, ready bool, expires time.Time) corev1.Node {
 	n := corev1.Node{Name: name}
 	if controlPlane {
@@ -29,7 +33,7 @@ func expiryNode(name string, controlPlane, ready bool, expires time.Time) corev1
 	}
 	n.Status.Conditions = []corev1.NodeCondition{{Type: corev1.NodeReady, Status: status}}
 	if !expires.IsZero() {
-		raw, _ := json.Marshal(v1alpha1.CertificatesExpiry{Time: expires.UTC().Format(time.RFC3339), File: "pki/apiserver.crt"})
+		raw, _ := json.Marshal(v1alpha1.CertificatesExpiry{Time: expires.UTC().Format(time.RFC3339), File: testCertificateFile})
 		n.Annotations = map[string]string{v1alpha1.AnnotationCertificatesExpire: string(raw)}
 	}
 	return n
@@ -52,8 +56,13 @@ func TestDueForRenewal(t *testing.T) {
 	if e := earliest(expiries); e.node.Name != "worker" {
 		t.Errorf("the earliest is %s: workers count", e.node.Name)
 	}
+	if e := dueForRenewal(expiries, 30*day, now); e != nil {
+		t.Errorf("due: %s, but cp-down isn't Ready", e.node.Name)
+	}
+	nodes = slices.DeleteFunc(nodes, func(n corev1.Node) bool { return n.Name == "cp-down" })
+	expiries = reported(nodes, nil)
 	if e := dueForRenewal(expiries, 30*day, now); e == nil || e.node.Name != "cp-soon" {
-		t.Errorf("due: %v, want cp-soon: the down node and the worker are passed over", e)
+		t.Errorf("due: %v, want cp-soon: the worker renews by itself", e)
 	}
 	if e := dueForRenewal(expiries, 5*day, now); e != nil {
 		t.Errorf("due: %s, but none is within renewBefore", e.node.Name)
@@ -117,7 +126,7 @@ var _ = Describe("certificate renewal", func() {
 				n.Labels = map[string]string{controlPlaneLabel: ""}
 			}
 			raw, _ := json.Marshal(v1alpha1.CertificatesExpiry{
-				Time: clock.Add(expires).UTC().Format(time.RFC3339), File: "pki/apiserver.crt",
+				Time: clock.Add(expires).UTC().Format(time.RFC3339), File: testCertificateFile,
 			})
 			n.Annotations = map[string]string{v1alpha1.AnnotationCertificatesExpire: string(raw)}
 			Expect(k8sClient.Create(ctx, n)).To(Succeed())
@@ -174,8 +183,18 @@ var _ = Describe("certificate renewal", func() {
 		}
 
 		look()
+		name, _ := ordered()
+		Expect(name).To(BeEmpty(), "cp3 isn't Ready, so renewing another could take etcd's quorum")
+		Expect(c.Status.Certificates.Expires.Node).To(Equal("renew-worker"))
+		Expect(condition().Reason).To(Equal(reasonExpiresSoon))
+
+		// cp3 is back, and is due first; the worker renews by itself.
+		cp3 := nodes["renew-cp3"]
+		cp3.Status.Conditions[0].Status = corev1.ConditionTrue
+		Expect(k8sClient.Status().Update(ctx, cp3)).To(Succeed())
+		look()
 		name, order := ordered()
-		Expect(name).To(Equal("renew-cp2"), "cp3 isn't Ready, and the worker renews itself")
+		Expect(name).To(Equal("renew-cp3"))
 		Expect(order.ID).To(Equal(c.Status.Certificates.Ordered.ID))
 		Expect(order.Before).To(Equal(clock.Add(renewLasts).Unix()))
 		Expect(c.Status.Certificates.Expires.Node).To(Equal("renew-worker"))
@@ -184,18 +203,23 @@ var _ = Describe("certificate renewal", func() {
 
 		look()
 		name, _ = ordered()
-		Expect(name).To(Equal("renew-cp2"), "nothing else is ordered while it's open")
+		Expect(name).To(Equal("renew-cp3"), "nothing else is ordered while it's open")
 
-		// It renews; the next is cp1, as cp3 is still down.
-		clock = clock.Add(time.Minute)
-		answer("renew-cp2", v1alpha1.CertificateRenewalReport{
-			ID: order.ID, Expires: clock.Add(365 * day).UTC().Format(time.RFC3339),
-		})
-		look()
-		Expect(c.Status.Certificates.LastRenewed.Node).To(Equal("renew-cp2"))
-		Expect(c.Status.Certificates.LastFailure).To(BeEmpty())
-		name, order = ordered()
-		Expect(name).To(Equal("renew-cp1"))
+		// Each renews in turn, the one that runs out first first.
+		for _, next := range []string{"renew-cp2", "renew-cp1"} {
+			done := name
+			clock = clock.Add(time.Minute)
+			renewed := clock.Add(365 * day).UTC().Format(time.RFC3339)
+			// As the agent does: the answer, and its report, at once.
+			raw, _ := json.Marshal(v1alpha1.CertificatesExpiry{Time: renewed, File: testCertificateFile})
+			nodes[done].Annotations[v1alpha1.AnnotationCertificatesExpire] = string(raw)
+			answer(done, v1alpha1.CertificateRenewalReport{ID: order.ID, Expires: renewed})
+			look()
+			Expect(c.Status.Certificates.LastRenewed.Node).To(Equal(done))
+			Expect(c.Status.Certificates.LastFailure).To(BeEmpty())
+			name, order = ordered()
+			Expect(name).To(Equal(next))
+		}
 
 		// It fails, and isn't ordered again for an hour.
 		clock = clock.Add(time.Minute)
@@ -219,15 +243,10 @@ var _ = Describe("certificate renewal", func() {
 		Expect(c.Status.Certificates.LastFailure).To(ContainSubstring("didn't renew"))
 		name, _ = ordered()
 		Expect(name).To(BeEmpty())
-
-		// cp3 is back, and due first once an hour has passed.
-		n := nodes["renew-cp3"]
-		n.Status.Conditions[0].Status = corev1.ConditionTrue
-		Expect(k8sClient.Status().Update(ctx, n)).To(Succeed())
 		clock = clock.Add(renewRetry)
 		look()
 		name, _ = ordered()
-		Expect(name).To(Equal("renew-cp3"))
+		Expect(name).To(Equal("renew-cp1"), "again, an hour later")
 	})
 
 	It("says when nobody has reported, and when all is well", func() {
