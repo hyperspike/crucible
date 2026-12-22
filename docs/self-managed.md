@@ -1243,12 +1243,16 @@ a [restore](#restoring).
   `node/test/cluster.py`) builds three releases: the first with Kubernetes
   1.37.3, the image's own with 1.37.4, and one whose kubelet exits at once
   (`TEST_BROKEN_KUBELET`, for this test only). A cluster of three
-  control-plane nodes and a worker is made on the first. Then it checks:
+  control-plane nodes and a worker is made on the first. The worker's disk
+  has the layout of a node installed before slot B, with one slot. Then it
+  checks:
   - it rolls forward to the second with kexec, one node at a time, while
     the cluster takes a write every second through whichever API server
     answers;
-  - every node runs the second release from slot B, and ran kubeadm from
-    it;
+  - every node with two slots runs the second release from slot B, and ran
+    kubeadm from it;
+  - the worker was reinstalled with the second release, through the
+    installer the boot server gave its machine, and kept its `/var`;
   - each control-plane node had pulled the second release's images before
     it was cordoned;
   - the bad release stops the rollout with `NodeFailed` at the first node,
@@ -1257,8 +1261,7 @@ a [restore](#restoring).
 - The bad release's node doesn't fall back to its old slot by itself: its
   kernel runs, and only kubelet fails, so nothing reboots it. It waits for a
   person, as above.
-- Not tested yet: a node with one slot upgrading by reinstalling, and a
-  bad kernel that falls back through `BootOrder`.
+- Not tested yet: a bad kernel that falls back through `BootOrder`.
 - **envtest** runs the operator's ordering, the skew check, the deadline and
   the conditions against agents that a test plays.
 

@@ -56,6 +56,9 @@ NETWORK = "10.10.0"
 MINUTES = 60 * (10 if KVM else 40)
 NODES = {"cp1": f"{NETWORK}.11", "cp2": f"{NETWORK}.12", "cp3": f"{NETWORK}.13", "worker1": f"{NETWORK}.21"}
 CONTROL_PLANES = [name for name in NODES if name.startswith("cp")]
+# For upgrades, the node installed as nodes were before slot B: it's
+# reinstalled with each release.
+ONE_SLOT = "worker1"
 # The proxy in each node's agent.
 API = "127.0.0.1:7443"
 MAC = {name: f"52:54:00:10:10:{i:02x}" for i, name in enumerate(NODES, 1)}
@@ -461,6 +464,11 @@ class Node:
         # Whether its agent may reboot it, as an upgrade does to commit a slot
         # it only kexec'd into. QEMU exits instead.
         self.reboots = False
+        # Whether the operator may reinstall it, as it upgrades a node with
+        # one slot.
+        self.reinstalls = False
+        # What the installer said, the last time it ran.
+        self.installer = ""
 
     def blank(self):
         """An empty disk, a new TPM and the firmware's first variables: a new
@@ -472,6 +480,17 @@ class Node:
             f.truncate(8 << 30)
         self.variables.unlink(missing_ok=True)
         firmware_variables(self.keys, self.variables)
+
+    def one_slot(self):
+        """Lays its disk out as nodes were installed before slot B: slot A, and
+        /var right after it, with nothing in them. The installer keeps that
+        layout, and nothing converts it."""
+        esp, root, verity, var = ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "4f68bce3-e8cd-4db1-96e7-fbcaf984b709",
+                                  "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5", "4d21b016-b534-45c2-a9fb-5c16e091fd2d")
+        run("sgdisk", "--clear", "-n", "1:1M:+256M", "-t", f"1:{esp}", "-c", "1:crucible-esp",
+            "-n", "2:0:+1024M", "-t", f"2:{root}", "-c", "2:crucible-root-a",
+            "-n", "3:0:+16M", "-t", f"3:{verity}", "-c", "3:crucible-verity-a",
+            "-n", "4:0:0", "-t", f"4:{var}", "-c", "4:crucible-var", self.disk)
 
     def config(self):
         server, network = self.cluster.server, self.cluster.network
@@ -532,6 +551,7 @@ class Node:
         assert saw == INSTALLED, f"{self.name}: {re.findall(REFUSED, self.vm.output())}"
         # QEMU exits instead of rebooting.
         self.vm.wait(r"crucible-init: rebooting into the node")
+        self.installer = self.vm.output()
         self.vm.process.wait(60)
         self.vm.stop()
         self.start()
@@ -547,6 +567,13 @@ class Node:
     def check(self):
         if self.reboots:
             self.revive()
+        if self.reinstalls and self.vm.process.poll() == 0 and \
+                "crucible-agent: rebooting: the operator ordered it, into the installer" in self.vm.output():
+            # The firmware starts the installer it was told to, from the
+            # network, and the boot server gives it the Machine's release's.
+            self.vm.stop()
+            self.start(installer=True)
+            self.installed()
         output = self.vm.output()
         assert not re.search(PANIC, output), f"{self.name} panicked"
         status = self.vm.process.poll()
@@ -1307,9 +1334,10 @@ class Writes:
 def upgrades(program, cluster, checks, nodes, step):
     """The cluster, made on the patch of Kubernetes before the image's, rolls
     forward to the image's release with kexec, one node at a time, while it
-    takes writes. A release whose kubelet never starts stops the rollout at the
-    first node it reaches, and setting the good release again brings that node
-    back."""
+    takes writes. The node with one slot is reinstalled with it instead, and
+    keeps its /var. A release whose kubelet never starts stops the rollout at
+    the first node it reaches, and setting the good release again brings that
+    node back."""
     global KUBERNETES
     image = program.parent
     releases = {name: json.loads((image / path / "release.json").read_text())
@@ -1326,11 +1354,14 @@ def upgrades(program, cluster, checks, nodes, step):
         return json.loads(raw), node
 
     def on(release, names=tuple(NODES), slot=None):
+        """The nodes run the release, from this slot if they have two."""
         for name in names:
             said, node = report(name)
             assert (said["kernel"], said["root"]) == (release["kernel"], release["root"]), f"{name} runs {said}"
-            assert slot is None or said["slot"] == slot, f"{name} runs from slot {said['slot']}"
-            assert said["slots"] == 2 and said["efi"], f"{name} can't switch slots: {said}"
+            slots = 1 if name == ONE_SLOT else 2
+            want = "a" if slots == 1 else slot
+            assert want is None or said["slot"] == want, f"{name} runs from slot {said['slot']}"
+            assert said["slots"] == slots and said["efi"], f"{name} has the wrong slots: {said}"
             ready = next(c for c in node["status"]["conditions"] if c["type"] == "Ready")
             assert ready["status"] == "True", f"{name}: {ready['message']}"
             assert node["status"]["nodeInfo"]["kubeletVersion"] == f"v{release['kubernetes']}", node["status"]["nodeInfo"]
@@ -1374,6 +1405,15 @@ def upgrades(program, cluster, checks, nodes, step):
 
     eventually("every node says it runs the first release from slot A",
                lambda: on(releases["from"], slot="a"), nodes)
+    one_slot = by_name[ONE_SLOT]
+
+    def succeeds(pod):
+        phase = cluster.get(f"/api/v1/namespaces/default/pods/{pod}")["status"]["phase"]
+        assert phase == "Succeeded", f"the pod {pod} is {phase}"
+    on_host(cluster, "upgrade-mark", ONE_SLOT, "mkdir -p /host/var/local && echo kept >/host/var/local/upgrade")
+    eventually(f"{ONE_SLOT} has something on its /var", lambda: succeeds("upgrade-mark"), nodes)
+    cluster.kubectl("delete", "pod", "-n", "default", "upgrade-mark")
+    one_slot.reinstalls = True
     operator = Operator(program, cluster, "Off")
     try:
         roll(releases["from"], "25m")
@@ -1395,11 +1435,16 @@ def upgrades(program, cluster, checks, nodes, step):
         eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
         eventually("nodes are Ready", checks.nodes, nodes)
         eventually("kube-system is ready", checks.system, nodes)
-        said = "".join(n.vm.output() for n in nodes)
+        said = "".join(n.vm.output() for n in nodes if n is not one_slot)
         for line in ("kubeadm from slot b is done", "kexec into slot b"):
-            assert said.count(line) >= len(NODES), f"not every node said {line!r}"
-        step("every node took the new release in slot B with kexec, one at a time, the control-plane nodes "
-             "with its images pulled before they were cordoned, and the cluster took writes")
+            assert said.count(line) >= len(NODES) - 1, f"not every node with two slots said {line!r}"
+        step("every node with two slots took the new release in slot B with kexec, one at a time, the "
+             "control-plane nodes with its images pulled before they were cordoned, and the cluster took writes")
+        assert ", keeping its /var" in one_slot.installer, f"{ONE_SLOT} wasn't reinstalled over its node"
+        on_host(cluster, "upgrade-kept", ONE_SLOT, "grep -x kept /host/var/local/upgrade")
+        eventually(f"{ONE_SLOT} still has it", lambda: succeeds("upgrade-kept"), nodes)
+        cluster.kubectl("delete", "pod", "-n", "default", "upgrade-kept")
+        step(f"{ONE_SLOT}, with one slot, was reinstalled with the new release, and kept its /var")
 
         # The first node, by name, is the one it reaches. Its kubelet keeps
         # exiting, as it should, and its API server with it: the test and the
@@ -1629,6 +1674,8 @@ def main():
         if "restores" in parts:
             cluster.backups = Backups(cluster, image)
         cp1, *others = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
+        if "upgrades" in parts:
+            next(n for n in nodes if n.name == ONE_SLOT).one_slot()
         makers = Path(tmp) / "makers"
         certify_tpm(others[0].work / "tpm", makers)  # the rest have no certificate
         # A site's first machine has no cluster to be recorded in.
