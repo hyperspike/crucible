@@ -1237,8 +1237,9 @@ first control-plane node that's Ready.
 
 ## Certificate renewal
 
-Status: proposed. Item 6 of
-[#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
+Status: the operator's side is built: the reports it reads, its orders
+and `CertificatesValid`. The agent's side and the VM test aren't yet. Item 6
+of [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster that's never upgraded renews its certificates before they expire.
 
 kubeadm's certificates last a year. It renews them on `kubeadm upgrade`, so

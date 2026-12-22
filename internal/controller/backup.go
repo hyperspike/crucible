@@ -55,7 +55,10 @@ const (
 var lastBackup = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 	Name: "crucible_etcd_backup_last_success_timestamp_seconds",
 	Help: "When the latest snapshot of etcd that reached every target was ordered.",
-}, []string{"namespace", "cluster"})
+}, clusterMetricLabels)
+
+// clusterMetricLabels are the labels of a metric about one Cluster.
+var clusterMetricLabels = []string{"namespace", "cluster"}
 
 func init() { metrics.Registry.MustRegister(lastBackup) }
 
