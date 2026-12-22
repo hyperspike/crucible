@@ -9,9 +9,12 @@ shape it:
 - **crucible owns the Kubernetes version.** Clusters are in no release
   channel and node auto-upgrade is off. Changing a Cluster's `version`
   upgrades the control plane, then every NodePool follows it.
-- **No Google service accounts for workloads.** An Identity grants roles
-  directly to the ServiceAccount's federated principal. As with EKS Pod
-  Identity, nothing is annotated in the cluster.
+- **No Google service accounts for workloads, unless they need one.** An
+  Identity grants roles directly to the ServiceAccount's federated
+  principal. As with EKS Pod Identity, nothing is annotated in the cluster.
+  For the few Google APIs that don't accept federated principals, an
+  Identity can have a Google service account its ServiceAccount
+  impersonates instead.
 - **Nodes run with least privilege.** Each Cluster gets a service account for
   its nodes, never the Compute Engine default service account, which is
   Editor on the project.
@@ -23,7 +26,7 @@ shape it:
 | `Network` | A custom-mode VPC network, one subnet in the region with secondary ranges for pods and Services and Private Google Access on, and a Cloud Router with Cloud NAT. |
 | `Cluster` | A regional GKE Standard cluster in the Network's subnet: private nodes, Dataplane V2, Workload Identity, no release channel, and node auto-provisioning if `gcp.nodeAutoprovisioning` is set. Also the service account its nodes run as, with `roles/container.defaultNodeServiceAccount` and `roles/artifactregistry.reader`. |
 | `NodePool` | A GKE node pool in every zone of the cluster, autoscaled by GKE between `minSize` and `maxSize` in total, running as the Cluster's node service account, with auto-repair on and auto-upgrade off. |
-| `Identity` | `spec.gcp.roles`, granted on the project to the ServiceAccount's principal. |
+| `Identity` | `spec.gcp.roles`, granted on the project to the ServiceAccount's principal; or, with `spec.gcp.googleServiceAccount`, a Google service account holding those roles, which only the ServiceAccount may impersonate. |
 
 A GCP network is global and its subnet spans every zone in the region, so a
 Network's `zones` has no effect.
@@ -48,6 +51,7 @@ refuses it unless it is marked as crucible's, for this object:
 | Cloud Router | `<network>-nat` (its NAT config is `crucible-nat`) | description |
 | GKE cluster | the Cluster's name | labels |
 | node service account | `crucible-<cluster>-nodes` | description |
+| an Identity's Google service account | `crucible-id-<identity>` | description |
 | node pool | the NodePool's name | node labels (`resourceLabels`) |
 
 GCP labels can't hold `.` or `/`, so on GKE resources the crucible tags become
@@ -68,7 +72,9 @@ that don't fit are shortened, with a hash added.
 ### Drift
 
 crucible owns the project roles of the members it manages: a Cluster's node
-service account and an Identity's principal. A role granted to one of them
+service account, an Identity's principal and an Identity's Google service
+account. It also owns who may impersonate an Identity's Google service
+account (`roles/iam.workloadIdentityUser` on it): only its ServiceAccount. A role granted to one of them
 by hand is removed on the next reconcile. Conditional bindings are left
 alone, as are other members of the same roles.
 
@@ -165,10 +171,40 @@ Two consequences follow:
   fight over its roles.
 - **A few Google APIs don't accept federated principals.** Google keeps a
   list of the exceptions. A workload that needs one of them needs a Google
-  service account, which crucible doesn't make yet.
+  service account; see below.
 
 An Identity on GCP must list at least one role, and its Cluster must exist
 with Workload Identity on.
+
+### A Google service account
+
+With `googleServiceAccount: true`, crucible makes a Google service account
+for the Identity, `crucible-id-<identity>`, and grants `roles` to it instead
+of to the principal:
+
+```yaml
+  gcp:
+    roles: [roles/dns.admin]
+    googleServiceAccount: true
+```
+
+The ServiceAccount, and nothing else, gets `roles/iam.workloadIdentityUser`
+on that account, as the member
+`serviceAccount:PROJECT_ID.svc.id.goog[NAMESPACE/NAME]`. crucible annotates
+the ServiceAccount with `iam.gke.io/gcp-service-account: <email>`, so GKE's
+metadata server hands its pods the Google service account's credentials.
+`status.principal` is the account's email. The principal keeps no roles of
+its own.
+
+The pool is still shared by the project's clusters, so the same
+ServiceAccount in another cluster in the project can impersonate the account
+too: the advice to give each cluster its own project stands.
+
+Setting `googleServiceAccount` back to `false` grants the roles to the
+principal again and deletes the account. The annotation stays on the
+ServiceAccount, where it would point pods at an account that's gone:
+remove it by hand. crucible-operator's `roles/iam.serviceAccountAdmin`
+covers making these accounts and setting who may impersonate them.
 
 ## Credentials
 
@@ -313,6 +349,8 @@ With `deletionPolicy: Delete`:
 - a NodePool's node pool is deleted, its nodes drained by GKE;
 - a Cluster's GKE cluster is deleted, with any node pools it still has, then
   its node service account and that account's roles;
+- an Identity's roles are removed from its principal, and its Google
+  service account, if it has one, is deleted with its roles;
 - a Network's router, subnet and network are deleted, in that order.
   Firewall rules or load balancers left in the network block this, and the
   error says so.
@@ -322,5 +360,3 @@ With `deletionPolicy: Delete`:
 - `method: Instance`: a Compute Engine VM from a seed image. Only `Function`
   is supported.
 - Seeding a cluster with `endpointAccess: Private`.
-- A Google service account for workloads whose APIs don't accept federated
-  principals.

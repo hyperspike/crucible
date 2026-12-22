@@ -43,18 +43,32 @@ type AWSIdentity struct {
 	InlinePolicy string `json:"inlinePolicy,omitempty"`
 }
 
-// GCPIdentity is the IAM side of an Identity on Google Cloud. crucible
-// grants the roles on the project directly to the ServiceAccount's
-// principal in Workload Identity Federation for GKE. There is no Google
-// service account to impersonate and no ServiceAccount annotation.
+// GCPIdentity is the IAM side of an Identity on Google Cloud. By default
+// crucible grants the roles on the project directly to the
+// ServiceAccount's principal in Workload Identity Federation for GKE, with
+// no Google service account to impersonate and no ServiceAccount
+// annotation. With googleServiceAccount, the roles go to a Google service
+// account that the ServiceAccount impersonates instead.
 type GCPIdentity struct {
 	// roles granted on the project to the ServiceAccount's principal, such
-	// as roles/storage.objectViewer or projects/PROJECT/roles/custom.
-	// crucible owns the principal's unconditional project bindings: a
-	// role granted to it by hand is removed on the next reconcile.
+	// as roles/storage.objectViewer or projects/PROJECT/roles/custom, or to
+	// its Google service account with googleServiceAccount. crucible owns
+	// that member's unconditional project bindings: a role granted to it
+	// by hand is removed on the next reconcile.
 	// +listType=set
 	// +optional
 	Roles []string `json:"roles,omitempty"`
+
+	// googleServiceAccount, when true, makes a Google service account for
+	// the Identity and grants roles to it rather than to the
+	// ServiceAccount's principal. The principal gets
+	// roles/iam.workloadIdentityUser on that account alone, and the
+	// ServiceAccount is annotated iam.gke.io/gcp-service-account, so its
+	// pods get the Google service account's credentials. Use it for the
+	// few Google APIs that don't accept federated principals. Turning it
+	// off deletes the account and grants the roles to the principal again.
+	// +optional
+	GoogleServiceAccount bool `json:"googleServiceAccount,omitempty"`
 }
 
 // AzureRoleAssignment grants a role at a scope.
@@ -114,14 +128,15 @@ type IdentityStatus struct {
 	ManagedStatus `json:",inline"`
 
 	// principal is the cloud identity: a role ARN, a Workload Identity
-	// principal (principal://iam.googleapis.com/...) or a managed
-	// identity's client ID.
+	// principal (principal://iam.googleapis.com/...), a Google service
+	// account's email, or a managed identity's client ID.
 	// +optional
 	Principal string `json:"principal,omitempty"`
 
 	// serviceAccountAnnotations are what the ServiceAccount must carry for
 	// its pods to use this identity, such as Azure workload identity's
-	// client ID. crucible adds them to the ServiceAccount once it exists.
+	// client ID or the Google service account GKE's metadata server
+	// impersonates. crucible adds them to the ServiceAccount once it exists.
 	// +optional
 	ServiceAccountAnnotations map[string]string `json:"serviceAccountAnnotations,omitempty"`
 }

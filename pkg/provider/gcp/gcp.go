@@ -8,9 +8,11 @@
 //   - crucible owns the Kubernetes version. Clusters are enrolled in no
 //     release channel, node auto-upgrade is off, and node pools follow the
 //     control plane when spec.version changes.
-//   - No Google service account per workload. An Identity grants roles
-//     directly to the ServiceAccount's federated principal, so like EKS
-//     Pod Identity nothing is annotated in the cluster.
+//   - No Google service account per workload, unless it needs one. An
+//     Identity grants roles directly to the ServiceAccount's federated
+//     principal, so like EKS Pod Identity nothing is annotated in the
+//     cluster. One for a Google API that doesn't take federated principals
+//     can have a Google service account its ServiceAccount impersonates.
 //   - Nodes run as a least-privilege service account crucible makes for
 //     each Cluster, never the Compute Engine default service account.
 //

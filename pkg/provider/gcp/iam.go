@@ -67,6 +67,18 @@ func memberRoles(pol *crm.Policy, member string) []string {
 	return slices.Compact(roles)
 }
 
+// bindingMembers lists role's unconditional members in pol, sorted.
+func bindingMembers(pol *crm.Policy, role string) []string {
+	var members []string
+	for _, b := range pol.Bindings {
+		if b.Role == role && b.Condition == nil {
+			members = append(members, b.Members...)
+		}
+	}
+	slices.Sort(members)
+	return slices.Compact(members)
+}
+
 // setMemberRoles edits pol so member holds exactly want without a
 // condition, and reports whether anything changed.
 func setMemberRoles(pol *crm.Policy, member string, want []string) bool {

@@ -12,6 +12,7 @@ import (
 	crm "google.golang.org/api/cloudresourcemanager/v3"
 	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/container/v1"
+	"google.golang.org/api/iam/v1"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
@@ -501,6 +502,100 @@ func TestIdentityLifecycle(t *testing.T) {
 	}
 	if !alice || !conditional {
 		t.Errorf("someone else's bindings were removed: alice %v, conditional %v", alice, conditional)
+	}
+}
+
+// TestIdentityGoogleServiceAccount: an Identity with a Google service
+// account grants its roles to that account, lets only its ServiceAccount
+// impersonate it, and asks for the annotation GKE reads. Turning it off
+// gives the roles back to the principal and deletes the account.
+func TestIdentityGoogleServiceAccount(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	readyCluster(t, f)
+	c := f.provider().Identities()
+
+	// It starts as a principal with roles of its own, then switches.
+	id := identity()
+	ensureReady(t, c, id)
+	id.Spec.GCP.GoogleServiceAccount = true
+	obs := ensureReady(t, c, id)
+
+	const email = "crucible-id-external-dns@proj.iam.gserviceaccount.com"
+	const gsaPath = "projects/proj/serviceAccounts/" + email
+	const ksa = "serviceAccount:proj.svc.id.goog[kube-system/external-dns]"
+	if id.Status.Principal != email || obs.ExternalID != email {
+		t.Errorf("principal %q, external ID %q", id.Status.Principal, obs.ExternalID)
+	}
+	if got := id.Status.ServiceAccountAnnotations; len(got) != 1 || got[annotationGSA] != email {
+		t.Errorf("annotations %v", got)
+	}
+	if got := f.crm.rolesOf("serviceAccount:" + email); !slices.Equal(got, []string{roleDNSAdmin}) {
+		t.Errorf("Google service account roles %v", got)
+	}
+	if got := f.crm.rolesOf(externalDNS); len(got) != 0 {
+		t.Errorf("principal kept roles %v", got)
+	}
+	if got := bindingMembers(f.iam.policies[gsaPath], workloadIdentityUser); !slices.Equal(got, []string{ksa}) {
+		t.Errorf("impersonators %v", got)
+	}
+
+	// A fresh operator adopts it.
+	again := identity()
+	again.Spec.GCP.GoogleServiceAccount = true
+	if obs, err := f.provider().Identities().Observe(ctx, again); err != nil || !obs.Ready {
+		t.Fatalf("adoption: %+v, %v", obs, err)
+	}
+
+	// Someone else is let in to impersonate it; crucible takes it away.
+	f.iam.policies[gsaPath].Bindings[0].Members = append(f.iam.policies[gsaPath].Bindings[0].Members, "user:mallory@example.com")
+	if obs, _ := c.Observe(ctx, id); obs.UpToDate {
+		t.Fatal("a hand-granted impersonator went unnoticed")
+	}
+	ensureReady(t, c, id)
+	if got := bindingMembers(f.iam.policies[gsaPath], workloadIdentityUser); !slices.Equal(got, []string{ksa}) {
+		t.Errorf("impersonators %v", got)
+	}
+
+	// Back to the principal.
+	id.Spec.GCP.GoogleServiceAccount = false
+	ensureReady(t, c, id)
+	if id.Status.Principal != externalDNS || len(id.Status.ServiceAccountAnnotations) != 0 {
+		t.Errorf("principal %q, annotations %v", id.Status.Principal, id.Status.ServiceAccountAnnotations)
+	}
+	if got := f.crm.rolesOf(externalDNS); !slices.Equal(got, []string{roleDNSAdmin}) {
+		t.Errorf("principal roles %v", got)
+	}
+	if _, ok := f.iam.accounts[gsaPath]; ok || len(f.crm.rolesOf("serviceAccount:"+email)) != 0 {
+		t.Error("the Google service account, or its roles, are left")
+	}
+
+	// Deleting removes the account and its roles.
+	id.Spec.GCP.GoogleServiceAccount = true
+	ensureReady(t, c, id)
+	deleteAll(t, c, id)
+	if _, ok := f.iam.accounts[gsaPath]; ok || len(f.crm.rolesOf("serviceAccount:"+email)) != 0 || len(f.crm.rolesOf(externalDNS)) != 0 {
+		t.Error("deleting left the account or roles behind")
+	}
+}
+
+// TestIdentityIgnoresOthersServiceAccount: an account of the name crucible
+// would use, but not crucible's, blocks only an Identity that wants one.
+func TestIdentityIgnoresOthersServiceAccount(t *testing.T) {
+	f := newFakeGCP()
+	readyCluster(t, f)
+	const email = "crucible-id-external-dns@proj.iam.gserviceaccount.com"
+	path := "projects/proj/serviceAccounts/" + email
+	f.iam.accounts[path] = &iam.ServiceAccount{Name: path, Email: email, Description: "someone else's"}
+
+	ensureReady(t, f.provider().Identities(), identity())
+	id := identity()
+	id.Spec.GCP.GoogleServiceAccount = true
+	if _, err := provider.Ensure(context.Background(), f.provider().Identities(), id); err == nil || !strings.Contains(err.Error(), "will not adopt") {
+		t.Errorf("ensure: %v", err)
+	}
+	if _, ok := f.iam.accounts[path]; !ok {
+		t.Error("someone else's account was deleted")
 	}
 }
 

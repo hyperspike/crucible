@@ -525,6 +525,8 @@ type fakeIAM struct {
 	// fresh accounts aren't known to other APIs yet: the first policy
 	// write that names one fails, as IAM's eventual consistency makes it.
 	fresh map[string]bool
+	// policies are the accounts' own IAM policies, by path.
+	policies map[string]*crm.Policy
 }
 
 func (f *fakeIAM) byEmail(email string) (*iam.ServiceAccount, bool) {
@@ -573,6 +575,44 @@ func (f *fakeIAM) DeleteServiceAccount(_ context.Context, name string) error {
 		return notFound()
 	}
 	delete(f.accounts, name)
+	delete(f.policies, name)
+	return nil
+}
+
+func (f *fakeIAM) GetServiceAccountPolicy(_ context.Context, name string) (*crm.Policy, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.accounts[name]; !ok {
+		return nil, notFound()
+	}
+	if p, ok := f.policies[name]; ok {
+		return copyPolicy(p), nil
+	}
+	return &crm.Policy{Etag: "0"}, nil
+}
+
+func (f *fakeIAM) SetServiceAccountPolicy(_ context.Context, name string, p *crm.Policy) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.accounts[name]; !ok {
+		return notFound()
+	}
+	have, ok := f.policies[name]
+	if ok && have.Etag != p.Etag {
+		return apiErr(409, "etag mismatch")
+	}
+	for _, b := range p.Bindings {
+		if len(b.Members) == 0 {
+			return apiErr(400, "binding for "+b.Role+" has no members")
+		}
+	}
+	if f.policies == nil {
+		f.policies = map[string]*crm.Policy{}
+	}
+	p = copyPolicy(p)
+	n, _ := strconv.Atoi(p.Etag)
+	p.Etag = strconv.Itoa(n + 1)
+	f.policies[name] = p
 	return nil
 }
 
