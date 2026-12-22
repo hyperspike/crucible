@@ -1216,8 +1216,9 @@ operator must, or the cluster fails in a way nothing above prevents.
 
 ## Backup and restore
 
-Status: snapshots to S3 and to the site servers, and the restore, are
-built. The VM test isn't yet. Item 5 of
+Status: built. Snapshots go to S3 and to the site servers, and a seed
+restores them. VM tests cover losing one control-plane node and losing all
+of them. Item 5 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster comes back after losing one control-plane node, and after losing
 all of them.
@@ -1425,14 +1426,23 @@ first control-plane node that's Ready.
 
 ### How it's tested
 
-- **VM tests** take snapshots to MinIO and to a site server in a cluster of
-  three control-plane nodes, write objects, and then power off all three.
-  A seed restores onto a new machine. The test checks that the objects
-  written before the snapshot are there and the workers come back without
-  being touched. It does the same with one control-plane node.
-- They also check that a snapshot is unreadable without the recovery key,
-  that the operator's credentials can't delete one, and that a snapshot
-  from another cluster is refused.
+- **A VM test** (`node/test/cluster.py`, `restores`) takes a snapshot of a
+  cluster of three control-plane nodes and a worker, to a SeaweedFS bucket and
+  to a site server, and checks that `crucible backup list` lists it in both.
+  It writes something after the snapshot, then powers off all three
+  control-plane nodes. It checks that another recovery key can't open the
+  snapshot, and opens it from the bucket for a seed. The seed restores it
+  onto a new machine in the first node's place. The test then checks:
+  - what was written before the snapshot is there, and what came after is
+    gone;
+  - etcd has one member, and its revision jumped;
+  - the cluster's CA is the old one;
+  - the worker comes back Ready, as the same node, without being touched.
+- **Losing one control-plane node of three** is the `replacements` part of
+  the same test: no snapshot is needed.
+- The test doesn't check that the operator's credentials can't delete a
+  snapshot: SeaweedFS can't allow writing without deleting. A snapshot from
+  another cluster being refused is covered by Go's tests of the seed.
 - **envtest** runs the operator's schedule, its orders and the `BackedUp`
   condition against agents that a test plays.
 
