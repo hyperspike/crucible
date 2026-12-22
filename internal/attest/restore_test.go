@@ -126,7 +126,13 @@ func TestOnlyAMachineThatRestoresThatClusterGetsTheSnapshot(t *testing.T) {
 	g.Expect(w.grant(g)).To(BeNil(), "it joins")
 	w.config(g, w.id(), "Restore", "sha256:"+string(bytes.Repeat([]byte("0"), 64)))
 	g.Expect(w.grant(g)).To(BeNil(), "another cluster's CA")
-	w.config(g, "cd"+w.id()[2:], "Restore", restoreCA)
+	// Another machine's ID: the same but for its first character, which is
+	// never what it was.
+	other := "0"
+	if w.id()[0] == '0' {
+		other = "1"
+	}
+	w.config(g, other+w.id()[1:], "Restore", restoreCA)
 	g.Expect(w.grant(g)).To(BeNil(), "another machine's config")
 	g.Expect(os.WriteFile(filepath.Join(w.restore.Machines, w.id()+".json"), []byte("{}"), 0o600)).To(Succeed())
 	g.Expect(w.grant(g)).To(BeNil(), "a config the site didn't sign")
