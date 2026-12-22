@@ -620,6 +620,11 @@ type GCPClusterStatus struct {
 	// PROJECT_ID.svc.id.goog. Every cluster in a project shares it.
 	// +optional
 	WorkloadPool string `json:"workloadPool,omitempty"`
+	// dnsEndpoint is the control plane's DNS-based endpoint. It is how a
+	// cluster with endpointAccess Private is reached from outside its
+	// network, with Google credentials that IAM allows to connect.
+	// +optional
+	DNSEndpoint string `json:"dnsEndpoint,omitempty"`
 }
 
 // Default address ranges of an AKS cluster's pods and Services.

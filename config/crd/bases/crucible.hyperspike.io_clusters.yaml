@@ -684,6 +684,12 @@ spec:
                 description: gcp is what the GKE cluster's workloads need to know
                   about it.
                 properties:
+                  dnsEndpoint:
+                    description: |-
+                      dnsEndpoint is the control plane's DNS-based endpoint. It is how a
+                      cluster with endpointAccess Private is reached from outside its
+                      network, with Google credentials that IAM allows to connect.
+                    type: string
                   nodeServiceAccount:
                     description: |-
                       nodeServiceAccount is the email of the Google service account the
