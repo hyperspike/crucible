@@ -35,7 +35,21 @@ rules:
   - get
   - list
   - patch
+  - update
   - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+- apiGroups:
+  - ""
+  resources:
+  - pods/eviction
+  verbs:
+  - create
 - apiGroups:
   - ""
   resources:
@@ -93,6 +107,14 @@ rules:
   - crucible.hyperspike.io
   resources:
   - machines
+  verbs:
+  - get
+  - list
+  - patch
+  - watch
+- apiGroups:
+  - crucible.hyperspike.io
+  resources:
   - providerconfigs
   verbs:
   - get

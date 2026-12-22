@@ -917,9 +917,27 @@ changes the cluster's add-ons, not the design.
 
 ![Rolling out a new node image](img/self-managed-upgrade.png)
 
-Status: proposed, not built. Item 7 of
+Status: the operator's rollout and the boot server's releases are built
+(see [Upgrades](resources.md#upgrades) for how to use them); the node's
+side is under way. Item 7 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster upgrades itself under load, and a bad release stops the rollout.
+
+Decided as it was built:
+
+- `status.release.upgrading` is a list, so workers can go
+  `maxUnavailable` at a time; control-plane nodes still go one at a time,
+  and before any worker.
+- The operator sets a `Machine`'s `spec.release` for every node it
+  upgrades, not only those it reinstalls, so a repair later reinstalls the
+  release the node is meant to have.
+- A node that isn't Ready holds the rollout up rather than being skipped:
+  repair is what brings it back.
+- The boot server accepts attestation from every kernel it serves, and
+  checks each against its `release.json`.
+- Only `crucible netboot`'s own DHCP gives a machine its release's
+  installer; a router that sends the boot options itself gives the
+  default.
 
 A node changes only by moving to another release: a signed kernel and its
 root. The cluster's operator moves one node at a time, control-plane nodes
@@ -1055,7 +1073,7 @@ spec:
 status:
   release:
     nodes: {cp1: <kernel digest>, ...}
-    upgrading: {node: w2, id: ..., before: ...}
+    upgrading: [{node: w2, id: ..., method: Kexec, before: ...}]
   conditions:
     - type: Upgraded           # False with a reason while a rollout runs or has stopped
 ```

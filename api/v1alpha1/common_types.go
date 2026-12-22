@@ -49,6 +49,10 @@ const (
 	// when the latest snapshot that reached every target is older than
 	// twice the schedule, or there's none.
 	ConditionBackedUp = "BackedUp"
+	// ConditionUpgraded is on a self-managed Cluster with a release: True
+	// once every node runs it, False while it's rolled out, or when the
+	// rollout is refused or stopped, with the reason.
+	ConditionUpgraded = "Upgraded"
 )
 
 // Labels and tags crucible puts on what it creates.

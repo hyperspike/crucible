@@ -136,6 +136,15 @@ spec:
                 maxLength: 64
                 pattern: ^[A-Za-z0-9.:_-]*$
                 type: string
+              release:
+                description: |-
+                  release is the kernel digest of the release the boot server's installer
+                  writes the next time this machine boots it, from its directory of
+                  releases. Unset, it's the boot server's own. The operator sets it as it
+                  rolls a release out by reinstalling, so that a node repaired in the
+                  middle of a rollout is reinstalled with the release it's meant to have.
+                pattern: ^[0-9a-f]{64}$
+                type: string
               retired:
                 description: |-
                   retired takes the machine out of the cluster for good, such as when it's

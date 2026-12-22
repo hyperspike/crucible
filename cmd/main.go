@@ -98,6 +98,8 @@ func main() {
 		"How long to repair nothing after the operator or the API server starts.")
 	etcdBackup := flag.Bool("etcd-backup", true,
 		"Take snapshots of etcd for self-managed Clusters with spec.selfManaged.backup.")
+	nodeUpgrades := flag.Bool("node-upgrades", true,
+		"Roll the release in spec.selfManaged.release of self-managed Clusters out over their nodes.")
 	networkDevices := flag.Bool("network-devices", true,
 		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
 			"as its NetworkDevices say.")
@@ -220,6 +222,7 @@ func main() {
 		// Off, it leaves NetworkDevices alone, and Nodes unwatched.
 		NetworkDevices: *networkDevices,
 		Backup:         *etcdBackup,
+		Upgrades:       *nodeUpgrades,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

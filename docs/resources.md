@@ -192,6 +192,90 @@ many for a majority ([how it works](self-managed.md#restoring)):
    and [retire](node-trust.md#replacing-a-control-plane-node) the lost
    control-plane nodes' `Machine`s so that new ones can join.
 
+### Upgrades
+
+A self-managed cluster's operator moves its nodes to the release that
+`spec.selfManaged.release` names, one at a time, control-plane nodes first.
+See [Upgrades](self-managed.md#upgrades) for the design. Without the field
+it leaves the nodes alone; `--node-upgrades=false` turns it off for the
+whole operator.
+
+1. Build the release: `make node-image` writes it, with `release.json`.
+2. Give it to the site servers. `crucible netboot --images` takes a
+   directory of releases: its top is the release blank machines get, and
+   each subdirectory with a `release.json` another. Each is served under
+   `/images/<kernel digest>/`, and the boot server gives tokens to every
+   kernel it serves. Add the kernel to the key servers' cluster files too
+   (`--kernel`), or the first node can't get its boot key: it stays shut,
+   misses its deadline, and the rollout stops.
+
+   ```text
+   dist/releases/            # --images
+     installer.signed.efi    # the release blank machines get
+     kernel.signed.efi
+     root.erofs
+     release.json
+     r4/                     # another, from its own `make node-image`
+       installer.signed.efi
+       kernel.signed.efi
+       root.erofs
+       release.json
+   ```
+
+3. Copy `release.json` into the `Cluster`, and set `spec.version` to its
+   Kubernetes minor:
+
+   ```yaml
+   spec:
+     version: "1.37"
+     selfManaged:
+       release:
+         version: 1.37.4-r4
+         kubernetes: 1.37.4
+         blocks: 262144
+         root: <hex>
+         kernel: <hex>
+       upgrade:                # all optional
+         method: Kexec         # or Reboot, or Reinstall
+         maxUnavailable: 1     # workers at once
+         nodeDeadline: 30m
+   ```
+
+For each node, the operator cordons it, drains it through the Eviction API
+(PodDisruptionBudgets hold it up; DaemonSets' and static pods stay), and
+orders it to take the release. A node with two slots that can set the
+firmware's boot variables takes it into its other slot and kexecs into it,
+or reboots with `method: Reboot`. A node installed with one slot, or
+without them, or every node with `method: Reinstall`, is reinstalled: the
+operator sets its `Machine`'s `spec.release`, which makes the boot server
+give that machine the release's installer, and reboots it into the
+installer as repair does. `spec.release` stays set, so a node repaired
+later is reinstalled with the release it's meant to have. A node counts as
+upgraded once it reports the release's kernel and root, is Ready, and its
+kubelet is the release's version; then it's uncordoned.
+
+`status.release` says what each node runs and which are being upgraded,
+and the `Upgraded` condition how the rollout stands:
+
+| Reason | Means |
+| --- | --- |
+| `UpToDate` | Every node runs the release. |
+| `RollingOut` | Nodes are being drained or taking it. |
+| `Waiting` | For a node to be Ready, for one to renew its certificates, or, with backups on, for a snapshot newer than the rollout's start before the first control-plane node. |
+| `VersionMismatch` | The release's Kubernetes isn't of `spec.version`. |
+| `SkipsMinor` | It's more than one minor ahead of a node's kubelet. Go one minor at a time. |
+| `NodeFailed` | A node refused the release, couldn't be drained, or wasn't back on it, Ready, by its deadline. The rollout stops there, and the node stays cordoned. |
+
+To go on after `NodeFailed`, fix the node and set the release again, or
+set the one before to go back: either is a rollout of its own. Repair
+leaves a node alone while it's being upgraded, until its deadline.
+
+Only DHCP from `crucible netboot` gives a machine its own release's
+installer. A site whose router answers the boot options itself (`--dhcp
+off`, such as RouterOS's option 67) gives every machine the default
+installer, so reinstall upgrades there need the release at the top of
+`--images`.
+
 ## Seed
 
 On a hub only. Asks the hub to bootstrap one workload cluster; see

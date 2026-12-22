@@ -255,6 +255,71 @@ spec:
                     required:
                     - targets
                     type: object
+                  release:
+                    description: |-
+                      release is the node image every node is to run. Changing it rolls the
+                      new release out, one node at a time, control-plane nodes first; setting
+                      the one before again rolls back. Unset, nodes keep what they run.
+                    properties:
+                      blocks:
+                        description: blocks is how many 4 KiB blocks the root has.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      kernel:
+                        description: |-
+                          kernel is the Authenticode digest of the signed kernel, in lower-case
+                          hex. The site servers serve the release under it.
+                        pattern: ^[0-9a-f]{64}$
+                        type: string
+                      kubernetes:
+                        description: |-
+                          kubernetes is the version of the release's kubelet and kubeadm, such
+                          as 1.37.4. Its minor has to be spec.version's.
+                        pattern: ^[0-9]+\.[0-9]+\.[0-9]+$
+                        type: string
+                      root:
+                        description: root is the root's dm-verity hash, in lower-case
+                          hex.
+                        pattern: ^[0-9a-f]{64}$
+                        type: string
+                      version:
+                        description: version names the release, for people. Nothing
+                          checks it.
+                        maxLength: 64
+                        type: string
+                    required:
+                    - blocks
+                    - kernel
+                    - kubernetes
+                    - root
+                    type: object
+                  upgrade:
+                    description: upgrade says how a release is rolled out.
+                    properties:
+                      maxUnavailable:
+                        default: 1
+                        description: |-
+                          maxUnavailable is how many workers are upgraded at once. Control-plane
+                          nodes always go one at a time.
+                        format: int32
+                        minimum: 1
+                        type: integer
+                      method:
+                        default: Kexec
+                        description: method is how each node takes it.
+                        enum:
+                        - Kexec
+                        - Reboot
+                        - Reinstall
+                        type: string
+                      nodeDeadline:
+                        default: 30m
+                        description: |-
+                          nodeDeadline is how long a node has to come back on the release, from
+                          its order. One that doesn't stops the rollout.
+                        type: string
+                    type: object
                 type: object
               version:
                 description: |-
@@ -484,6 +549,63 @@ spec:
                   reconciled.
                 format: int64
                 type: integer
+              release:
+                description: |-
+                  release is where the rollout of spec.selfManaged.release is, rebuilt
+                  from what each node says it runs.
+                properties:
+                  kernel:
+                    description: kernel is the release the rollout is of, so a new
+                      one starts anew.
+                    type: string
+                  lastFailure:
+                    description: |-
+                      lastFailure says why the rollout stopped, until it's done or the
+                      release changes.
+                    type: string
+                  nodes:
+                    additionalProperties:
+                      type: string
+                    description: nodes is the kernel digest of the release each node
+                      says it runs.
+                    type: object
+                  started:
+                    description: started is when the rollout of spec.selfManaged.release
+                      began.
+                    format: date-time
+                    type: string
+                  upgrading:
+                    description: |-
+                      upgrading are the nodes ordered to take the release, and not back on it
+                      yet.
+                    items:
+                      description: NodeUpgradeOrder is an order to one node.
+                      properties:
+                        before:
+                          description: before is when it has to be back on the release.
+                          format: date-time
+                          type: string
+                        id:
+                          description: id of the order.
+                          type: string
+                        method:
+                          description: method it takes the release by.
+                          enum:
+                          - Kexec
+                          - Reboot
+                          - Reinstall
+                          type: string
+                        node:
+                          description: node that was ordered.
+                          type: string
+                      required:
+                      - before
+                      - id
+                      - method
+                      - node
+                      type: object
+                    type: array
+                type: object
               serviceCIDR:
                 description: |-
                   serviceCIDR is the range the cluster's Service addresses come from.
