@@ -104,10 +104,20 @@ func TestChooseNext(t *testing.T) {
 	if next, _ := choose([]nodeState{w1, w2, w3}, open, busy, 2); names(next) != "w2" {
 		t.Errorf("one worker under way: %s, want w2", names(next))
 	}
+	// A control-plane node that's down already goes first: taking it can't
+	// take etcd's quorum, and it's how a bad release is undone.
 	down := upgradeNode("cp2", true, false, "v1.35.2", old)
-	if next, why := choose([]nodeState{cp1, down}, nil, map[string]bool{}, 1); len(next) != 0 ||
+	if next, why := choose([]nodeState{cp1, down}, nil, map[string]bool{}, 1); names(next) != down.node.Name || why != "" {
+		t.Errorf("with cp2 down: %s %q, want cp2", names(next), why)
+	}
+	if next, why := choose([]nodeState{cp1, down, w1}, []v1alpha1.NodeUpgradeOrder{{Node: "w1"}},
+		map[string]bool{"w1": true}, 2); len(next) != 0 {
+		t.Errorf("with cp2 down and w1 under way: %s %q, want none", names(next), why)
+	}
+	mute := upgradeNode(down.node.Name, true, false, "v1.35.2", "")
+	if next, why := choose([]nodeState{cp1, mute}, nil, map[string]bool{}, 1); len(next) != 0 ||
 		!strings.Contains(why, "cp2") {
-		t.Errorf("with cp2 down: %s %q", names(next), why)
+		t.Errorf("with cp2 down and silent: %s %q", names(next), why)
 	}
 	silent := upgradeNode(cp1Name, true, true, "v1.35.2", "")
 	if _, why := choose([]nodeState{silent}, nil, map[string]bool{}, 1); !strings.Contains(why, "doesn't say") {

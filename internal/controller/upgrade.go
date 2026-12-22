@@ -355,11 +355,16 @@ func choose(pending []nodeState, upgrading []v1alpha1.NodeUpgradeOrder, busy map
 	if limit <= 0 || len(candidates) == 0 {
 		return nil, ""
 	}
-	// Every control-plane node has to be Ready before anything changes: one
-	// more down could take etcd's quorum.
+	// Every other control-plane node has to be Ready before one changes: one
+	// more down could take etcd's quorum. One that's down already, as a
+	// node a bad release left is, can go first: taking it changes nothing
+	// for the others. That's how a person goes back from a bad release.
 	for _, s := range pending {
 		if s.controlPlane() && !s.ready() && !busy[s.node.Name] {
-			return nil, fmt.Sprintf("Waiting for control-plane node %s to be Ready.", s.node.Name)
+			if s.report == nil || controlPlaneBusy || len(upgrading) > 0 {
+				return nil, fmt.Sprintf("Waiting for control-plane node %s to be Ready.", s.node.Name)
+			}
+			return []nodeState{s}, ""
 		}
 	}
 	var next []nodeState
@@ -476,10 +481,15 @@ func (r *UpgradeReconciler) drain(ctx context.Context, n *corev1.Node) (bool, er
 		if !evictable(p) {
 			continue
 		}
-		left++
 		if !p.DeletionTimestamp.IsZero() {
+			// A kubelet that's down can't finish deleting it, and doesn't
+			// run it either.
+			if ready, _ := readiness(n); ready {
+				left++
+			}
 			continue
 		}
+		left++
 		eviction := &policyv1.Eviction{}
 		eviction.Name, eviction.Namespace = p.Name, p.Namespace
 		err := r.Client.SubResource("eviction").Create(ctx, p, eviction)
