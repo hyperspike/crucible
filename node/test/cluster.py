@@ -587,6 +587,7 @@ class Backups:
         run("openssl", "genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256", "-out", self.key)
         self.public = base64.b64encode(run("openssl", "pkey", "-in", self.key, "-pubout", "-outform", "DER")).decode()
         self.kept = self.work / "kept"
+        self.kept.mkdir()  # crucible backup serve makes only each cluster's
         self.processes = []
 
     def servers(self, boot):
