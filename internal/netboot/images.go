@@ -16,15 +16,34 @@ const InstallerPath = "/images/installer.efi"
 
 // The files of a release that a machine fetches, by the name `make
 // node-image` gives them. Nothing else in the directory is served.
-var imageFiles = []string{"installer.signed.efi", "kernel.signed.efi", "root.erofs"}
+var imageFiles = []string{signedInstaller, signedKernel, rootFile}
+
+// signedInstaller is the installer's file, served at InstallerPath.
+const (
+	signedInstaller = "installer.signed.efi"
+	signedKernel    = "kernel.signed.efi"
+	rootFile        = "root.erofs"
+)
 
 // machineFile is a machine's ID and .json. The ID is the SHA-256 of its TPM's
 // endorsement key, in lower-case hex.
 var machineFile = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
 
+// releaseFiles are what's served of each release in the directory of
+// releases, under /images/<kernel digest>/, by the name they're served as.
+var releaseFiles = map[string]string{
+	"installer.efi": signedInstaller,
+	signedKernel:    signedKernel,
+	rootFile:        rootFile,
+	releaseFile:     releaseFile,
+}
+
 // Handler serves a release's files under /images/, from the directory the node
 // image was built into, and <machines>/<machine ID>.json, each machine's
-// signed config (see pkg/machineconfig).
+// signed config (see pkg/machineconfig). Every release in the directory, the
+// one at its top too, is also served under /images/<kernel digest>/, so
+// nodes can fetch the one they're upgraded to, and a machine be given its
+// Machine's (see Releases).
 //
 // The signature keeps a config from being changed, not from being read. A
 // machine's ID is no secret and it doesn't prove yet that it's the one, so
@@ -43,7 +62,7 @@ func Handler(dir, machines string, log *slog.Logger) (http.Handler, error) {
 		// ServeFile handles HEAD, which the firmware sends first to learn
 		// the size, and ranges, so a cut-off download can resume.
 		served := "/images/" + name
-		if name == "installer.signed.efi" {
+		if name == signedInstaller {
 			served = InstallerPath
 		}
 		mux.HandleFunc("GET "+served, func(w http.ResponseWriter, r *http.Request) {
@@ -52,6 +71,35 @@ func Handler(dir, machines string, log *slog.Logger) (http.Handler, error) {
 			http.ServeFile(w, r, path)
 		})
 	}
+	releases, err := Releases(dir)
+	if err != nil {
+		return nil, fmt.Errorf("node images: %w", err)
+	}
+	byKernel := map[string]Release{}
+	for _, r := range releases {
+		for _, name := range releaseFiles {
+			path := filepath.Join(r.Dir, name)
+			if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() {
+				return nil, fmt.Errorf("release %s: %s is missing", r.Kernel, path)
+			}
+		}
+		byKernel[r.Kernel] = r
+	}
+	mux.HandleFunc("GET /images/{kernel}/{file}", func(w http.ResponseWriter, r *http.Request) {
+		release, ok := byKernel[r.PathValue("kernel")]
+		name, known := releaseFiles[r.PathValue("file")]
+		if !ok || !known {
+			http.NotFound(w, r)
+			return
+		}
+		log.Info("serving", "release", release.Kernel, "file", name, "method", r.Method, "to", r.RemoteAddr)
+		if name == releaseFile {
+			w.Header().Set("Content-Type", "application/json")
+		} else {
+			w.Header().Set("Content-Type", "application/octet-stream")
+		}
+		http.ServeFile(w, r, filepath.Join(release.Dir, name))
+	})
 	mux.HandleFunc("GET /machines/{file}", func(w http.ResponseWriter, r *http.Request) {
 		file := r.PathValue("file")
 		if !machineFile.MatchString(file) {

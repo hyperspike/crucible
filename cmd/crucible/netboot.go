@@ -9,6 +9,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -103,6 +104,18 @@ func runNetboot(ctx context.Context, args []string) error {
 			return err
 		}
 		s.Attest = server
+	}
+	if a.namespace != "" {
+		c, err := clusterClient()
+		if err != nil {
+			return err
+		}
+		machines := attest.Cluster{Client: c, Namespace: a.namespace}
+		s.Release = func(mac net.HardwareAddr) (string, error) {
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			return machines.Release(ctx, mac)
+		}
 	}
 	if (*restore == "") != (*seedKey == "") || *restore != "" && s.Attest == nil {
 		return errors.New("--restore and --seed-key go together, and need --secrets or --namespace")
@@ -215,7 +228,19 @@ func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, er
 	if policy.Certificate, err = x509.ParseCertificate(der); err != nil {
 		return nil, fmt.Errorf("%s: %w", a.certificate, err)
 	}
-	for _, path := range []string{filepath.Join(images, "kernel.signed.efi"), a.previous} {
+	// Nodes may run any release this server serves, as it's upgraded to it,
+	// and the one before.
+	releases, err := netboot.Releases(images)
+	if err != nil {
+		return nil, err
+	}
+	type kernel struct{ path, want string }
+	kernels := []kernel{{path: filepath.Join(images, "kernel.signed.efi")}, {path: a.previous}}
+	for _, r := range releases {
+		kernels = append(kernels, kernel{path: filepath.Join(r.Dir, "kernel.signed.efi"), want: r.Kernel})
+	}
+	for _, k := range kernels {
+		path, want := k.path, k.want
 		if path == "" {
 			continue
 		}
@@ -226,6 +251,12 @@ func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, er
 		digest, err := attest.KernelDigest(kernel)
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if want != "" && fmt.Sprintf("%x", digest) != want {
+			return nil, fmt.Errorf("%s: its digest is %x, and its release.json says %s", path, digest, want)
+		}
+		if slices.Contains(policy.Kernels, digest) {
+			continue
 		}
 		policy.Kernels = append(policy.Kernels, digest)
 	}

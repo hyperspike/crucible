@@ -109,6 +109,7 @@ const (
 	reasonRetired        = "Retired"
 	reasonStillReady     = "RetiredButReady"
 	reasonRetiring       = "Retiring"
+	reasonUpgrading      = "Upgrading"
 )
 
 var brokenMachines = prometheus.NewGaugeVec(prometheus.GaugeOpts{
@@ -408,6 +409,10 @@ func (o RepairOptions) decide(now, since time.Time, nodes []corev1.Node, machine
 			say(reasonReady, "the node is Ready")
 		case v.machine.Spec.Paused:
 			say(reasonPaused, "the node isn't Ready, and repairs are paused")
+		case upgrading(node, now):
+			// It's down on purpose; a rollout that goes wrong stops at
+			// the deadline, and then repair may have it.
+			say(reasonUpgrading, "the node is taking a new release, and has until its deadline")
 		case v.repair != nil && v.repair.Step == v1alpha1.RepairSetAside:
 			say(underWay(v.repair.Step))
 		case o.isUnderWay(now, v.machine):

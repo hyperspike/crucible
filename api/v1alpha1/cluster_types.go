@@ -116,6 +116,16 @@ type SelfManagedCluster struct {
 	// the defaults apply.
 	// +optional
 	Certificates *SelfManagedCertificates `json:"certificates,omitempty"`
+
+	// release is the node image every node is to run. Changing it rolls the
+	// new release out, one node at a time, control-plane nodes first; setting
+	// the one before again rolls back. Unset, nodes keep what they run.
+	// +optional
+	Release *NodeRelease `json:"release,omitempty"`
+
+	// upgrade says how a release is rolled out.
+	// +optional
+	Upgrade *NodeUpgrade `json:"upgrade,omitempty"`
 }
 
 // SelfManagedCertificates is when the operator orders a control-plane
@@ -212,6 +222,143 @@ type CertificateRenewal struct {
 	// expires is when the earliest of them runs out now.
 	// +optional
 	Expires *metav1.Time `json:"expires,omitempty"`
+}
+
+// NodeRelease is a signed kernel and its root, as `make node-image` writes
+// them to release.json. A new root always comes with a new kernel, whose
+// signed command line names the root's hash.
+type NodeRelease struct {
+	// version names the release, for people. Nothing checks it.
+	// +kubebuilder:validation:MaxLength=64
+	// +optional
+	Version string `json:"version,omitempty"`
+
+	// kubernetes is the version of the release's kubelet and kubeadm, such
+	// as 1.37.4. Its minor has to be spec.version's.
+	// +kubebuilder:validation:Pattern=`^[0-9]+\.[0-9]+\.[0-9]+$`
+	// +required
+	Kubernetes string `json:"kubernetes"`
+
+	// blocks is how many 4 KiB blocks the root has.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	Blocks int64 `json:"blocks"`
+
+	// root is the root's dm-verity hash, in lower-case hex.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +required
+	Root string `json:"root"`
+
+	// kernel is the Authenticode digest of the signed kernel, in lower-case
+	// hex. The site servers serve the release under it.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +required
+	Kernel string `json:"kernel"`
+}
+
+// UpgradeMethod is how a node takes a new release.
+// +kubebuilder:validation:Enum=Kexec;Reboot;Reinstall
+type UpgradeMethod string
+
+const (
+	// UpgradeKexec writes the other slot and kexecs into it: the fastest.
+	UpgradeKexec UpgradeMethod = "Kexec"
+	// UpgradeReboot writes the other slot and reboots through the firmware,
+	// for hardware where kexec is unreliable.
+	UpgradeReboot UpgradeMethod = "Reboot"
+	// UpgradeReinstall has the boot server's installer write the release,
+	// keeping /var. Nodes with one slot, or whose firmware variables can't be
+	// written, are upgraded this way whatever the method.
+	UpgradeReinstall UpgradeMethod = "Reinstall"
+)
+
+// NodeUpgrade says how a release is rolled out.
+type NodeUpgrade struct {
+	// method is how each node takes it.
+	// +kubebuilder:default=Kexec
+	// +optional
+	Method UpgradeMethod `json:"method,omitempty"`
+
+	// maxUnavailable is how many workers are upgraded at once. Control-plane
+	// nodes always go one at a time.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxUnavailable int32 `json:"maxUnavailable,omitempty"`
+
+	// nodeDeadline is how long a node has to come back on the release, from
+	// its order. One that doesn't stops the rollout.
+	// +kubebuilder:default="30m"
+	// +optional
+	NodeDeadline *metav1.Duration `json:"nodeDeadline,omitempty"`
+}
+
+// MethodOrDefault is how nodes take a release.
+func (u *NodeUpgrade) MethodOrDefault() UpgradeMethod {
+	if u == nil || u.Method == "" {
+		return UpgradeKexec
+	}
+	return u.Method
+}
+
+// MaxUnavailableOrDefault is how many workers go at once.
+func (u *NodeUpgrade) MaxUnavailableOrDefault() int {
+	if u == nil || u.MaxUnavailable < 1 {
+		return 1
+	}
+	return int(u.MaxUnavailable)
+}
+
+// NodeDeadlineOrDefault is how long a node has.
+func (u *NodeUpgrade) NodeDeadlineOrDefault() time.Duration {
+	if u == nil || u.NodeDeadline == nil || u.NodeDeadline.Duration <= 0 {
+		return 30 * time.Minute
+	}
+	return u.NodeDeadline.Duration
+}
+
+// ReleaseStatus is where a rollout is.
+type ReleaseStatus struct {
+	// nodes is the kernel digest of the release each node says it runs.
+	// +optional
+	Nodes map[string]string `json:"nodes,omitempty"`
+
+	// upgrading are the nodes ordered to take the release, and not back on it
+	// yet.
+	// +optional
+	Upgrading []NodeUpgradeOrder `json:"upgrading,omitempty"`
+
+	// started is when the rollout of spec.selfManaged.release began.
+	// +optional
+	Started *metav1.Time `json:"started,omitempty"`
+
+	// kernel is the release the rollout is of, so a new one starts anew.
+	// +optional
+	Kernel string `json:"kernel,omitempty"`
+
+	// lastFailure says why the rollout stopped, until it's done or the
+	// release changes.
+	// +optional
+	LastFailure string `json:"lastFailure,omitempty"`
+}
+
+// NodeUpgradeOrder is an order to one node.
+type NodeUpgradeOrder struct {
+	// node that was ordered.
+	// +required
+	Node string `json:"node"`
+
+	// id of the order.
+	// +required
+	ID string `json:"id"`
+
+	// method it takes the release by.
+	// +required
+	Method UpgradeMethod `json:"method"`
+
+	// before is when it has to be back on the release.
+	// +required
+	Before metav1.Time `json:"before"`
 }
 
 // EtcdBackup is where and how often etcd's snapshots go. A snapshot holds
@@ -538,6 +685,11 @@ type ClusterStatus struct {
 	// certificates, and their renewal.
 	// +optional
 	Certificates *CertificatesStatus `json:"certificates,omitempty"`
+
+	// release is where the rollout of spec.selfManaged.release is, rebuilt
+	// from what each node says it runs.
+	// +optional
+	Release *ReleaseStatus `json:"release,omitempty"`
 }
 
 // +kubebuilder:object:root=true

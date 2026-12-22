@@ -101,6 +101,8 @@ func main() {
 	certificateRenewal := flag.Bool("certificate-renewal", true,
 		"Have the control-plane nodes of self-managed Clusters renew kubeadm's certificates, one at a time, "+
 			"before they run out.")
+	nodeUpgrades := flag.Bool("node-upgrades", true,
+		"Roll the release in spec.selfManaged.release of self-managed Clusters out over their nodes.")
 	networkDevices := flag.Bool("network-devices", true,
 		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
 			"as its NetworkDevices say.")
@@ -224,6 +226,7 @@ func main() {
 		NetworkDevices: *networkDevices,
 		Backup:         *etcdBackup,
 		Certificates:   *certificateRenewal,
+		Upgrades:       *nodeUpgrades,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

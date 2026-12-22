@@ -54,6 +54,10 @@ const (
 	// spec.selfManaged.certificates.renewBefore, or no node has said when
 	// its certificates run out.
 	ConditionCertificatesValid = "CertificatesValid"
+	// ConditionUpgraded is on a self-managed Cluster with a release: True
+	// once every node runs it, False while it's rolled out, or when the
+	// rollout is refused or stopped, with the reason.
+	ConditionUpgraded = "Upgraded"
 )
 
 // Labels and tags crucible puts on what it creates.

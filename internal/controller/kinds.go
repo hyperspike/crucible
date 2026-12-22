@@ -143,6 +143,8 @@ type Options struct {
 	// Certificates has self-managed Clusters' control-plane nodes renew
 	// kubeadm's certificates before they run out.
 	Certificates bool
+	// Upgrades rolls self-managed Clusters' releases out over their nodes.
+	Upgrades bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -194,6 +196,11 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 	if opts.Certificates {
 		if err := (&CertificatesReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.Upgrades {
+		if err := (&UpgradeReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}

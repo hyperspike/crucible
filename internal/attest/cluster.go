@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"net"
 	"slices"
 	"strings"
 	"time"
@@ -168,6 +169,25 @@ func bootstrapToken(machine string, now time.Time) *corev1.Secret {
 // Made implements Machines. The cluster with the Machines is there already.
 func (Cluster) Made(context.Context, Identity, NewCluster) error {
 	return errors.New("this boot server belongs to a cluster, and its machines can't make another")
+}
+
+// Release is the kernel digest of the release the Machine with a network
+// card's address is to be installed with, or "" if it names none or there's
+// no such Machine. The boot server gives that machine that release's
+// installer.
+func (c Cluster) Release(ctx context.Context, mac net.HardwareAddr) (string, error) {
+	var machines v1alpha1.MachineList
+	if err := c.Client.List(ctx, &machines, client.InNamespace(c.Namespace)); err != nil {
+		return "", err
+	}
+	for _, m := range machines.Items {
+		for _, a := range m.Status.MACs {
+			if strings.EqualFold(a, mac.String()) {
+				return m.Spec.Release, nil
+			}
+		}
+	}
+	return "", nil
 }
 
 func (c Cluster) get(ctx context.Context, id string) (*v1alpha1.Machine, error) {

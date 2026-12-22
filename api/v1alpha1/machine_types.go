@@ -75,6 +75,15 @@ type MachineSpec struct {
 	// repair a node that's off, or that doesn't follow orders.
 	// +optional
 	BMC *BMC `json:"bmc,omitempty"`
+
+	// release is the kernel digest of the release the boot server's installer
+	// writes the next time this machine boots it, from its directory of
+	// releases. Unset, it's the boot server's own. The operator sets it as it
+	// rolls a release out by reinstalling, so that a node repaired in the
+	// middle of a rollout is reinstalled with the release it's meant to have.
+	// +kubebuilder:validation:Pattern=`^[0-9a-f]{64}$`
+	// +optional
+	Release string `json:"release,omitempty"`
 }
 
 // BMC is how to reach a machine's management controller, over Redfish.
@@ -166,6 +175,14 @@ const (
 	// AnnotationRenewedCertificates is the node's answer: a
 	// CertificateRenewalReport, as JSON.
 	AnnotationRenewedCertificates = "crucible.hyperspike.io/renewed-certificates"
+	// AnnotationRelease is what the node's agent says it runs: a
+	// ReleaseReport, as JSON.
+	AnnotationRelease = "crucible.hyperspike.io/release"
+	// AnnotationUpgrade orders a node with two slots to take a release: an
+	// UpgradeOrder, as JSON.
+	AnnotationUpgrade = "crucible.hyperspike.io/upgrade"
+	// AnnotationUpgraded is the node's answer: an UpgradeReport, as JSON.
+	AnnotationUpgraded = "crucible.hyperspike.io/upgraded"
 )
 
 // CertificatesExpiry is what AnnotationCertificatesExpire holds.
@@ -194,6 +211,55 @@ type CertificateRenewalReport struct {
 	// the renewal, in RFC 3339.
 	Expires string `json:"expires,omitempty"`
 	// Error says why they weren't renewed.
+	Error string `json:"error,omitempty"`
+}
+
+// ReleaseReport is what AnnotationRelease holds.
+type ReleaseReport struct {
+	// Kernel is the Authenticode digest of the kernel the node booted.
+	Kernel string `json:"kernel"`
+	// Root is the dm-verity hash of the root it runs.
+	Root string `json:"root"`
+	// Slot is the slot it booted, "a" or "b".
+	Slot string `json:"slot,omitempty"`
+	// Committed is whether that slot is the one the firmware starts.
+	Committed bool `json:"committed,omitempty"`
+	// Slots is how many slots the disk has: nodes installed before slot B
+	// have one.
+	Slots int `json:"slots,omitempty"`
+	// EFI is whether the agent can write BootNext and BootOrder.
+	EFI bool `json:"efi,omitempty"`
+}
+
+// UpgradeOrder is what AnnotationUpgrade holds.
+type UpgradeOrder struct {
+	// ID names the order.
+	ID string `json:"id"`
+	// Before is when it runs out, in Unix time.
+	Before int64 `json:"before"`
+	// Method is Kexec or Reboot.
+	Method UpgradeMethod `json:"method"`
+	// Kubeadm is "apply" on the first control-plane node to take a new
+	// Kubernetes version, "node" on every other, or "".
+	Kubeadm string `json:"kubeadm"`
+	// Kubernetes is the release's version, such as 1.37.4.
+	Kubernetes string `json:"kubernetes"`
+	// Release is what to write to the other slot.
+	Release UpgradeRelease `json:"release"`
+}
+
+// UpgradeRelease is a release, as an order names it.
+type UpgradeRelease struct {
+	Blocks int64  `json:"blocks"`
+	Root   string `json:"root"`
+	Kernel string `json:"kernel"`
+}
+
+// UpgradeReport is what AnnotationUpgraded holds.
+type UpgradeReport struct {
+	// ID is the order's.
+	ID string `json:"id"`
+	// Error says why the node didn't take the release.
 	Error string `json:"error,omitempty"`
 }
 
