@@ -87,39 +87,44 @@ pub struct Report {
     pub error: String,
 }
 
-/// The earliest of the node's certificates, if it has any yet.
+/// The earliest of the certificates a renewal renews, on a control-plane
+/// node; on a worker, which has none of them, kubelet's. A control-plane
+/// node's own kubelet certificate is left out: `kubeadm certs renew` doesn't
+/// move it, so with it in, the earliest might never move however often the
+/// operator ordered a renewal. If its rotation fails, kubelet stops talking
+/// to the API server and the node goes NotReady, which shows anyway.
 pub fn earliest() -> Result<Option<Expiry>> {
     earliest_in(Path::new(KUBERNETES), Path::new(KUBELET))
 }
 
 fn earliest_in(root: &Path, kubelet: &Path) -> Result<Option<Expiry>> {
-    let mut found: Option<Expiry> = None;
-    let mut consider = |file: String, pem: &[u8]| -> Result<()> {
-        let certificate = Certificate::from_pem(first_certificate(pem).ok_or(format!("{file} has no certificate"))?)
-            .map_err(|e| format!("{file}: {e}"))?;
-        let after = certificate.tbs_certificate().validity().not_after;
-        let unix = after.to_unix_duration().as_secs();
-        if found.as_ref().is_none_or(|f| unix < f.unix) {
-            found = Some(Expiry { time: after.to_date_time().to_string(), file, unix });
-        }
-        Ok(())
-    };
+    let mut found: Vec<Expiry> = Vec::new();
     for name in CERTIFICATES {
         if let Some(pem) = read(&root.join(name))? {
-            consider(name.into(), &pem)?;
+            found.push(expiry(name.into(), &pem)?);
         }
     }
     for name in KUBECONFIGS {
         if let Some(config) = read(&root.join(name))?
             && let Some(pem) = embedded(&String::from_utf8_lossy(&config))
         {
-            consider(name.into(), &pem)?;
+            found.push(expiry(name.into(), &pem)?);
         }
     }
-    if let Some(pem) = read(kubelet)? {
-        consider(kubelet.display().to_string(), &pem)?;
+    if found.is_empty()
+        && let Some(pem) = read(kubelet)?
+    {
+        found.push(expiry(kubelet.display().to_string(), &pem)?);
     }
-    Ok(found)
+    Ok(found.into_iter().min_by_key(|e| e.unix))
+}
+
+/// When the first certificate in a PEM file runs out.
+fn expiry(file: String, pem: &[u8]) -> Result<Expiry> {
+    let certificate = Certificate::from_pem(first_certificate(pem).ok_or(format!("{file} has no certificate"))?)
+        .map_err(|e| format!("{file}: {e}"))?;
+    let after = certificate.tbs_certificate().validity().not_after;
+    Ok(Expiry { time: after.to_date_time().to_string(), file, unix: after.to_unix_duration().as_secs() })
 }
 
 fn read(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -320,7 +325,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_earliest_of_files_kubeconfigs_and_kubelets() {
+    fn finds_the_earliest_of_files_and_kubeconfigs_or_else_kubelets() {
         let dir = std::env::temp_dir().join(format!("crucible-certs-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let (root, kubelet) = (dir.join("kubernetes"), dir.join("kubelet.pem"));
@@ -332,6 +337,16 @@ mod tests {
         let found = earliest_in(&root, &kubelet).unwrap().unwrap();
         assert_eq!((found.file.as_str(), found.unix), ("pki/etcd/peer.crt", T + 21 * DAY));
         assert_eq!(found.time, rfc3339(T + 21 * DAY));
+
+        // A worker has only kubelet's, whose file has its key after the
+        // certificate.
+        let worker = dir.join("worker");
+        write(
+            &kubelet,
+            &(certificate(&ca, T + 5 * DAY) + "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"),
+        );
+        let found = earliest_in(&worker, &kubelet).unwrap().unwrap();
+        assert_eq!((found.file, found.unix), (kubelet.display().to_string(), T + 6 * DAY));
         assert!(found.time.ends_with('Z') && found.time.contains('T'), "{}", found.time);
 
         let data = STANDARD.encode(certificate(&ca, T + 10 * DAY));
@@ -346,15 +361,8 @@ mod tests {
             &root.join("kubelet.conf"),
             "users:\n- user:\n    client-certificate: /var/lib/kubelet/pki/kubelet-client-current.pem\n",
         );
+        // kubelet's, earlier still, isn't one a renewal renews.
         assert_eq!(earliest_in(&root, &kubelet).unwrap().unwrap().file, "admin.conf");
-
-        // kubelet's file has its key after the certificate.
-        write(
-            &kubelet,
-            &(certificate(&ca, T + 5 * DAY) + "-----BEGIN EC PRIVATE KEY-----\nAAAA\n-----END EC PRIVATE KEY-----\n"),
-        );
-        let found = earliest_in(&root, &kubelet).unwrap().unwrap();
-        assert_eq!((found.file, found.unix), (kubelet.display().to_string(), T + 6 * DAY));
 
         write(&root.join("pki/front-proxy-client.crt"), "not a certificate");
         assert!(earliest_in(&root, &kubelet).is_err(), "a broken file is reported, not passed over");
