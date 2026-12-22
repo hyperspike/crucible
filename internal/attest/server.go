@@ -381,7 +381,13 @@ func (s *Server) finish(ctx context.Context, body []byte) (string, []byte, error
 	if err := policy.validate(); err != nil {
 		return session.machine.ID, nil, err
 	}
-	if err := policy.check(req.PCRs, req.EventLog); err != nil {
+	// A node uploads snapshots long after it closed PCR 14, which stops a pod
+	// that gets root from asking for secrets in its name. An upload is no
+	// secret: the token takes one snapshot, named for this machine, and root
+	// on a control-plane node has etcd's data and the cluster's keys already.
+	// So asking for that alone, the PCR may be closed.
+	uploadOnly := slices.Equal(req.Want, []Secret{WantBackup})
+	if err := policy.check(req.PCRs, req.EventLog, uploadOnly); err != nil {
 		return session.machine.ID, nil, fmt.Errorf("what it booted: %w", err)
 	}
 	if len(req.Cluster) > 0 {
