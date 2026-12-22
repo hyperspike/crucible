@@ -190,6 +190,30 @@ func TestAControlPlaneNodeSendsASnapshot(t *testing.T) {
 	g.Expect(code).To(Equal(http.StatusForbidden))
 }
 
+// A node that runs has closed PCR 14 long ago, and can still send its
+// snapshots, but asks for nothing else so.
+func TestANodeThatClosedPCR14SendsSnapshotsAndNothingElse(t *testing.T) {
+	g := NewWithT(t)
+	w := newBackupWorld(t, g)
+	closePCR := func() {
+		closed := sha256.Sum256([]byte("crucible attest closed\n"))
+		again := sha256.Sum256(append(w.pcrs[firmwarePCRs], closed[:]...))
+		w.pcrs[firmwarePCRs] = again[:]
+	}
+	closePCR()
+	later := w.snapshot(g, "20270101T010000Z", w.id())
+	g.Expect(w.send(g, later)).To(Equal("one/20270101T010000Z.backup"), "with PCR 14 closed")
+	digest := sha256.Sum256(later)
+	g.Expect(w.attest(g, func(r *finishRequest) {
+		r.Want, r.BackupDigest, r.BackupSize = []Secret{WantBackup, WantJoinToken}, digest[:], int64(len(later))
+	})).To(BeNil(), "a secret as well, with PCR 14 closed")
+	closePCR()
+	g.Expect(w.token(g, later)).To(BeEmpty(), "closed twice")
+	w.boot([]byte("another site"), w.good())
+	closePCR()
+	g.Expect(w.token(g, later)).To(BeEmpty(), "another site's config, closed")
+}
+
 func TestOnlyControlPlaneNodesThatArentWithdrawnSendSnapshots(t *testing.T) {
 	g := NewWithT(t)
 	w := newBackupWorld(t, g)

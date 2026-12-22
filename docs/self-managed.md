@@ -117,15 +117,21 @@ has:
 - **`BootNext`** names an entry to boot **once**. The firmware clears it as
   it boots, so a failed boot falls back to `BootOrder`.
 
-An in-place upgrade:
+Each slot has a boot entry of its own, `crucible-a` and `crucible-b`, for
+its kernel on the EFI system partition. An in-place upgrade:
 
 1. The agent writes the new kernel and root to the inactive slot, after
-   checking the image's signature, and creates or updates that slot's boot
-   entry.
-2. It sets `BootNext` to the new slot, and `crucible-init` reboots (kexec
-   and soft-reboot skip the firmware; see [Upgrades](#upgrades)).
-3. If the new slot comes up and kubelet is Ready, the agent moves it to the
-   front of `BootOrder`. The upgrade is committed.
+   checking them against the release it was ordered to take, and creates or
+   updates that slot's boot entry.
+2. It sets `BootNext` to the new slot, and `crucible-init` kexecs into it,
+   or reboots (see [Upgrades](#upgrades)).
+3. The first time the new slot comes up through the firmware and kubelet is
+   Ready, the agent moves it to the front of `BootOrder` and copies its
+   kernel to `EFI/BOOT/BOOTX64.EFI`. The upgrade is committed. After a kexec
+   that waits for the next full reboot, because the firmware never started
+   the slot ([Kexec](node-trust.md#kexec)). Until then the old slot is the
+   way back, so it isn't written over: the next upgrade of a node that has
+   one uncommitted does a full reboot first.
 4. If it never gets there, the next boot follows `BootOrder` back to the
    old slot. A kernel panic reboots on its own (`panic=` on the command
    line), and a hang is reset by the hardware watchdog, which
@@ -240,7 +246,7 @@ with, and can't be given an older kernel that was also signed.
    an empty disk or to one that has a node on it, so Rook's are left alone;
 6. writes the first slot, its boot entry and `BootOrder`, and the kernel last,
    so a machine that loses power halfway boots from the network again. The
-   second slot stays empty until the first upgrade;
+   second slot stays empty until the first [upgrade](#the-disks-layout);
 7. reboots into the installed node, which joins with kubeadm.
 
 Step 2 and the attestation in step 3 aren't built yet, and the boot server
@@ -911,53 +917,259 @@ changes the cluster's add-ons, not the design.
 
 ![Rolling out a new node image](img/self-managed-upgrade.png)
 
-Every node change is a rollout that the cluster's operator drives, one node
-at a time (or `maxUnavailable` at a time for workers):
+Status: proposed, not built. Item 7 of
+[#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
+cluster upgrades itself under load, and a bad release stops the rollout.
 
-1. Cordon and drain the node.
-2. For control-plane nodes, check that etcd is healthy and has quorum
-   without this member (skipped for Kine).
-3. Apply the change, using the pool's strategy:
-   - **Replace**: create a new machine from the new image and config, wait
-     for it to be Ready, then delete the old one.
-   - **InPlace**: the operator calls the node agent's `Upgrade`. The agent
-     writes the inactive slot, then asks `crucible-init` for one of:
-     - **kexec** into the new slot's kernel if the kernel changed. This skips
-       firmware and POST, so the reboot takes seconds.
-     - **soft-reboot** if only userspace changed. `crucible-init` stops
-       every service, switches root into the new slot and re-executes
-       itself, without restarting the kernel.
-     - **a full reboot** where kexec is unreliable, or when the pool says
-       so.
-4. Wait for kubelet to be Ready and for the agent to commit the slot
-   (see [Booting without a bootloader](#booting-without-a-bootloader)).
-5. Uncordon and move on to the next node.
+A node changes only by moving to another release: a signed kernel and its
+root. The cluster's operator moves one node at a time, control-plane nodes
+first.
 
-A failed step stops the rollout and sets a condition on the NodePool or
-Cluster. Neither kexec nor soft-reboot keeps containers running: both
-restart userspace, so the drain is never skipped. Live kernel patching is
-out of scope.
+### What a release is
 
-**Replace** is the default on clouds, where a new VM is as fast as an
-in-place upgrade and leaves nothing behind. **InPlace** pays off on bare
-metal and dedicated servers, where reprovisioning is slow or needs a
-person. Each provider declares which strategies it supports.
+A release is what the installer's command line already names
+(`crucible.install=`): the root's size in blocks, its dm-verity hash, and
+the Authenticode digest of its signed kernel. The kernel's own command line,
+which Secure Boot covers, carries the root's hash, so a new root always
+means a new kernel. With them goes the Kubernetes version the root's kubelet
+and kubeadm are.
 
-kexec is unreliable with some GPUs, NICs and firmware, which is why
-the reboot method is a per-pool setting.
+`make node-image` writes them to `release.json` next to the image, so a
+person copies them rather than types them.
 
-**Kubernetes versions.** A new image is only half of a Kubernetes upgrade;
-the control plane's static pods and kubelet configuration change through
-kubeadm. When an image moves to a new Kubernetes version, the agent runs:
+**A release isn't signed apart from its kernel.** The kernel is signed with
+the site's Secure Boot key, and the root is checked against the hash in the
+kernel's command line. So a node needs no new key to trust one:
 
-- `kubeadm upgrade apply` on the first control-plane node to take it;
+- The agent checks that the kernel's digest and the root's hash are the ones
+  in its order before it writes anything.
+- `kexec_file_load` checks the kernel's signature against the keys the
+  firmware trusts ([Kexec](node-trust.md#kexec)), and the firmware does on a
+  full reboot.
+- A root that doesn't match fails dm-verity, and the boot falls back.
+
+The release's Kubernetes version isn't covered by anything. The operator
+reads it only to order the rollout, and checks it against what each node's
+kubelet then reports.
+
+**Which releases a node may run is the site's choice, not the cluster's.**
+Any release signed with the site's key boots until it's
+[revoked](node-trust.md#revocation). The [key
+server](node-trust.md#a-key-from-the-network) and the boot server give keys and tokens
+only to the kernels in their files, the current one and the one before. A
+person adds the new release there before setting it on the `Cluster`. The
+operator can't check that, so the first node is the test: if it can't get
+its boot key it stays shut, misses its deadline, and the rollout stops.
+
+**Where nodes get it.** The site servers serve each release they have under
+`/images/<kernel digest>/`, as they serve the one the installer takes now:
+`kernel.signed.efi`, `root.erofs` and the release's installer. `crucible
+netboot --images` takes a directory of releases. The agent fetches from the
+servers in its machine config, the same ones it attests to. Everything is
+checked by hash, so where it came from doesn't matter.
+
+### Two ways onto a node
+
+**A/B slots, with kexec.** The default, and the fast one.
+
+1. The agent fetches the release into the inactive slot's partitions, checks
+   the root's hash as it writes it, and sets the partitions' UUIDs from that
+   hash (see [The image](#the-image)). It writes the kernel to the EFI system
+   partition as that slot's file, and makes or updates the slot's boot
+   entry.
+2. If the Kubernetes version changes, it runs kubeadm from the new root
+   (below).
+3. It sets `BootNext` to the new slot and asks `crucible-init` to kexec into
+   the new kernel. The node is back in seconds, without firmware or POST.
+4. Once kubelet is Ready and the agent is healthy, it reports the release it
+   runs. The slot isn't committed yet: see [Kexec](node-trust.md#kexec) and
+   [Booting without a bootloader](#booting-without-a-bootloader).
+
+There's no soft-reboot, which the first sketch had for a change to the root
+alone. The running kernel's command line names its own root's hash, so it
+can't switch to another root and still check it.
+
+**A full reboot** instead of kexec where kexec is unreliable (some GPUs, NICs
+and firmware), or where the Cluster says so. The firmware then takes
+`BootNext`, and a node that comes up healthy commits the slot at once.
+
+**Reinstall over the network.** The operator orders the node into the
+installer, as [repair](node-trust.md#repair) does (`reboot-to: installer`),
+and the boot server serves it the new release's installer. That writes the
+new root and kernel and keeps `/var`, as every reinstall does. It's slower,
+needs the boot server for every upgrade, and the way back is another
+reinstall. It's used:
+
+- for nodes installed before slot B existed (below);
+- where the agent can't write the firmware's variables, or the firmware
+  ignores `BootNext` or `BootOrder`, which the agent reports on its `Node`;
+- where the Cluster says so.
+
+The boot server serves each machine the release its `Machine` names.
+The operator sets that as it rolls out, so a node that's repaired in the
+middle of a rollout is reinstalled with the release it's meant to have, not
+one out of turn.
+
+### The disk's layout
+
+Slot B is added after slot A, before `/var`:
+
+| Partition | Size |
+| --- | --- |
+| `crucible-esp` | 256 MiB, or 260 with 4 KiB blocks |
+| `crucible-root-a`, `crucible-verity-a` | 1 GiB, 16 MiB |
+| `crucible-root-b`, `crucible-verity-b` | 1 GiB, 16 MiB |
+| `crucible-var` | the rest |
+
+The installer writes slot A and leaves slot B empty. The EFI system
+partition holds a kernel for each slot, `EFI/crucible/a.efi` and `b.efi`,
+and the committed one again at `EFI/BOOT/BOOTX64.EFI`, so a machine that lost
+its boot entries still boots. The agent writes it through the kernel's own
+FAT driver, mounted only while it does.
+
+**Nodes installed before this have one slot**, and `/var` right after it.
+Moving `/var` to make room would mean wiping it, so the installer doesn't:
+a reinstall keeps the old layout, and those nodes upgrade by reinstalling.
+A person who wants them on A/B retires and wipes them one at a time, as for
+a [replacement](node-trust.md#replacing-a-control-plane-node). Nothing is in
+production, so nothing converts them in place.
+
+### The rollout
+
+The `Cluster` names the release, and how it's taken:
+
+```yaml
+kind: Cluster
+spec:
+  selfManaged:
+    release:
+      version: 1.37.4-r3        # for people; not checked
+      kubernetes: 1.37.4
+      blocks: 262144
+      root: <the root's dm-verity hash, hex>
+      kernel: <the signed kernel's Authenticode digest, hex>
+    upgrade:
+      method: Kexec            # Kexec | Reboot | Reinstall
+      maxUnavailable: 1        # workers; control-plane nodes go one at a time
+      nodeDeadline: 30m
+status:
+  release:
+    nodes: {cp1: <kernel digest>, ...}
+    upgrading: {node: w2, id: ..., before: ...}
+  conditions:
+    - type: Upgraded           # False with a reason while a rollout runs or has stopped
+```
+
+There's no `NodePool` for bare metal yet, so this is the whole cluster's;
+pools get `upgrade` of their own when they come.
+
+The operator rebuilds where the rollout is from the release each `Node`
+reports, never from its own status, which a restore can bring back from
+before. For each node that isn't on the release, control-plane nodes first:
+
+1. **Checks it may.** The release's Kubernetes minor is the `Cluster`'s
+   `spec.version`, it's at most one minor ahead of every node's kubelet, every control-plane node is Ready, and, if the
+   cluster takes backups, a snapshot newer than the rollout's start reached
+   every target. A cluster asked to skip a minor gets `Upgraded` False,
+   `SkipsMinor`, and nothing moves.
+2. **Cordons and drains it**, respecting PodDisruptionBudgets and never
+   forcing a drain ([with Ceph](on-prem.md#upgrades-with-ceph-running)).
+3. **Orders it**, on its `Node`, as for a backup: an ID, the release, the
+   method, what kubeadm is to do, and a deadline.
+4. **Waits** until the node is Ready, its kubelet has the release's version,
+   and its agent says it runs the release. Then it uncordons it and moves
+   on.
+
+Workers go `maxUnavailable` at a time, once every control-plane node has the
+release.
+
+**A control-plane node checks etcd itself.** The operator has no etcd
+certificate. Before it changes anything, the agent of the node being
+upgraded asks etcd, with the certificate it already holds, that every member
+is healthy and none is a learner. If not, it answers with an error and does
+nothing, as when it [removes a
+member](node-trust.md#replacing-a-control-plane-node).
+
+**Kubernetes versions.** The new root has the new kubeadm, so the agent
+mounts the new slot read-only through dm-verity and runs its kubeadm
+*before* the node switches. The control plane's static pods are then new
+while kubelet is still old, which Kubernetes' skew policy allows; the other
+way round isn't.
+
+- `kubeadm upgrade apply` on the first control-plane node to take a version;
 - `kubeadm upgrade node` on every other node, control plane first, then
   workers.
 
-The operator follows Kubernetes' version skew policy: one minor version at
-a time, and every control-plane node before any worker. A Cluster asked to
-skip a minor version is refused with a condition, not upgraded twice
-behind the user's back.
+A release with the same Kubernetes version runs no kubeadm. The
+control-plane images the new version needs are pulled before the node is
+drained, so a slow registry doesn't keep it cordoned.
+
+### When a release is bad
+
+A node that misses its deadline, comes back on the old release, or comes back
+without its kubelet Ready stops the rollout: `Upgraded` goes False with
+`NodeFailed` and the node's name, and no other node is touched. The node is
+left as it is for a person to look at; repair doesn't run on a node that's
+being upgraded until the deadline has passed.
+
+A node falls back to its old slot by itself when the new one can't start:
+
+- a kernel panic reboots (`panic=` on the command line), and the hardware
+  watchdog resets a hang, since `crucible-init` feeds it only while the node
+  is healthy;
+- the firmware takes `BootNext` once, and then follows `BootOrder` back to
+  the committed slot.
+
+After a kexec, `BootNext` still names the new slot, so a node that hangs
+boots it once more through the firmware before it falls back.
+
+**Going back** is setting the old release on the `Cluster` again. The
+upgraded nodes still have it in their other slot, so they switch without
+fetching anything; reinstalled nodes reinstall it. Within a Kubernetes
+minor that works at any point. Across one, it works only until the first
+`kubeadm upgrade apply` has succeeded, because kubeadm doesn't take the
+control plane down a minor. After that, the way out is a fixed release, or
+a [restore](#restoring).
+
+### With the other day 2 work
+
+- **Certificates.** `kubeadm upgrade` renews a control-plane node's
+  certificates, so a node that's upgraded needs no renewal for a year. The
+  operator never orders a renewal and an upgrade on the same node at once.
+- **Backups.** A rollout over control-plane nodes waits for a fresh snapshot.
+- **A restore** comes back with the `Cluster` of the snapshot, release
+  included, and the machine it restores onto runs what the seed served it.
+  The seed has to serve the release the snapshot's cluster ran, which the
+  snapshot records, because kubeadm can't start an older control plane on
+  newer data. The operator then sees each node's own release and goes on
+  from there. Orders from before have run out.
+- **Firmware updates** use `BootNext` too, so a node never has one in flight
+  with an upgrade.
+
+### How it's tested
+
+- **VM tests** build two releases of the image, the second with a newer
+  Kubernetes patch. The cluster of three control-plane nodes and a worker
+  rolls forward to it with kexec while a workload writes to it, and the
+  test checks that no write is lost and that each node runs the new release
+  from slot B. It rolls back by setting the old release.
+- A third release has a kernel that never brings kubelet up. The first node
+  falls back to its old slot, the rollout stops with `NodeFailed`, and no
+  other node changes.
+- A node installed with one slot upgrades by reinstalling, and keeps `/var`.
+- **envtest** runs the operator's ordering, the skew check, the deadline and
+  the conditions against agents that a test plays.
+
+### Not in this
+
+- **Live kernel patching.** Every change restarts the node's userspace, so
+  the drain is never skipped.
+- **Converting old disks to A/B** in place.
+- **Choosing releases automatically.** A person sets each one.
+- **Image registries.** Releases come from the site servers only; publishing
+  and fetching them from elsewhere is in the open question below.
+- **Clouds**, which replace machines with ones of the new image (`Replace`)
+  and never switch slots.
 
 ## Day 2
 
@@ -971,10 +1183,10 @@ operator must, or the cluster fails in a way nothing above prevents.
   backed up.
 - **Certificate expiry.** kubeadm's certificates last a year and are
   renewed on upgrade, so a cluster that isn't upgraded for a year stops.
-  The operator renews them ahead of expiry (`kubeadm certs renew`, then a
-  restart of the control-plane static pods) whether or not an upgrade is
-  due, and does the same for agent certificates from the machine CA. The
-  CAs themselves last ten years, and rotating them is an open question.
+  The operator has each control-plane node renew them ahead of expiry, one
+  at a time, whether or not an upgrade is due. See [Certificate
+  renewal](#certificate-renewal). The CAs themselves last ten years, and
+  rotating them is an open question.
 - **Break-glass access.** crucible-operator runs inside the cluster, so when
   the whole cluster is down nothing drives recovery. A `crucible node`
   CLI talks to the agents' gRPC APIs directly, with a machine-CA client
@@ -1028,7 +1240,8 @@ it.
   tokens. Without them, a restored cluster would need new certificates on
   every node and new kubeconfigs for everyone.
 - **Where it came from**: the cluster, the node, etcd's revision, the time,
-  and the CA's hash.
+  and the CA's hash. [Upgrades](#with-the-other-day-2-work) add the release
+  the node ran.
 
 A [separate events store](#a-separate-store-for-events) isn't in it.
 
@@ -1245,6 +1458,157 @@ first control-plane node that's Ready.
   Rook's and Velero's job.
 - **Clouds.** A managed control plane is backed up by its cloud.
 
+## Certificate renewal
+
+Status: the operator's side is built: the reports it reads, its orders
+and `CertificatesValid`. The agent's side and the VM test aren't yet. Item 6
+of [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
+cluster that's never upgraded renews its certificates before they expire.
+
+kubeadm's certificates last a year. It renews them on `kubeadm upgrade`, so
+a cluster that's upgraded more often than that never notices. One that
+isn't stops: first the API server can't reach etcd, then nothing can reach
+the API server. A cluster shouldn't have to be upgraded to keep running.
+
+### Which certificates
+
+| Certificate | Where | Who renews it |
+| --- | --- | --- |
+| The API server's, its clients' for kubelets and etcd, the front proxy's client | Control-plane nodes, `/etc/kubernetes/pki` | This: `kubeadm certs renew` |
+| etcd's server, peer and health-check certificates | Control-plane nodes, `/etc/kubernetes/pki/etcd` | This |
+| `admin.conf`, `super-admin.conf`, `controller-manager.conf`, `scheduler.conf` | Control-plane nodes, `/etc/kubernetes` | This |
+| kubelet's client certificate | Every node, `/var/lib/kubelet/pki` | kubelet itself |
+| kubelet's serving certificate | Every node | Nobody, and nothing checks it |
+| The CAs | Control-plane nodes | Nobody yet: ten years, an [open question](#open-questions) |
+| The admin's certificate from the first node, or from a restore | The person or the seed | Nobody: it lasts a day |
+
+**kubelet renews its own client certificate.** kubeadm's default
+`KubeletConfiguration` has `rotateCertificates: true`, and crucible's sets
+only the cgroup driver, so it stays on. kubelet asks for a new certificate
+through a CSR at a random point between 70% and 90% of the old one's life, the controller
+manager signs it with the cluster's CA, and kubeadm's RBAC approves it.
+`kubelet.conf` points at the file kubelet rotates, so `kubeadm certs renew`
+leaves it alone. This is how workers renew everything they have. It needs
+the API server, so a node that's off for most of a year comes back with an
+expired certificate and must be reinstalled, as a node that's lost its
+`/var` is.
+
+**kubelet's serving certificate** is one it signs itself, at its first
+start, for a year. The API server doesn't check it, and kubelet doesn't
+renew it. Anything that does check it, such as metrics-server without
+`--kubelet-insecure-tls`, needs `serverTLSBootstrap` and an approver of
+serving CSRs. That's not in this.
+
+### Who renews them
+
+**A control-plane node's agent, on the operator's order,** one node at a
+time, as it [takes a snapshot](#who-takes-it). Renewing restarts the
+control plane's pods, and doing it on two nodes at once could take the API
+server or etcd's quorum away. Only control-plane nodes have the CA keys
+kubeadm signs with. The operator doesn't get them.
+
+1. **Every node's agent says when its certificates run out,** on its own
+   `Node`, each time it looks for orders: the earliest `notAfter` of
+   everything in the table above that's on the node, and which file it is.
+   It reads the files itself, as `kubeadm certs check-expiration` would.
+   Workers report too, so a kubelet whose rotation is failing shows up.
+2. **The operator orders a renewal** when a control-plane node's earliest
+   certificate expires within `renewBefore`, 30 days by default. It picks
+   the one that expires first, of those that are Ready, and orders no
+   other while that order is open.
+3. **The agent renews.** It checks that etcd is healthy and has quorum
+   without its own member, as an upgrade does, and refuses the order if not.
+   Then it runs `kubeadm certs renew all` and restarts the static pods one
+   at a time: etcd, the API server, the controller manager, the scheduler.
+   It moves each manifest out of `/etc/kubernetes/manifests`, waits for
+   kubelet to stop the pod, moves it back, and waits for the component to
+   answer on its local health endpoint (etcd's `/health`, the others'
+   `/livez` or `/healthz`) before the next. The agent's [API
+   proxy](#more-control-plane-nodes) leaves the node's own API server out
+   while it's down.
+4. **The agent answers** on its `Node` with the order's ID, the new
+   earliest `notAfter`, and an error or `""`. The operator writes it to the
+   `Cluster`'s status, takes the order off, and moves on to the next node
+   that's due.
+
+`kubeadm certs renew` keeps each certificate's key and names, so nothing
+that trusts the CA notices. The admin's kubeconfig in `admin.conf` is
+renewed too, and the operator never reads it.
+
+**An order runs out** after 15 minutes. A renewal that fails, or an order
+that runs out, is ordered again an hour later, from whichever node expires
+first then. **No renewal is ordered while any control-plane node isn't
+Ready**: restarting etcd on another node could leave it without a quorum,
+as two of three members would be down. The renewals wait until it's back,
+or until a person retires it, and `CertificatesValid` says so if that takes
+too long. kubeadm needs only the CA keys,
+which are on the node, so a node whose certificates have already expired
+still renews; it gets the order through the proxy from any other
+control-plane node's API server.
+
+**A restore** brings back the orders and answers of the time of the
+snapshot. Their deadlines have run out, so the agent ignores them. The
+restored node's `kubeadm init` makes new certificates for a year, and its
+agent reports them anew.
+
+**When every control-plane node is past expiry,** nothing can order a
+renewal, because no API server answers. That only happens to a cluster
+whose operator hasn't run for the month before. The agent then renews by
+itself, once a certificate on its node has less than a day left and no
+order has come: a cluster where all the API servers restart together is
+better than one that's stopped.
+
+### The API
+
+```yaml
+kind: Cluster
+spec:
+  selfManaged:
+    certificates:
+      renewBefore: 720h       # 30 days, the default
+status:
+  certificates:
+    expires: {node: cp2, time: ..., file: apiserver.crt}   # the earliest of all
+    ordered: {id: ..., node: ..., before: ...}
+    lastRenewed: {node: ..., time: ..., expires: ...}
+    lastFailure: ...
+  conditions:
+    - type: CertificatesValid
+```
+
+`CertificatesValid` turns false when any node's earliest certificate
+expires within half of `renewBefore`, so someone is told while there's
+still time, and says which node. A worker counts, because its kubelet should
+have rotated by then.
+
+**What the operator and the agent say to each other**, on the `Node`:
+`crucible.hyperspike.io/certificates-expire` is the agent's report, as
+JSON: the time and the file. `crucible.hyperspike.io/renew-certificates` is
+the order: an ID and when it runs out. `crucible.hyperspike.io/renewed-certificates`
+is the answer: the ID, the new earliest time, and an error or `""`.
+
+### How it's tested
+
+- **A VM test** sets `renewBefore` longer than a year, so every
+  control-plane node is due at once. It checks that they renew one at a
+  time, that each one's certificates now run out later, and that the API
+  server answers and objects can be written throughout.
+- It also stops one control-plane node first, and checks that nothing is
+  renewed until it's back, and then every node is.
+- **envtest** runs the operator's choice of node, its orders, the retries
+  and `CertificatesValid` against agents that a test plays.
+- **Unit tests** in the agent read the expiry of the files kubeadm writes,
+  and refuse an order that has run out or would leave etcd without quorum.
+
+### Not in this
+
+- **Rotating the CAs**, the Kubernetes one or the machine CA. They last ten
+  years. See [Open questions](#open-questions).
+- **kubelet's serving certificates**, signed by the cluster's CA. Above.
+- **The admin's certificates** people use. They come from the CA by
+  whatever a site uses for people, not from crucible.
+- **Clouds.** A managed control plane's certificates are its cloud's.
+
 ## Init
 
 ![The processes on a self-managed node](img/self-managed-node.png)
@@ -1269,11 +1633,11 @@ so nothing that parses input from the network runs in it.
   - keep each service's output in a ring buffer;
   - feed the [hardware watchdog](../node/README.md#the-watchdog), so that a node
     that hangs is reset;
-  - shut down, reboot, kexec and soft-reboot.
+  - shut down, reboot and kexec.
 
 Its only API is a Unix socket that only root can open. The socket offers
 service status, start, stop and restart, log streaming, and reboot with a
-mode (full, kexec or soft). It accepts nothing from the network. The list
+mode (full or kexec). It accepts nothing from the network. The list
 of services is fixed, so a change to it is a new image, like any other
 change to the node.
 
@@ -1299,12 +1663,12 @@ seconds of its API, never the node. It:
 - applies the machine config at first boot and runs kubeadm;
 - serves a **gRPC API over mTLS** (with tonic) to the cluster's
   crucible-operator;
-- writes new images to the inactive slot, and asks `crucible-init` to
-  kexec, soft-reboot or reboot;
+- writes new releases to the inactive slot, and asks `crucible-init` to
+  kexec or reboot;
 - marks a boot good once kubelet is Ready;
 - streams service logs from `crucible-init`;
-- reports the image version and boot slot on the Node object, so
-  `kubectl` shows them.
+- reports the release and boot slot on the Node object, so `kubectl`
+  shows them.
 
 It is the only way into a node. Its API is gRPC rather than annotations on
 the Node object, because the cases where an API matters most are the ones
@@ -1553,7 +1917,7 @@ kind: Cluster
 spec:
   version: "1.35"
   selfManaged:
-    image: crucible-node-1.35.2-r3
+    release: {version: 1.35.2-r3, kubernetes: 1.35.2, ...}   # see Upgrades
     controlPlane:
       instanceType: cx32
       replicas: 3
@@ -1566,11 +1930,11 @@ spec:
 ---
 kind: NodePool
 spec:
-  image: crucible-node-1.35.2-r3   # defaults to the Cluster's
+  release: {...}            # defaults to the Cluster's
   runtimeClasses: [krun]    # RuntimeClasses this pool offers; needs /dev/kvm
-  rollout:
+  upgrade:
     strategy: InPlace       # Replace | InPlace
-    reboot: Kexec           # Kexec | Full
+    method: Kexec           # with InPlace: Kexec | Reboot | Reinstall
     maxUnavailable: 1
 ```
 
@@ -1600,8 +1964,8 @@ leaked token from reaching any other cluster.
 - **Firmware and `BootNext`.** Which hardware honours `BootNext` and
   `BootOrder` reliably, and whether any target needs `crucible-boot`.
 - **Image distribution.** Where to publish images, how to sign them, and
-  how each provider takes them: cloud images (Hetzner snapshots), or the
-  boot server on bare metal.
+  how each provider takes them: cloud images (Hetzner snapshots). On bare
+  metal the site servers serve them ([Upgrades](#what-a-release-is)).
 - **Issuing agent certificates.** Who signs the agent's certificate at
   join time: crucible-operator, through a CSR the agent presents with its
   bootstrap token, or a small signer on the control-plane nodes, like

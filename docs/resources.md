@@ -43,7 +43,7 @@ create.
 | Kind | Cloud resources | Notable fields |
 | --- | --- | --- |
 | `Network` | VPC (AWS, GCP, DigitalOcean), VNet (Azure), and subnets | `cidr`, `zones` |
-| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)) |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)), `selfManaged.certificates.renewBefore` (self-managed: when kubeadm's certificates are renewed; see [below](#certificate-renewal)) |
 | `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
 | `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies`: `Karpenter` or `CiliumENI`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure only). DigitalOcean reports it as unsupported. |
 
@@ -191,6 +191,38 @@ many for a majority ([how it works](self-managed.md#restoring)):
 4. Once the API server answers and the operator is Ready, stop the seed,
    and [retire](node-trust.md#replacing-a-control-plane-node) the lost
    control-plane nodes' `Machine`s so that new ones can join.
+
+### Certificate renewal
+
+A self-managed cluster's operator has its control-plane nodes renew
+kubeadm's certificates before they run out, one node at a time, whether or
+not the `Cluster` says anything about it. See [Certificate
+renewal](self-managed.md#certificate-renewal) for the design.
+
+```yaml
+spec:
+  selfManaged:
+    certificates:
+      renewBefore: 720h   # the default, 30 days
+```
+
+Every node's agent says on its `Node` when its earliest certificate runs
+out (`crucible.hyperspike.io/certificates-expire`). When a control-plane
+node's is within `renewBefore`, the operator orders it to renew
+(`crucible.hyperspike.io/renew-certificates`), picking the Ready one that
+runs out first, and orders no other until it answers
+(`crucible.hyperspike.io/renewed-certificates`) or 15 minutes pass. One that
+fails or runs out is ordered again an hour later. A node that's down is
+passed over until it's back. Workers aren't ordered: kubelet renews their
+certificate itself.
+
+`status.certificates` has the earliest certificate of any node (`expires`),
+the open order (`ordered`), the last renewal that worked (`lastRenewed`)
+and why the last one didn't (`lastFailure`). The `CertificatesValid`
+condition turns False when a node's earliest certificate runs out within
+half of `renewBefore`, or no node has reported yet. The metric
+`crucible_certificates_earliest_expiry_timestamp_seconds` is that earliest
+time. `--certificate-renewal=false` turns it off.
 
 ## Seed
 

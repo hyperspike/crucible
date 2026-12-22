@@ -49,6 +49,11 @@ const (
 	// when the latest snapshot that reached every target is older than
 	// twice the schedule, or there's none.
 	ConditionBackedUp = "BackedUp"
+	// ConditionCertificatesValid is on a self-managed Cluster: False when a
+	// node's earliest certificate runs out within half of
+	// spec.selfManaged.certificates.renewBefore, or no node has said when
+	// its certificates run out.
+	ConditionCertificatesValid = "CertificatesValid"
 )
 
 // Labels and tags crucible puts on what it creates.
