@@ -212,9 +212,11 @@ node's is within `renewBefore`, the operator orders it to renew
 (`crucible.hyperspike.io/renew-certificates`), picking the Ready one that
 runs out first, and orders no other until it answers
 (`crucible.hyperspike.io/renewed-certificates`) or 15 minutes pass. One that
-fails or runs out is ordered again an hour later. A node that's down is
-passed over until it's back. Workers aren't ordered: kubelet renews their
-certificate itself.
+fails or runs out is ordered again an hour later. No renewal is ordered
+while a control-plane node isn't Ready: restarting etcd on another could
+take its quorum. Workers aren't ordered: kubelet renews their certificate
+itself. A control-plane node reports the earliest of the certificates a
+renewal renews, without its kubelet's; a worker reports its kubelet's.
 
 `status.certificates` has the earliest certificate of any node (`expires`),
 the open order (`ordered`), the last renewal that worked (`lastRenewed`)
