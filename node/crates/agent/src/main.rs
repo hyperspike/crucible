@@ -8,6 +8,7 @@ mod api_proxy;
 mod backup;
 mod boot_key;
 mod ca;
+mod certs;
 mod etcd;
 mod handover;
 mod host;

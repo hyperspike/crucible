@@ -1294,6 +1294,8 @@ kubeadm signs with. The operator doesn't get them.
    other while that order is open.
 3. **The agent renews.** It checks that etcd is healthy and has quorum
    without its own member, as an upgrade does, and refuses the order if not.
+   A cluster of one control-plane node has no other member, so its node
+   renews anyway: etcd stops for a moment, but there's no other way.
    Then it runs `kubeadm certs renew all` and restarts the static pods one
    at a time: etcd, the API server, the controller manager, the scheduler.
    It moves each manifest out of `/etc/kubernetes/manifests`, waits for

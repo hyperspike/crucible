@@ -42,6 +42,52 @@ struct Member {
     name: String,
     #[serde(default, rename = "clientURLs")]
     client_urls: Vec<String>,
+    #[serde(default, rename = "isLearner")]
+    learner: bool,
+}
+
+fn members(etcd: &ureq::Agent) -> Result<Vec<Member>> {
+    let mut answer = post(etcd, &format!("{ETCD}/v3/cluster/member/list"), &json!({}))?;
+    let members: Members = serde_json::from_slice(&answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)?;
+    Ok(members.members)
+}
+
+/// How many members vote, and how many of the others answer: what's left if
+/// this node's member stops for a while. It asks its own member for the list,
+/// so the own member is the one at the URL it's asked through.
+pub fn answering() -> Result<(usize, usize)> {
+    let etcd = client(Duration::from_secs(15))?;
+    let mut answer = post(&etcd, &format!("{ETCD}/v3/maintenance/status"), &json!({}))?;
+    #[derive(Deserialize)]
+    struct Status {
+        header: Header,
+    }
+    #[derive(Deserialize)]
+    struct Header {
+        member_id: Value,
+    }
+    let own: Status = serde_json::from_slice(&answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)?;
+    let voting: Vec<_> = members(&etcd)?.into_iter().filter(|m| !m.learner).collect();
+    let alive = client(ALIVE)?;
+    let others = voting
+        .iter()
+        .filter(|m| !same_id(&m.id, &own.header.member_id))
+        .filter(|m| {
+            m.client_urls.iter().any(|url| {
+                post(&alive, &format!("{}/v3/maintenance/status", url.trim_end_matches('/')), &json!({})).is_ok()
+            })
+        })
+        .count();
+    Ok((voting.len(), others))
+}
+
+/// The gateway writes a uint64 as a string or a number.
+fn same_id(a: &Value, b: &Value) -> bool {
+    let text = |v: &Value| match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    };
+    text(a) == text(b)
 }
 
 /// Removes the member that kubeadm named after a node, unless it still answers.
@@ -51,9 +97,8 @@ pub fn remove_member(name: &str, own: &str) -> Result<bool> {
         return Err("it's this node's own".into());
     }
     let etcd = client(Duration::from_secs(15))?;
-    let mut answer = post(&etcd, &format!("{ETCD}/v3/cluster/member/list"), &json!({}))?;
-    let members: Members = serde_json::from_slice(&answer.body_mut().with_config().limit(1 << 20).read_to_vec()?)?;
-    let found: Vec<_> = members.members.iter().filter(|m| m.name == name).collect();
+    let members = members(&etcd)?;
+    let found: Vec<_> = members.iter().filter(|m| m.name == name).collect();
     let member = match found[..] {
         [] => return Ok(false),
         [member] => member,
@@ -113,6 +158,9 @@ mod tests {
         // One that was added and hasn't started has no name yet.
         assert_eq!(members.members[1].name, "");
         assert!(members.members[1].client_urls.is_empty());
+        assert!(!members.members[0].learner && members.members[1].learner);
+        assert!(same_id(&members.members[0].id, &json!(10276657743932975437u64)));
+        assert!(!same_id(&members.members[0].id, &json!("3")));
         assert!(remove_member("cp1", "cp1").is_err());
     }
 }
