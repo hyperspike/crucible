@@ -369,6 +369,13 @@ pub fn follow(
         // is Ready, and then the order goes on.
         return;
     }
+    // Taken in this boot: the upgrade thread is at work, or has switched and
+    // the node is on its way down. Saved state says "switched" from then on,
+    // and only a later boot may read that as having come back.
+    let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if taken.as_deref() == Some(&order.id) {
+        return;
+    }
     let state = State::load();
     if state.id == order.id && state.switched {
         let why = format!(
@@ -376,15 +383,11 @@ pub fn follow(
             booted.slot.letter()
         );
         log(&format!("upgrade {}: {why}", order.id));
+        drop(taken);
         return answer(Answer { id: order.id, error: Some(why) });
     }
-    {
-        let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if taken.as_deref() == Some(&order.id) {
-            return;
-        }
-        *taken = Some(order.id.clone());
-    }
+    *taken = Some(order.id.clone());
+    drop(taken);
     let spawned = std::thread::Builder::new().name("upgrade".into()).spawn(move || {
         log(&format!("upgrade {}: to root {} and kernel {}", order.id, order.release.root, order.release.kernel));
         if let Err(e) = upgrade(&order, booted, &setup) {
