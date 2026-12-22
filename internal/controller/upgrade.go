@@ -456,11 +456,14 @@ func follow(o v1alpha1.NodeUpgradeOrder, s nodeState, rel *v1alpha1.NodeRelease,
 // registry holds the rollout up, not a cordoned node. It says why to wait, or
 // "" once the node has answered or the order has run out: kubeadm pulls what's
 // missing itself, after the drain. Workers' kubeadm runs no control plane,
-// and a node that's reinstalled runs no kubeadm, so neither is asked.
+// and a node that's reinstalled runs no kubeadm, so neither is asked. Nor is
+// one that isn't Ready, as one a bad release left: it runs no pods that
+// cordoning it would stop, and its agent may never answer.
 func (r *UpgradeReconciler) pullFirst(ctx context.Context, c *v1alpha1.Cluster, s nodeState,
 	now time.Time) (string, error) {
 	rel, up := c.Spec.SelfManaged.Release, c.Spec.SelfManaged.Upgrade
-	if !s.controlPlane() || kubelet(s.node) == rel.Kubernetes || method(up, s) == v1alpha1.UpgradeReinstall {
+	if !s.controlPlane() || !s.ready() || kubelet(s.node) == rel.Kubernetes ||
+		method(up, s) == v1alpha1.UpgradeReinstall {
 		return "", nil
 	}
 	// One order a rollout: the same version again, later, is pulled again.

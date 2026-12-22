@@ -208,8 +208,8 @@ func TestPullFirst(t *testing.T) {
 		upgradeNode(cp1Name, true, true, "v1.35.2", reportOf(oldRelease, 1)),
 	} {
 		if why, err := r.pullFirst(ctx, c, s, now); why != "" || err != nil {
-			t.Errorf("%s (kubelet %s, %d slots) was asked to pull: %q %v",
-				s.node.Name, kubelet(s.node), s.report.Slots, why, err)
+			t.Errorf("%s (kubelet %s, %d slots, ready %t) was asked to pull: %q %v",
+				s.node.Name, kubelet(s.node), s.report.Slots, s.ready(), why, err)
 		}
 	}
 	late := upgradeNode(cp1Name, true, true, "v1.35.2", old)

@@ -1191,7 +1191,9 @@ rollout: kubeadm pulls what's missing itself after the drain.
   Within a minor its images are the new version's; across one, it may not
   know the new etcd's, which the new kubeadm then pulls.
 - Workers aren't asked: their kubeadm runs no control plane. Nor are nodes
-  that are reinstalled, which run no kubeadm.
+  that are reinstalled, which run no kubeadm, or nodes that aren't Ready,
+  as one a bad release left: they run no pods for the pull to spare, and
+  their agent may not answer.
 
 ### When a release is bad
 
