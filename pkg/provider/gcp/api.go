@@ -59,6 +59,11 @@ type iamAPI interface {
 	GetServiceAccount(ctx context.Context, name string) (*iam.ServiceAccount, error)
 	CreateServiceAccount(ctx context.Context, project, accountID string, sa *iam.ServiceAccount) (*iam.ServiceAccount, error)
 	DeleteServiceAccount(ctx context.Context, name string) error
+	// The service account's own IAM policy: who may act as it. It is
+	// returned as a project policy, whose format is the same.
+	GetServiceAccountPolicy(ctx context.Context, name string) (*crm.Policy, error)
+	// SetServiceAccountPolicy fails with 409 if the policy's etag is stale.
+	SetServiceAccountPolicy(ctx context.Context, name string, p *crm.Policy) error
 }
 
 // projectsAPI is Resource Manager: the project and its IAM policy.
@@ -287,6 +292,23 @@ func (c *sdkIAM) CreateServiceAccount(ctx context.Context, project, accountID st
 
 func (c *sdkIAM) DeleteServiceAccount(ctx context.Context, name string) error {
 	_, err := c.s.Delete(name).Context(ctx).Do()
+	return err
+}
+
+func (c *sdkIAM) GetServiceAccountPolicy(ctx context.Context, name string) (*crm.Policy, error) {
+	p, err := c.s.GetIamPolicy(name).Context(ctx).Do()
+	if err != nil {
+		return nil, err
+	}
+	return convertPolicy[crm.Policy](p)
+}
+
+func (c *sdkIAM) SetServiceAccountPolicy(ctx context.Context, name string, p *crm.Policy) error {
+	pol, err := convertPolicy[iam.Policy](p)
+	if err != nil {
+		return err
+	}
+	_, err = c.s.SetIamPolicy(name, &iam.SetIamPolicyRequest{Policy: pol}).Context(ctx).Do()
 	return err
 }
 

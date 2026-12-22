@@ -138,12 +138,24 @@ spec:
               gcp:
                 description: gcp permissions, for a GCP Cluster.
                 properties:
+                  googleServiceAccount:
+                    description: |-
+                      googleServiceAccount, when true, makes a Google service account for
+                      the Identity and grants roles to it rather than to the
+                      ServiceAccount's principal. The principal gets
+                      roles/iam.workloadIdentityUser on that account alone, and the
+                      ServiceAccount is annotated iam.gke.io/gcp-service-account, so its
+                      pods get the Google service account's credentials. Use it for the
+                      few Google APIs that don't accept federated principals. Turning it
+                      off deletes the account and grants the roles to the principal again.
+                    type: boolean
                   roles:
                     description: |-
                       roles granted on the project to the ServiceAccount's principal, such
-                      as roles/storage.objectViewer or projects/PROJECT/roles/custom.
-                      crucible owns the principal's unconditional project bindings: a
-                      role granted to it by hand is removed on the next reconcile.
+                      as roles/storage.objectViewer or projects/PROJECT/roles/custom, or to
+                      its Google service account with googleServiceAccount. crucible owns
+                      that member's unconditional project bindings: a role granted to it
+                      by hand is removed on the next reconcile.
                     items:
                       type: string
                     type: array
@@ -264,8 +276,8 @@ spec:
               principal:
                 description: |-
                   principal is the cloud identity: a role ARN, a Workload Identity
-                  principal (principal://iam.googleapis.com/...) or a managed
-                  identity's client ID.
+                  principal (principal://iam.googleapis.com/...), a Google service
+                  account's email, or a managed identity's client ID.
                 type: string
               serviceAccountAnnotations:
                 additionalProperties:
@@ -273,7 +285,8 @@ spec:
                 description: |-
                   serviceAccountAnnotations are what the ServiceAccount must carry for
                   its pods to use this identity, such as Azure workload identity's
-                  client ID. crucible adds them to the ServiceAccount once it exists.
+                  client ID or the Google service account GKE's metadata server
+                  impersonates. crucible adds them to the ServiceAccount once it exists.
                 type: object
             type: object
         required:
