@@ -351,6 +351,11 @@ pub fn follow(
     ready: bool,
     answer: impl FnOnce(Answer) + Send + 'static,
 ) {
+    // What isn't known isn't a refusal: the next look tries again.
+    if let Err(e) = booted.kernel() {
+        log(&format!("upgrade {}: can't read the kernel this boot started: {e}", order.id));
+        return;
+    }
     if booted.runs(&order.release) {
         if ready {
             log(&format!("upgrade {}: runs the release from slot {}", order.id, booted.slot.letter()));

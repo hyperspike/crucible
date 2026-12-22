@@ -15,7 +15,7 @@ use base64::engine::general_purpose::STANDARD;
 use crucible_boot_key::{BootKey, Held, copy, held, release, require};
 use crucible_config::{self as config, Machine, Secrets};
 use crucible_tpm::{Secret, Tpm, WRAPPED_VAR_KEY};
-use nix::mount::{MsFlags, mount, umount};
+use nix::mount::{MntFlags, MsFlags, mount, umount, umount2};
 use serde::{Deserialize, Serialize};
 
 use crate::{Result, host, log, recovery};
@@ -231,17 +231,35 @@ pub fn disk_key(tpm: &mut Tpm) -> Result<Secret> {
 
 /// Mounts the EFI system partition only while `action` runs, with the kernel's
 /// own FAT driver. One at a time: they share the mount point.
+///
+/// The mount point is a private mount of its own, so the ESP's mount isn't
+/// copied into the namespaces the container runtime makes as pods start. A
+/// copy there that's busy makes the unmount here fail, which left the ESP
+/// mounted, and every mount after that failed: a node that had just kexeced
+/// into a new release couldn't read its kernel, and said it didn't run it.
 pub(crate) fn on_esp<T>(how: MsFlags, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-    static MOUNTED: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    static MOUNTED: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+    let mut private = MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let at = Path::new("/run/crucible/esp");
-    fs::create_dir_all(at)?;
+    if !*private {
+        fs::create_dir_all(at)?;
+        // A mount left by an agent that died here goes first.
+        let _ = umount2(at, MntFlags::MNT_DETACH);
+        mount(Some(at), at, None::<&str>, MsFlags::MS_BIND, None::<&str>)
+            .map_err(|e| format!("bind {}: {e}", at.display()))?;
+        mount(None::<&str>, at, None::<&str>, MsFlags::MS_PRIVATE, None::<&str>)
+            .map_err(|e| format!("make {} private: {e}", at.display()))?;
+        *private = true;
+    }
     let device = esp()?;
     let flags = how | MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC;
     mount(Some(&device), at, Some("vfat"), flags, None::<&str>)
         .map_err(|e| format!("mount {}: {e}", device.display()))?;
     let result = action(at);
-    umount(at)?;
+    if let Err(e) = umount(at) {
+        // Detached, it goes once nothing uses it, and the next mount works.
+        umount2(at, MntFlags::MNT_DETACH).map_err(|d| format!("unmount the ESP: {e}, and detach it: {d}"))?;
+    }
     result
 }
 
