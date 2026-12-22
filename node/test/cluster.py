@@ -1337,11 +1337,13 @@ def upgrades(program, cluster, checks, nodes, step):
     takes writes. The node with one slot is reinstalled with it instead, and
     keeps its /var. A release whose kubelet never starts stops the rollout at
     the first node it reaches, and setting the good release again brings that
-    node back."""
+    node back. A release whose kernel panics stops it there too, and the node
+    goes back to its old slot by itself."""
     global KUBERNETES
     image = program.parent
     releases = {name: json.loads((image / path / "release.json").read_text())
-                for name, path in (("from", "."), ("next", "next"), ("broken", "broken"))}
+                for name, path in (("from", "."), ("next", "next"), ("broken", "broken"),
+                                   ("broken-kernel", "broken-kernel"))}
     assert releases["from"]["kubernetes"] == KUBERNETES[1:], releases["from"]
     assert releases["next"]["kubernetes"] != releases["from"]["kubernetes"], "the releases have one Kubernetes"
     clusters = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters"
@@ -1481,6 +1483,41 @@ def upgrades(program, cluster, checks, nodes, step):
         eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
         on(releases["next"])
         step(f"setting the good release again brought {stuck[0]} back")
+
+        # Its kernel panics, and the panic resets the machine: QEMU exits, and
+        # the test starts it again. After the kexec, BootNext still names the
+        # new slot, so the firmware starts it once more; then BootOrder starts
+        # the committed one.
+        roll(releases["broken-kernel"], "15m")
+        boots = []
+
+        def fell_back():
+            if first.vm.process.poll() is not None:
+                output = first.vm.output()
+                assert re.search(PANIC, output), f"{first.name}'s VM stopped, but not with a panic"
+                boots.append(output)
+                assert len(boots) <= 2, f"{first.name} panicked {len(boots)} times: it didn't go back"
+                first.vm.stop()
+                first.failures_from = 0
+                first.start()
+            return upgraded("NodeFailed")
+        failed = patiently("the rollout stops", fell_back, rest)
+        assert [name for name in NODES if name in failed["message"]] == [first.name], failed
+        assert "came back on slot b" in failed["message"], failed
+        assert len(boots) == 2, f"{first.name} started the bad kernel {len(boots)} times"
+        assert "kexec into slot a" in boots[0], f"{first.name} didn't kexec into the bad kernel"
+        for i, output in enumerate(boots):
+            assert "rdinit=/test-broken-kernel" in output, f"boot {i + 1} wasn't of the bad kernel"
+        assert "crucible-agent:" not in boots[1], "the firmware started the bad kernel's userspace"
+        eventually(f"{first.name} runs the good release again", lambda: on(releases["next"], [first.name], slot="b"),
+                   nodes)
+        on(releases["next"], slot="b")
+        upgraded("NodeFailed")
+        step(f"a release whose kernel panics stopped the rollout at {first.name}, which went back to slot B "
+             "by itself after the firmware tried the new slot once more")
+
+        roll(releases["next"], "25m")
+        eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
     except AssertionError:
         print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
         raise

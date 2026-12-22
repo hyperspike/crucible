@@ -1240,9 +1240,11 @@ a [restore](#restoring).
 ### How it's tested
 
 - **A VM test** (`make node-test-upgrade`, `upgrades` in
-  `node/test/cluster.py`) builds three releases: the first with Kubernetes
-  1.37.3, the image's own with 1.37.4, and one whose kubelet exits at once
-  (`TEST_BROKEN_KUBELET`, for this test only). A cluster of three
+  `node/test/cluster.py`) builds four releases: the first with Kubernetes
+  1.37.3, the image's own with 1.37.4, one whose kubelet exits at once
+  (`TEST_BROKEN_KUBELET`), and one whose kernel panics as it starts, as it
+  looks for a PID 1 that isn't there (`TEST_BROKEN_KERNEL`). The last two
+  are for this test only. A cluster of three
   control-plane nodes and a worker is made on the first. The worker's disk
   has the layout of a node installed before slot B, with one slot. Then it
   checks:
@@ -1257,11 +1259,15 @@ a [restore](#restoring).
     it was cordoned;
   - the bad release stops the rollout with `NodeFailed` at the first node,
     and no other node changes;
-  - setting the second release again brings that node back.
-- The bad release's node doesn't fall back to its old slot by itself: its
-  kernel runs, and only kubelet fails, so nothing reboots it. It waits for a
-  person, as above.
-- Not tested yet: a bad kernel that falls back through `BootOrder`.
+  - setting the second release again brings that node back;
+  - the release whose kernel panics stops the rollout at the same node,
+    which kexecs into it, starts it once more through the firmware, which
+    `BootNext` still pointed at it, and then goes back to its committed
+    slot through `BootOrder`, without anyone doing anything.
+- The node of the release whose kubelet fails doesn't fall back to its old
+  slot by itself: its kernel runs, so nothing reboots it. It waits for a
+  person, as above. A hang that the watchdog resets isn't tested; it
+  falls back as a panic does.
 - **envtest** runs the operator's ordering, the skew check, the deadline and
   the conditions against agents that a test plays.
 
