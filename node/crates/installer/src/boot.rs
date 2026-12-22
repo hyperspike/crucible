@@ -48,9 +48,19 @@ pub fn set(esp: &Esp, slot_a: bool) -> Result<()> {
 }
 
 /// Boots the node next, even if the firmware tries the network first.
+///
+/// It's the slot the firmware would start, the first of them in BootOrder:
+/// after an upgrade that's B, which the node entry, pointing at slot A's
+/// kernel, isn't. A node installed before slot B has only the node entry.
 pub fn node_next() -> Result<()> {
-    let node = entries()?.into_iter().find(|e| e.is_named(NODE)).ok_or("the firmware lost the node's boot entry")?;
-    boot_next(node.number)
+    let next = chosen(&entries()?, &boot_order()?).ok_or("the firmware lost the node's boot entry")?;
+    boot_next(next)
+}
+
+fn chosen(known: &[Entry], order: &[u16]) -> Option<u16> {
+    let named = |name: &str| known.iter().find(|e| e.is_named(name)).map(|e| e.number);
+    let slots: Vec<u16> = [Slot::A, Slot::B].iter().filter_map(|s| named(s.entry())).collect();
+    order.iter().copied().find(|n| slots.contains(n)).or_else(|| slots.first().copied()).or_else(|| named(NODE))
 }
 
 fn first(number: u16, order: &[u16]) -> Vec<u16> {
@@ -87,6 +97,20 @@ mod tests {
         }
         assert_eq!(at, path.len());
         assert_eq!(kinds, [(4, 1, 42), (4, 4, 4 + 2 * 22), (0x7f, 0xff, 4)]);
+    }
+
+    fn entry(number: u16, name: &str) -> Entry {
+        Entry::new(number, option(name, &[0x7f, 0xff, 4, 0]).unwrap())
+    }
+
+    #[test]
+    fn the_node_boots_next_from_its_committed_slot() {
+        let known = [entry(1, NODE), entry(2, Slot::A.entry()), entry(3, Slot::B.entry()), entry(4, INSTALLER)];
+        assert_eq!(chosen(&known, &[2, 1, 4]), Some(2));
+        assert_eq!(chosen(&known, &[3, 1, 2, 4]), Some(3), "upgraded to B");
+        assert_eq!(chosen(&known, &[4]), Some(2), "neither slot in the order");
+        assert_eq!(chosen(&known[..1], &[1]), Some(1), "installed before slot B");
+        assert_eq!(chosen(&known[3..], &[4]), None);
     }
 
     #[test]
