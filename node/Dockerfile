@@ -11,6 +11,7 @@
 ARG ALPINE=mirror.gcr.io/library/alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 ARG RUST=ghcr.io/rust-lang/rust:1-alpine3.24@sha256:18f976945a72e7862f00f6aa3b3c96e4abb0db4316dbb098498b0eb1b936c915
 ARG DEBIAN=mirror.gcr.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG SEAWEEDFS=mirror.gcr.io/chrislusf/seaweedfs:4.53@sha256:ccad23e18639c8b98cee17e7100b95830a06077b56d8e5b006d6dcf8ec5e94a0
 
 FROM --platform=$BUILDPLATFORM ${RUST} AS rust
 RUN apk add --no-cache musl-dev && rustup target add x86_64-unknown-linux-musl && rustup component add clippy rustfmt
@@ -255,6 +256,9 @@ ADD https://download.mikrotik.com/routeros/${ROUTEROS_VERSION}/chr-${ROUTEROS_VE
 RUN echo "$ROUTEROS_SHA256  /chr.zip" | sha256sum -c - && apt-get update && apt-get install -y --no-install-recommends unzip \
     && unzip -p /chr.zip "chr-${ROUTEROS_VERSION}.img" >/chr.img
 
+# SeaweedFS, whose one static binary is all of it. MinIO no longer publishes images.
+FROM ${SEAWEEDFS} AS seaweedfs
+
 # What signs the kernel, makes a disk of the image and boots it in a VM.
 FROM ${DEBIAN} AS tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -268,3 +272,5 @@ ARG KUBECTL_SHA256_arm64=266da77a984d697e61062c7e37ddfee81b95804913ea7e564a9188a
 ADD --chmod=0755 https://dl.k8s.io/release/v${KUBERNETES_VERSION}/bin/linux/${TARGETARCH}/kubectl /usr/local/bin/
 RUN eval "echo \"\$KUBECTL_SHA256_$TARGETARCH  /usr/local/bin/kubectl\"" | sha256sum -c -
 COPY --from=routeros /chr.img /usr/local/share/routeros/
+# The S3 store the cluster test sends snapshots of etcd to, as `make test-s3` uses.
+COPY --from=seaweedfs /usr/bin/weed /usr/local/bin/
