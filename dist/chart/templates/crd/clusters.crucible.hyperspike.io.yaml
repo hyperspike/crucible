@@ -106,6 +106,20 @@ spec:
                 - Orphan
                 - Delete
                 type: string
+              digitalOcean:
+                description: digitalOcean settings, for a Cluster on DigitalOcean.
+                properties:
+                  podCIDR:
+                    description: |-
+                      podCIDR is the range pod addresses come from. Unset, DOKS picks its
+                      default.
+                    type: string
+                  serviceCIDR:
+                    description: |-
+                      serviceCIDR is the range Service addresses come from. Unset, DOKS
+                      picks its default.
+                    type: string
+                type: object
               endpointAccess:
                 default: Public
                 description: endpointAccess says where the API server can be reached

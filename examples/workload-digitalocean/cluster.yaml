@@ -46,6 +46,12 @@ spec:
   version: "1.37"
   networkRef:
     name: prod-nyc3
+  # Pods and Services get ranges of their own, outside the Network's and
+  # apart from the hub's, which has DOKS's defaults. DOKS can't change them
+  # once the cluster exists.
+  digitalOcean:
+    podCIDR: 10.112.0.0/16
+    serviceCIDR: 10.113.0.0/16
   hub:
     principal: agent.hub.example.com:8443
     mode: Autonomous

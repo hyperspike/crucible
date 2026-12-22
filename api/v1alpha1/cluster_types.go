@@ -95,6 +95,10 @@ type ClusterSpec struct {
 	// +optional
 	Azure *AzureCluster `json:"azure,omitempty"`
 
+	// digitalOcean settings, for a Cluster on DigitalOcean.
+	// +optional
+	DigitalOcean *DigitalOceanCluster `json:"digitalOcean,omitempty"`
+
 	// selfManaged settings, for a cluster whose control plane runs on its
 	// own nodes, as on bare metal. Such a Cluster needs no
 	// providerConfigRef: on bare metal there's no cloud resource for it, and
@@ -624,6 +628,24 @@ func (a *AzureCluster) ServiceRange() string {
 		return DefaultAzureServiceCIDR
 	}
 	return a.ServiceCIDR
+}
+
+// DigitalOceanCluster holds DOKS-specific settings.
+//
+// Pods and Services take addresses from ranges outside the VPC, so
+// neither may overlap the Network's cidr or each other. DOKS fixes both
+// when it creates the cluster: changing either afterwards is reported, not
+// applied.
+type DigitalOceanCluster struct {
+	// podCIDR is the range pod addresses come from. Unset, DOKS picks its
+	// default.
+	// +optional
+	PodCIDR string `json:"podCIDR,omitempty"`
+
+	// serviceCIDR is the range Service addresses come from. Unset, DOKS
+	// picks its default.
+	// +optional
+	ServiceCIDR string `json:"serviceCIDR,omitempty"`
 }
 
 // AzureClusterStatus is what an AKS cluster's workloads need to know

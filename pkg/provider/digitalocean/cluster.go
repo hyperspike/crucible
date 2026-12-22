@@ -3,6 +3,7 @@ package digitalocean
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strconv"
 	"strings"
@@ -43,6 +44,9 @@ func (c *clusters) Observe(ctx context.Context, cl *v1alpha1.Cluster) (provider.
 	obs := provider.Observation{Exists: true, ExternalID: kc.ID}
 	cl.Status.Endpoint = kc.Endpoint
 	cl.Status.Version = versionOf(kc.VersionSlug)
+	if kc.ServiceSubnet != "" {
+		cl.Status.ServiceCIDR = kc.ServiceSubnet
+	}
 
 	switch state := clusterState(kc); state {
 	case godo.KubernetesClusterStatusRunning:
@@ -89,6 +93,7 @@ func (c *clusters) drift(ctx context.Context, cl *v1alpha1.Cluster, kc *godo.Kub
 	if !kc.IsolatedWorkers {
 		d = append(d, "workers not isolated")
 	}
+	d = append(d, rangeDrift(cl, kc)...)
 	if vpc, err := c.p.vpcByName(ctx, cl.Spec.NetworkRef.Name, c.p.regionOf(cl)); err == nil && vpc != nil && vpc.ID != kc.VPCUUID {
 		d = append(d, "VPC")
 	}
@@ -124,6 +129,9 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 		return err
 	}
 	if kc == nil {
+		if err := checkRanges(cl, vpc.IPRange); err != nil {
+			return err
+		}
 		return c.create(ctx, cl, region, vpc.ID)
 	}
 	if clusterState(kc) != godo.KubernetesClusterStatusRunning {
@@ -135,6 +143,10 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 	}
 	if !kc.IsolatedWorkers {
 		return fmt.Errorf("DOKS cluster %s doesn't have isolated workers, and that can only be set when a cluster is created", cl.Name)
+	}
+	if d := rangeDrift(cl, kc); len(d) > 0 {
+		return fmt.Errorf("DOKS cluster %s has %s, and DOKS can't change a cluster's pod or Service range: set spec.digitalOcean back, or create a new Cluster",
+			cl.Name, strings.Join(d, " and "))
 	}
 	current := versionOf(kc.VersionSlug)
 	switch cmp := compareMinor(minorOf(current), cl.Spec.Version); {
@@ -177,8 +189,11 @@ func (c *clusters) create(ctx context.Context, cl *v1alpha1.Cluster, region, vpc
 		RegionSlug:  region,
 		VersionSlug: slug,
 		VPCUUID:     vpc,
-		Tags:        tags(cl, cl.Name),
-		HA:          new(true),
+		// Unset, DOKS picks its own ranges.
+		ClusterSubnet: podRange(cl),
+		ServiceSubnet: serviceRange(cl),
+		Tags:          tags(cl, cl.Name),
+		HA:            new(true),
 		// crucible owns the version, and upgrades replace nodes a surge
 		// node at a time.
 		AutoUpgrade:  false,
@@ -280,6 +295,86 @@ func (p *Provider) clusterByName(ctx context.Context, name, region string) (*god
 		found = kc
 	}
 	return found, nil
+}
+
+// podRange and serviceRange are the spec's pod and Service ranges, or ""
+// when DOKS is to pick them.
+func podRange(cl *v1alpha1.Cluster) string {
+	if do := cl.Spec.DigitalOcean; do != nil {
+		return do.PodCIDR
+	}
+	return ""
+}
+
+func serviceRange(cl *v1alpha1.Cluster) string {
+	if do := cl.Spec.DigitalOcean; do != nil {
+		return do.ServiceCIDR
+	}
+	return ""
+}
+
+// rangeDrift lists the pod and Service ranges the cluster has that differ
+// from the spec. A range the spec leaves to DOKS is whatever DOKS chose,
+// and one DOKS doesn't report has nothing to compare.
+func rangeDrift(cl *v1alpha1.Cluster, kc *godo.KubernetesCluster) []string {
+	var d []string
+	for _, r := range []struct{ what, want, have string }{
+		{"pod range", podRange(cl), kc.ClusterSubnet},
+		{"Service range", serviceRange(cl), kc.ServiceSubnet},
+	} {
+		if r.want != "" && r.have != "" && !sameRange(r.want, r.have) {
+			d = append(d, fmt.Sprintf("%s %s, want %s", r.what, r.have, r.want))
+		}
+	}
+	return d
+}
+
+func sameRange(a, b string) bool {
+	pa, errA := netip.ParsePrefix(a)
+	pb, errB := netip.ParsePrefix(b)
+	if errA != nil || errB != nil {
+		return a == b
+	}
+	return pa.Masked() == pb.Masked()
+}
+
+// checkRanges refuses pod and Service ranges that aren't IPv4 ranges, or
+// that overlap each other or the VPC's. Pods and Services are routed
+// outside the VPC, so an overlap would hide nodes or Services from pods.
+func checkRanges(cl *v1alpha1.Cluster, vpcRange string) error {
+	type named struct {
+		what, field string
+		p           netip.Prefix
+	}
+	var rs []named
+	for _, r := range []struct{ what, field, cidr string }{
+		{"pod", "podCIDR", podRange(cl)}, {"Service", "serviceCIDR", serviceRange(cl)},
+	} {
+		if r.cidr == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(r.cidr)
+		if err != nil || !p.Addr().Is4() {
+			return fmt.Errorf("cluster %s: spec.digitalOcean.%s %q is not an IPv4 range", cl.Name, r.field, r.cidr)
+		}
+		rs = append(rs, named{r.what, r.field, p.Masked()})
+	}
+	if len(rs) == 2 && rs[0].p.Overlaps(rs[1].p) {
+		return fmt.Errorf("cluster %s: pod range %s overlaps Service range %s", cl.Name, rs[0].p, rs[1].p)
+	}
+	vpc, err := netip.ParsePrefix(vpcRange)
+	if err != nil {
+		// A VPC DigitalOcean reports without a range has nothing to
+		// check against; DOKS still checks.
+		return nil
+	}
+	for _, r := range rs {
+		if r.p.Overlaps(vpc) {
+			return fmt.Errorf("cluster %s: %s range %s overlaps Network %s's %s; set spec.digitalOcean.%s to a range outside it",
+				cl.Name, r.what, r.p, cl.Spec.NetworkRef.Name, vpc, r.field)
+		}
+	}
+	return nil
 }
 
 func clusterState(kc *godo.KubernetesCluster) godo.KubernetesClusterStatusState {

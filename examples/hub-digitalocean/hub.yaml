@@ -36,7 +36,8 @@ spec:
   providerConfigRef:
     name: hub
   # Nodes get addresses here and reach the internet through the VPC's NAT
-  # gateway. Pods and Services use DOKS's own ranges outside it.
+  # gateway. Pods and Services use DOKS's own ranges outside it, unless the
+  # Cluster sets spec.digitalOcean.podCIDR and serviceCIDR.
   cidr: 10.100.0.0/16
 ---
 apiVersion: crucible.hyperspike.io/v1alpha1
