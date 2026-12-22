@@ -608,6 +608,55 @@ type AzureCluster struct {
 	// +kubebuilder:default="10.245.0.0/16"
 	// +optional
 	ServiceCIDR string `json:"serviceCIDR,omitempty"`
+
+	// nodeAutoProvisioning, when set, turns on AKS's Node Auto
+	// Provisioning: Karpenter, run by AKS in the control plane, makes and
+	// removes workload nodes in the cluster's subnet for pending pods.
+	// NodePools stay the cluster's system nodes. Unsetting it turns Node
+	// Auto Provisioning off, which AKS refuses while any of its nodes
+	// remain.
+	// +optional
+	NodeAutoProvisioning *AzureNodeAutoProvisioning `json:"nodeAutoProvisioning,omitempty"`
+}
+
+// AzureNodeAutoProvisioning configures AKS's Node Auto Provisioning.
+type AzureNodeAutoProvisioning struct {
+	// defaultNodePools is whether AKS makes its own Karpenter NodePools,
+	// default (general-purpose D-series, on-demand, amd64) and
+	// system-surge (for cluster add-ons), and its AKSNodeClass default.
+	// None makes none: Karpenter starts nodes only for NodePools you
+	// write yourself. Changing Auto to None may drain and remove the
+	// nodes of AKS's NodePools.
+	// +kubebuilder:validation:Enum=Auto;None
+	// +kubebuilder:default=Auto
+	// +optional
+	DefaultNodePools AzureDefaultNodePools `json:"defaultNodePools,omitempty"`
+}
+
+// AzureDefaultNodePools is whether AKS makes default Karpenter NodePools.
+type AzureDefaultNodePools string
+
+// AzureDefaultNodePools values.
+const (
+	AzureDefaultNodePoolsAuto AzureDefaultNodePools = "Auto"
+	AzureDefaultNodePoolsNone AzureDefaultNodePools = "None"
+)
+
+// NodeAutoProvisioningOf is a Cluster's Node Auto Provisioning settings,
+// or nil when it's off.
+func (a *AzureCluster) NodeAutoProvisioningOf() *AzureNodeAutoProvisioning {
+	if a == nil {
+		return nil
+	}
+	return a.NodeAutoProvisioning
+}
+
+// DefaultPools is defaultNodePools, or Auto when unset.
+func (n *AzureNodeAutoProvisioning) DefaultPools() AzureDefaultNodePools {
+	if n == nil || n.DefaultNodePools == "" {
+		return AzureDefaultNodePoolsAuto
+	}
+	return n.DefaultNodePools
 }
 
 // PodRange is the pod range, or its default when unset.

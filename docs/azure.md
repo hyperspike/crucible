@@ -2,9 +2,10 @@
 
 The Azure provider (`pkg/provider/azure`) builds a cluster from a virtual
 network with a NAT gateway, an AKS cluster with Azure CNI Overlay and Cilium,
-AKS agent pools for system nodes, and user-assigned managed identities
-federated with Kubernetes ServiceAccounts through Azure workload identity.
-Three choices shape it:
+AKS agent pools for system nodes, optionally AKS's Node Auto Provisioning
+for workload nodes, and user-assigned managed identities federated with
+Kubernetes ServiceAccounts through Azure workload identity. Four choices
+shape it:
 
 - **crucible owns the Kubernetes version.** Clusters have no automatic
   upgrade channel. Changing a Cluster's `version` upgrades the control plane,
@@ -12,6 +13,10 @@ Three choices shape it:
   `NodeImage` channel), which never changes the Kubernetes version.
 - **Entra ID is the only way in.** Local accounts are off and Kubernetes
   authorization is Azure RBAC, so no admin certificate exists to leak.
+- **Karpenter owns workload nodes.** A `NodePool` is a small agent pool
+  for system pods. With `spec.azure.nodeAutoProvisioning`, AKS runs
+  Karpenter for everything else (see
+  [Node Auto Provisioning](#node-auto-provisioning)).
 - **One managed identity per Identity.** Each is trusted only for its
   ServiceAccount's tokens from its own cluster's OIDC issuer. Unlike GKE, a
   ServiceAccount in another cluster can't use it.
@@ -25,7 +30,7 @@ it.
 | Kind | Azure resources |
 | --- | --- |
 | `Network` | A virtual network with one subnet, `nodes`, whose default outbound access is off; a zone-redundant StandardV2 NAT gateway with a static StandardV2 public IP in every zone, attached to the subnet. |
-| `Cluster` | An AKS cluster (Standard tier) in the Network's subnet: Azure CNI Overlay with the Cilium dataplane and network policy, Entra ID with Azure RBAC and no local accounts, the OIDC issuer and workload identity, outbound through the NAT gateway, no upgrade channel. Also the user-assigned managed identity its control plane runs as, with Network Contributor on the virtual network. |
+| `Cluster` | An AKS cluster (Standard tier) in the Network's subnet: Azure CNI Overlay with the Cilium dataplane and network policy, Entra ID with Azure RBAC and no local accounts, the OIDC issuer and workload identity, outbound through the NAT gateway, no upgrade channel, and Node Auto Provisioning if `spec.azure.nodeAutoProvisioning` is set. Also the user-assigned managed identity its control plane runs as, with Network Contributor on the virtual network. |
 | `NodePool` | An AKS system agent pool in the cluster's subnet, spread across the region's availability zones, autoscaled by AKS between `minSize` and `maxSize`. |
 | `Identity` | A user-assigned managed identity, a federated credential for the ServiceAccount on the cluster's OIDC issuer, and `spec.azure.roleAssignments`. |
 
@@ -119,7 +124,8 @@ not across the whole subscription, so one made in an unrelated resource group
 isn't seen.
 
 A NodePool's current size is not drift: within `minSize` and `maxSize` it
-belongs to the AKS autoscaler. Its labels and bounds are updated in place.
+belongs to the AKS autoscaler. Its labels and bounds are updated in place,
+and so is a Cluster's `spec.azure.nodeAutoProvisioning`.
 
 Some changes can't be applied in place, and are reported in the Synced
 condition instead:
@@ -353,6 +359,46 @@ and the seed must run inside the virtual network (or one peered with it) to
 reach it. `Public` and `PublicAndPrivate` are the same on Azure: a public API
 server.
 
+## Node Auto Provisioning
+
+Node Auto Provisioning is AKS's managed Karpenter. AKS runs Karpenter in the
+control plane, so there is no chart to install and no Identity to give it:
+set `spec.azure.nodeAutoProvisioning` on the Cluster.
+
+```yaml
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: prod-eus2
+spec:
+  # ...
+  azure:
+    nodeAutoProvisioning: {}   # defaultNodePools defaults to Auto
+```
+
+Karpenter then makes and removes workload nodes for pending pods, in the
+Network's `nodes` subnet, out through its NAT gateway, and in any zone of
+the region. NodePools stay the cluster's system nodes, so crucible and
+Karpenter never manage the same nodes. Karpenter's nodes follow the control
+plane's version when a Cluster's `version` changes, as NodePools do. AKS
+can't stop a cluster with Node Auto Provisioning on.
+
+With `defaultNodePools: Auto`, AKS makes Karpenter NodePools of its own:
+`default`, general-purpose D-series VMs, on-demand and amd64, and
+`system-surge`, for the cluster's add-ons when the system pools are full,
+with an AKSNodeClass `default`. Edit them, or add NodePools
+(`karpenter.sh/v1`) and AKSNodeClasses (`karpenter.azure.com/v1beta1`) of
+your own, from git. With `defaultNodePools: None`, AKS makes none, and
+Karpenter starts nodes only for the NodePools you write. Changing `Auto` to
+`None` on a running cluster may drain and remove the nodes of AKS's
+NodePools, so have somewhere for their pods to go first.
+
+Unsetting `spec.azure.nodeAutoProvisioning` turns it off, which AKS refuses
+while any of Karpenter's nodes remain: set every Karpenter NodePool's
+`spec.limits.cpu` to `0`, let its nodes drain onto NodePools or delete
+them, and the next reconcile turns it off. Until then the error is in the
+Cluster's Synced condition.
+
 ## Deleting
 
 With `deletionPolicy: Delete`:
@@ -367,7 +413,3 @@ With `deletionPolicy: Delete`:
 
 Deleting an Identity removes its role assignments, then the managed identity
 with its federated credential.
-
-## Not yet
-
-- Node Auto Provisioning (AKS's Karpenter) for workload nodes.

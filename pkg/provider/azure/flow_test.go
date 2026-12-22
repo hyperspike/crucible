@@ -267,6 +267,8 @@ func checkCreated(t *testing.T, f *fakeAzure) {
 		t.Error("workload identity off")
 	case deref(c.KubernetesVersion) != v137:
 		t.Errorf("version %s", deref(c.KubernetesVersion))
+	case c.NodeProvisioningProfile == nil || deref(c.NodeProvisioningProfile.Mode) != armcontainerservice.NodeProvisioningModeManual:
+		t.Error("node auto-provisioning on without spec.azure.nodeAutoProvisioning")
 	}
 }
 
@@ -351,6 +353,59 @@ func mapKeys[V any](m map[string]V) func(func(string) bool) {
 				return
 			}
 		}
+	}
+}
+
+// TestClusterNodeAutoProvisioning: spec.azure.nodeAutoProvisioning turns
+// AKS's Node Auto Provisioning on, changes its default pools, and turns it
+// off again once its nodes are gone.
+func TestClusterNodeAutoProvisioning(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeAzure()
+	readyNetwork(t, f)
+	cl := cluster()
+	cl.Spec.Azure = &v1alpha1.AzureCluster{NodeAutoProvisioning: &v1alpha1.AzureNodeAutoProvisioning{}}
+	clusters := f.provider().Clusters()
+	ensureReady(t, clusters, cl)
+	nap := func() (armcontainerservice.NodeProvisioningMode, armcontainerservice.NodeProvisioningDefaultNodePools) {
+		np := f.clusters[testCluster].Properties.NodeProvisioningProfile
+		return deref(np.Mode), deref(np.DefaultNodePools)
+	}
+	if mode, pools := nap(); mode != armcontainerservice.NodeProvisioningModeAuto || pools != armcontainerservice.NodeProvisioningDefaultNodePoolsAuto {
+		t.Fatalf("created with node provisioning %s, default pools %s", mode, pools)
+	}
+	calls := f.aksCalls
+	if obs := ensureReady(t, clusters, cl); f.aksCalls != calls || !obs.UpToDate {
+		t.Errorf("a second Ensure changed things (%d calls)", f.aksCalls-calls)
+	}
+
+	cl.Spec.Azure.NodeAutoProvisioning.DefaultNodePools = v1alpha1.AzureDefaultNodePoolsNone
+	if obs, _ := clusters.Observe(ctx, cl); obs.UpToDate {
+		t.Fatal("a change of default pools went unnoticed")
+	}
+	ensureReady(t, clusters, cl)
+	if _, pools := nap(); pools != armcontainerservice.NodeProvisioningDefaultNodePoolsNone {
+		t.Errorf("default pools %s, want None", pools)
+	}
+
+	// AKS won't turn it off while Karpenter's nodes remain, and the error
+	// says what to do.
+	f.napNodes[testCluster] = 2
+	cl.Spec.Azure.NodeAutoProvisioning = nil
+	if _, err := provider.Ensure(ctx, clusters, cl); err == nil || !strings.Contains(err.Error(), "limits.cpu") {
+		t.Errorf("turning it off with nodes left: %v", err)
+	}
+	f.napNodes[testCluster] = 0
+	ensureReady(t, clusters, cl)
+	if mode, _ := nap(); mode != armcontainerservice.NodeProvisioningModeManual {
+		t.Errorf("node provisioning %s after turning it off", mode)
+	}
+
+	// A cluster AKS reports no profile for (one made before crucible set
+	// it) is Manual, which is what a Cluster without it wants.
+	f.clusters[testCluster].Properties.NodeProvisioningProfile = nil
+	if obs, err := clusters.Observe(ctx, cl); err != nil || !obs.UpToDate {
+		t.Errorf("no profile counted as drift: %+v, %v", obs, err)
 	}
 }
 
