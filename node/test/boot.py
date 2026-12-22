@@ -23,7 +23,7 @@ def intact(vm, disk):
     assert vm.wait(UP, PANIC) == UP, "it panicked"
     output = vm.output()
     partitions = int(re.search(r"(\d+) disks by partition", output)[1])
-    assert partitions == 4, f"udev named {partitions} partitions, not 4"
+    assert partitions == 6, f"udev named {partitions} partitions, not 6"
     assert not re.search(r"crucible-init: .*(exited|can't|kill)", output), "a service failed"
     vm.ctrl_alt_delete()
     vm.wait_down()

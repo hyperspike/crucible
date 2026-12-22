@@ -149,6 +149,8 @@ NODE_TOOLS = $(CONTAINER_TOOL) run --rm $(if $(wildcard /dev/kvm),--device /dev/
 # A directory with the layers that rarely change, the kernel's above all. CI
 # keeps it between runs; locally Docker has its own cache.
 NODE_CACHE ?=
+# release.json's version, for people: nothing checks it.
+NODE_RELEASE ?= $(shell git describe --always --dirty 2>/dev/null | tr -c 'A-Za-z0-9._+\n-' _ || echo dev)
 NODE_BUILD = $(CONTAINER_TOOL) buildx build $(if $(NODE_CACHE),--builder crucible-builder \
 	$(if $(wildcard $(NODE_CACHE)/index.json),--cache-from type=local$(comma)src=$(NODE_CACHE)))
 
@@ -169,7 +171,7 @@ node-tools: $(if $(NODE_CACHE),buildx-builder)
 .PHONY: node-image
 node-image: node-tools ## Build the node's signed kernel, root and hash tree into dist/node.
 	mkdir -p "$(NODE_IMAGE)" "$(NODE_KEYS)"
-	$(NODE_BUILD) --target image -o type=local,dest="$(NODE_IMAGE)" node
+	$(NODE_BUILD) --target image --build-arg RELEASE_VERSION="$(NODE_RELEASE)" -o type=local,dest="$(NODE_IMAGE)" node
 	$(NODE_TOOLS) sh /node/image/sign.sh /image /keys
 
 .PHONY: node-test

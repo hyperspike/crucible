@@ -1,22 +1,21 @@
 //! Builds a dm-verity hash tree in the format the image build uses: SHA-256,
-//! 4 KiB blocks, no salt and no superblock. The installer makes the tree
-//! itself, so the only thing it has to trust is the root hash.
+//! 4 KiB blocks, no salt and no superblock. The installer and the agent make
+//! the tree themselves, so the only thing they have to trust is the root hash.
 
 use std::io::{Read, Write};
 
 use sha2::{Digest, Sha256};
 
 use crate::Result;
-use crate::release::Release;
 
 pub const BLOCK: usize = 4096;
 
-/// Copies a root, and returns its hash tree once it has proved to be the
-/// one expected. What was copied must not be used before that.
-pub fn copy(release: &Release, from: &mut impl Read, to: &mut impl Write) -> Result<Vec<u8>> {
-    let (hash, tree) = hash(release.blocks, from, to)?;
-    if hash != release.root {
-        return Err("the root isn't the one this installer was made for".into());
+/// Copies a root of this many blocks, and returns its hash tree once it has
+/// proved to be the one expected. What was copied must not be used before that.
+pub fn copy(blocks: u64, root: &[u8; 32], from: &mut impl Read, to: &mut impl Write) -> Result<Vec<u8>> {
+    let (hash, tree) = hash(blocks, from, to)?;
+    if hash != *root {
+        return Err("the root isn't the one expected".into());
     }
     Ok(tree)
 }
@@ -54,11 +53,7 @@ fn tree(mut digests: Vec<u8>) -> ([u8; 32], Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::release::tests::release;
-
-    fn hex(b: &[u8]) -> String {
-        b.iter().map(|b| format!("{b:02x}")).collect()
-    }
+    use crate::{hex, parse_hash};
 
     /// 300 blocks, so the tree has two levels. The expected values are
     /// veritysetup's, from
@@ -72,7 +67,7 @@ mod tests {
     #[test]
     fn matches_veritysetup() {
         let mut out = Vec::new();
-        let tree = copy(&release(300, ROOT, ROOT), &mut sample().as_slice(), &mut out).unwrap();
+        let tree = copy(300, &parse_hash(ROOT).unwrap(), &mut sample().as_slice(), &mut out).unwrap();
         assert_eq!(out, sample());
         assert_eq!(hex(&Sha256::digest(&tree)), TREE_SHA256);
     }
@@ -84,7 +79,7 @@ mod tests {
         changed[1_000_000] ^= 1;
         let longer = [&good[..], &[0; BLOCK]].concat();
         for bad in [&changed[..], &good[..good.len() - 1], &longer] {
-            assert!(copy(&release(300, ROOT, ROOT), &mut &*bad, &mut std::io::sink()).is_err());
+            assert!(copy(300, &parse_hash(ROOT).unwrap(), &mut &*bad, &mut std::io::sink()).is_err());
         }
     }
 }

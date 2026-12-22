@@ -1,5 +1,7 @@
 //! Makes the EFI system partition: a FAT32 volume that holds the kernel, a
-//! machine config, and what the installer notes there. It only ever makes a whole
+//! machine config, and what the installer notes there. With two slots the
+//! kernel is there twice: as slot A's, EFI/crucible/a.efi, and as the one the
+//! firmware boots when no entry says otherwise. The agent adds slot B's. It only ever makes a whole
 //! volume with these files, so it's small, and everything is in one piece on the disk.
 //!
 //! Layouts are from Microsoft's "FAT32 File System Specification".
@@ -19,6 +21,9 @@ const DIRECTORY: u8 = 0x10;
 const LABEL: u8 = 0x08;
 const FILE: u8 = 0x20;
 const LONG_NAME: u8 = 0x0f;
+/// Windows NT's flags for a short name shown in lower case: its base and its
+/// extension. Linux and the firmware find a file whatever its case.
+const LOWER: u8 = 0x18;
 
 /// The files in crucible/.
 #[derive(Clone, Copy, Default)]
@@ -39,8 +44,9 @@ pub struct Volume {
 
 impl Volume {
     /// Makes a volume for a partition, given its size and first sector. It has
-    /// EFI/BOOT/BOOTX64.EFI, and the notes in crucible/.
-    pub fn new(size: u64, sector: usize, first: u64, kernel: &[u8], notes: &Notes) -> Result<Self> {
+    /// EFI/BOOT/BOOTX64.EFI, the notes in crucible/, and an EFI/crucible/ that
+    /// has the kernel again as a.efi if `slot_a`.
+    pub fn new(size: u64, sector: usize, first: u64, kernel: &[u8], notes: &Notes, slot_a: bool) -> Result<Self> {
         let Notes { config, order, reset } = *notes;
         // One sector to a cluster, because a volume this small has too few
         // clusters otherwise.
@@ -50,13 +56,15 @@ impl Volume {
         let clusters = sectors.checked_sub(data).filter(|c| *c >= MIN_CLUSTERS).ok_or("it's too small for FAT32")?;
 
         let chain = |bytes: &[u8]| bytes.len().div_ceil(sector);
-        // Four directories, of a cluster each, and then the files.
-        let (root, efi, boot, crucible) = (2u32, 3, 4, 5);
-        let kernel_at = 6;
+        let slot: &[u8] = if slot_a { kernel } else { &[] };
+        // Five directories, of a cluster each, and then the files.
+        let (root, efi, boot, crucible, slots) = (2u32, 3, 4, 5, 6);
+        let kernel_at = 7;
         let config_at = kernel_at + u32::try_from(chain(kernel))?;
         let order_at = config_at + u32::try_from(chain(config))?;
         let reset_at = order_at + u32::try_from(chain(order))?;
-        let used = 4 + chain(kernel) + chain(config) + chain(order) + chain(reset);
+        let slot_at = reset_at + u32::try_from(chain(reset))?;
+        let used = 5 + chain(kernel) + chain(config) + chain(order) + chain(reset) + chain(slot);
         if used > clusters {
             return Err("the kernel doesn't fit it".into());
         }
@@ -65,8 +73,8 @@ impl Volume {
         v.boot_sector(sectors, fat, first)?;
         v.info_sector(clusters - used, u32::try_from(2 + used)?);
 
-        let mut table = vec![0x0fff_fff8, END, END, END, END, END];
-        for file in [kernel, config, order, reset] {
+        let mut table = vec![0x0fff_fff8, END, END, END, END, END, END];
+        for file in [kernel, config, order, reset, slot] {
             let start = table.len() as u32;
             let length = chain(file) as u32;
             table.extend((start + 1..start + length).chain((length > 0).then_some(END)));
@@ -90,7 +98,16 @@ impl Volume {
             .concat(),
         );
         // The root's number is always written as 0 here.
-        v.put(at(efi), &[directory(efi, 0), entry(b"BOOT       ", DIRECTORY, boot, 0).into()].concat());
+        let mut slots_entry = entry(b"CRUCIBLE   ", DIRECTORY, slots, 0);
+        slots_entry[12] = LOWER;
+        v.put(
+            at(efi),
+            &[directory(efi, 0), entry(b"BOOT       ", DIRECTORY, boot, 0).into(), slots_entry.into()].concat(),
+        );
+        let mut slot_entry = entry(b"A       EFI", FILE, slot_at, u32::try_from(slot.len())?);
+        slot_entry[12] = LOWER;
+        let slot_files: &[[u8; ENTRY]] = if slot_a { &[slot_entry] } else { &[] };
+        v.put(at(slots), &[directory(slots, efi), slot_files.concat()].concat());
         let file = entry(b"BOOTX64 EFI", FILE, kernel_at, u32::try_from(kernel.len())?);
         v.put(at(boot), &[directory(boot, efi), file.into()].concat());
         // Its extension has four letters, so it needs a long name as well.
@@ -109,6 +126,7 @@ impl Volume {
         v.put(at(config_at), config);
         v.put(at(order_at), order);
         v.put(at(reset_at), reset);
+        v.put(at(slot_at), slot);
         Ok(v)
     }
 
@@ -224,7 +242,7 @@ mod tests {
         for (size, sector) in [(256 * MIB, 512), (260 * MIB, 4096)] {
             for length in [1, sector, sector + 1, 3_000_000] {
                 let kernel: Vec<u8> = (0..length).map(|i| (i % 251) as u8).collect();
-                let v = Volume::new(size, sector, 2048, &kernel, &notes).unwrap();
+                let v = Volume::new(size, sector, 2048, &kernel, &notes, true).unwrap();
                 // To check with other tools, such as fsck.vfat.
                 if let Ok(dir) = std::env::var("FAT_SAMPLES") {
                     let path = format!("{dir}/{sector}-{length}");
@@ -232,6 +250,7 @@ mod tests {
                     std::fs::File::options().write(true).open(path).unwrap().set_len(size).unwrap();
                 }
                 assert_eq!(read(size, &v, "EFI/BOOT/BOOTX64.EFI"), kernel);
+                assert_eq!(read(size, &v, "EFI/crucible/a.efi"), kernel);
                 assert_eq!(read(size, &v, "crucible/machine.json"), b"{}");
                 assert_eq!(read(size, &v, "crucible/order"), b"7");
                 assert_eq!(read(size, &v, "crucible/reset"), b"1");
@@ -240,8 +259,21 @@ mod tests {
     }
 
     #[test]
+    fn one_slot_has_one_kernel() {
+        let v = Volume::new(256 * MIB, 512, 2048, b"kernel", &Notes::default(), false).unwrap();
+        assert_eq!(read(256 * MIB, &v, "EFI/BOOT/BOOTX64.EFI"), b"kernel");
+        let mut disk = [v.first(), v.rest()].concat();
+        disk.resize(256 * MIB as usize, 0);
+        let fs = fatfs::FileSystem::new(Cursor::new(disk), fatfs::FsOptions::new()).unwrap();
+        assert!(fs.root_dir().open_file("EFI/crucible/a.efi").is_err());
+        let names: Vec<String> =
+            fs.root_dir().open_dir("EFI").unwrap().iter().map(|e| e.unwrap().file_name()).collect();
+        assert!(names.contains(&"crucible".to_string()), "{names:?}");
+    }
+
+    #[test]
     fn refuses_what_does_not_fit() {
-        assert!(Volume::new(256 * MIB, 4096, 0, b"", &Notes::default()).is_err(), "too few clusters");
-        assert!(Volume::new(40 * MIB, 512, 0, &vec![0; 40 << 20], &Notes::default()).is_err());
+        assert!(Volume::new(256 * MIB, 4096, 0, b"", &Notes::default(), true).is_err(), "too few clusters");
+        assert!(Volume::new(40 * MIB, 512, 0, &vec![0; 40 << 20], &Notes::default(), true).is_err());
     }
 }

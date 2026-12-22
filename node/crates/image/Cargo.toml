@@ -1,0 +1,14 @@
+[package]
+name = "crucible-image"
+description = "What the installer and the agent share of a release: the root's dm-verity hash, the kernel's digest, and the slots' partitions"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpt = "4.1.0"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+
+[lints]
+workspace = true

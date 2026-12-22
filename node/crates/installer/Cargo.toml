@@ -10,6 +10,7 @@ crucible-attest.workspace = true
 crucible-boot-key.workspace = true
 crucible-config.workspace = true
 crucible-efi.workspace = true
+crucible-image.workspace = true
 crucible-net.workspace = true
 crucible-recovery.workspace = true
 crucible-tpm.workspace = true
@@ -17,7 +18,6 @@ crucible-trust.workspace = true
 gpt = "4.1.0"
 libc.workspace = true
 nix = { version = "0.32", features = ["ioctl", "mount", "net", "socket"] }
-sha2 = "0.10"
 ureq = { version = "3.6.0", default-features = false }
 uuid = { version = "1", features = ["v4"] }
 

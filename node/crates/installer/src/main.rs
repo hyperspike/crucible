@@ -15,10 +15,8 @@ mod dhcp;
 mod disk;
 mod existing;
 mod fat;
-mod kernel;
 mod layout;
 mod release;
-mod verity;
 
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -31,6 +29,7 @@ use std::time::{Duration, Instant};
 use crucible_attest::{Facts, Orders};
 use crucible_boot_key::{Held, forget, held};
 use crucible_config::{Cidr, Interface, Machine, Network};
+use crucible_image::{kernel, verity};
 use crucible_tpm::Tpm;
 use dhcp::Lease;
 use disk::{Disk, Holds};
@@ -103,7 +102,8 @@ fn run() -> Result<()> {
             }
         };
         let Some(reason) = reason else {
-            boot::set(&node.esp)?;
+            // Its slots stay in the order the agent left them.
+            boot::set(&node.esp, false)?;
             boot::node_next()?;
             log("left the node as it is: the site has no new orders for it");
             return Ok(());
@@ -184,7 +184,7 @@ fn install(
         );
     }
     let mut out = BufWriter::new(File::create(ROOT)?);
-    let tree = verity::copy(release, &mut server.get("images/root.erofs")?, &mut out)?;
+    let tree = verity::copy(release.blocks, &release.root, &mut server.get("images/root.erofs")?, &mut out)?;
     out.into_inner()?;
     let kernel = server.get_small("images/kernel.signed.efi", 256 << 20)?;
     kernel::check(&kernel, &release.kernel)?;
@@ -233,8 +233,10 @@ fn install(
         log("forgot the key of /var");
     }
     let contents = Contents { root: &mut BufReader::new(File::open(ROOT)?), tree: &tree, kernel: &kernel, notes };
+    // A disk with no node gets two slots; one with a node keeps its layout.
+    let slot_a = target.slots().unwrap_or(2) == 2;
     let esp = target.install(release, contents)?;
-    boot::set(&esp)?;
+    boot::set(&esp, slot_a)?;
     log("installed");
     Ok(())
 }
