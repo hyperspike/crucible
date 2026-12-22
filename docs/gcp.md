@@ -21,7 +21,7 @@ shape it:
 | Kind | Google Cloud resources |
 | --- | --- |
 | `Network` | A custom-mode VPC network, one subnet in the region with secondary ranges for pods and Services and Private Google Access on, and a Cloud Router with Cloud NAT. |
-| `Cluster` | A regional GKE Standard cluster in the Network's subnet: private nodes, Dataplane V2, Workload Identity, no release channel. Also the service account its nodes run as, with `roles/container.defaultNodeServiceAccount` and `roles/artifactregistry.reader`. |
+| `Cluster` | A regional GKE Standard cluster in the Network's subnet: private nodes, Dataplane V2, Workload Identity, no release channel, and node auto-provisioning if `gcp.nodeAutoprovisioning` is set. Also the service account its nodes run as, with `roles/container.defaultNodeServiceAccount` and `roles/artifactregistry.reader`. |
 | `NodePool` | A GKE node pool in every zone of the cluster, autoscaled by GKE between `minSize` and `maxSize` in total, running as the Cluster's node service account, with auto-repair on and auto-upgrade off. |
 | `Identity` | `spec.gcp.roles`, granted on the project to the ServiceAccount's principal. |
 
@@ -87,6 +87,46 @@ condition instead:
 
 GKE runs one operation at a time on a cluster. crucible makes one change per
 reconcile and waits while the cluster or node pool isn't `RUNNING`.
+
+## Node auto-provisioning
+
+There is no Karpenter on GCP: GKE's cluster autoscaler does its job. Each
+NodePool scales between `minSize` and `maxSize`, and with node
+auto-provisioning the autoscaler also creates node pools of its own, of
+whatever machine type fits pods that no NodePool can take, and deletes them
+once they're empty:
+
+```yaml
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: prod
+spec:
+  # ...
+  gcp:
+    nodeAutoprovisioning:
+      maxCPU: 256
+      maxMemoryGB: 1024
+```
+
+`maxCPU` and `maxMemoryGB` bound the whole cluster, NodePools' nodes
+included: once they're reached, neither auto-provisioning nor a NodePool's
+autoscaler adds nodes. Auto-provisioned node pools:
+
+- run as the Cluster's node service account, never the Compute Engine
+  default service account;
+- have private nodes, in every zone of the cluster;
+- have auto-repair on and, unlike NodePools, auto-upgrade on. crucible
+  doesn't manage them, so nothing else would take them to a new version;
+  in a cluster with no release channel, GKE upgrades them to the control
+  plane's version, which is `version`.
+
+They aren't NodePool objects, and crucible leaves them to GKE. Changing the
+limits is done in place. Removing `nodeAutoprovisioning` stops GKE making
+more, but leaves the pools it already made; delete those by hand if they
+should go. A change made to the autoscaler by hand, such as pointing
+auto-provisioned pools at another service account, is undone on the next
+reconcile.
 
 ## Identities
 
@@ -282,7 +322,5 @@ With `deletionPolicy: Delete`:
 - `method: Instance`: a Compute Engine VM from a seed image. Only `Function`
   is supported.
 - Seeding a cluster with `endpointAccess: Private`.
-- Workload nodes beyond GKE's own autoscaler. There is no Karpenter on GCP
-  to set up; node auto-provisioning isn't configured.
 - A Google service account for workloads whose APIs don't accept federated
   principals.

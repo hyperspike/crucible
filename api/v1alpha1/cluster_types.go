@@ -91,6 +91,10 @@ type ClusterSpec struct {
 	// +optional
 	AWS *AWSCluster `json:"aws,omitempty"`
 
+	// gcp settings, for a Cluster on Google Cloud.
+	// +optional
+	GCP *GCPCluster `json:"gcp,omitempty"`
+
 	// azure settings, for a Cluster on Azure.
 	// +optional
 	Azure *AzureCluster `json:"azure,omitempty"`
@@ -572,6 +576,35 @@ type AWSClusterStatus struct {
 	// the chart's settings.interruptionQueue.
 	// +optional
 	InterruptionQueue string `json:"interruptionQueue,omitempty"`
+}
+
+// GCPCluster holds GKE-specific settings.
+type GCPCluster struct {
+	// nodeAutoprovisioning turns on GKE's node auto-provisioning: the
+	// cluster autoscaler creates node pools, and deletes them again, for
+	// pods that no NodePool fits, within these limits. It is GCP's
+	// counterpart to Karpenter. Its node pools run as the Cluster's node
+	// service account, in every zone of the cluster, with private nodes.
+	// They aren't NodePool objects: GKE owns them.
+	// +optional
+	NodeAutoprovisioning *GCPNodeAutoprovisioning `json:"nodeAutoprovisioning,omitempty"`
+}
+
+// GCPNodeAutoprovisioning bounds what GKE's node auto-provisioning may
+// create. The limits are for the whole cluster, nodes of NodePools
+// included: once they are reached, no more nodes are added, by
+// auto-provisioning or by a NodePool's autoscaler.
+type GCPNodeAutoprovisioning struct {
+	// maxCPU is the most vCPUs the cluster's nodes may have in total.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	MaxCPU int64 `json:"maxCPU"`
+
+	// maxMemoryGB is the most memory, in GB, the cluster's nodes may
+	// have in total.
+	// +kubebuilder:validation:Minimum=1
+	// +required
+	MaxMemoryGB int64 `json:"maxMemoryGB"`
 }
 
 // GCPClusterStatus is what a GKE cluster's workloads need to know about

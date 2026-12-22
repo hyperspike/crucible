@@ -262,6 +262,61 @@ func TestClusterLifecycle(t *testing.T) {
 	}
 }
 
+// TestClusterNodeAutoprovisioning: a Cluster created with node
+// auto-provisioning has it from the start, running as its node service
+// account; changing the limits, or turning it off, is done in place.
+func TestClusterNodeAutoprovisioning(t *testing.T) {
+	f := newFakeGCP()
+	readyNetwork(t, f)
+	cl := cluster()
+	cl.Spec.GCP = &v1alpha1.GCPCluster{NodeAutoprovisioning: &v1alpha1.GCPNodeAutoprovisioning{MaxCPU: 64, MaxMemoryGB: 256}}
+	clusters := f.provider().Clusters()
+	ensureReady(t, clusters, cl)
+
+	const sa = "crucible-prod-nodes@proj.iam.gserviceaccount.com"
+	a := f.gke.created.Autoscaling
+	if a == nil || !a.EnableNodeAutoprovisioning || len(a.ResourceLimits) != 2 ||
+		a.ResourceLimits[0].ResourceType != resourceCPU || a.ResourceLimits[0].Maximum != 64 ||
+		a.ResourceLimits[1].ResourceType != resourceMemory || a.ResourceLimits[1].Maximum != 256 {
+		t.Fatalf("created with autoscaling %+v", a)
+	}
+	d := a.AutoprovisioningNodePoolDefaults
+	if d == nil || d.ServiceAccount != sa || !slices.Equal(d.OauthScopes, []string{cloudPlatformScope}) ||
+		!d.Management.AutoRepair || !d.Management.AutoUpgrade {
+		t.Errorf("auto-provisioned pool defaults %+v", d)
+	}
+	// Ready means nothing more to do.
+	calls := f.gke.calls
+	ensureReady(t, clusters, cl)
+	if f.gke.calls != calls {
+		t.Errorf("a Ready cluster made %d GKE calls", f.gke.calls-calls)
+	}
+
+	gke := f.gke.clusters["projects/proj/locations/us-central1/clusters/prod"]
+	cl.Spec.GCP.NodeAutoprovisioning.MaxCPU = 128
+	ensureReady(t, clusters, cl)
+	if gke.Autoscaling.ResourceLimits[0].Maximum != 128 {
+		t.Errorf("cpu limit %d, want 128", gke.Autoscaling.ResourceLimits[0].Maximum)
+	}
+
+	// Someone points auto-provisioned pools at the default service
+	// account; crucible puts its own back.
+	gke.Autoscaling.AutoprovisioningNodePoolDefaults.ServiceAccount = "default"
+	if obs, err := f.provider().Clusters().Observe(context.Background(), cl); err != nil || obs.UpToDate {
+		t.Fatalf("observe: %+v, %v; want drift", obs, err)
+	}
+	ensureReady(t, clusters, cl)
+	if got := gke.Autoscaling.AutoprovisioningNodePoolDefaults.ServiceAccount; got != sa {
+		t.Errorf("service account %s", got)
+	}
+
+	cl.Spec.GCP = nil
+	ensureReady(t, clusters, cl)
+	if gke.Autoscaling.EnableNodeAutoprovisioning {
+		t.Error("node auto-provisioning still on")
+	}
+}
+
 func TestClusterRefusesWhatItDidNotMake(t *testing.T) {
 	ctx := context.Background()
 	t.Run("cluster", func(t *testing.T) {

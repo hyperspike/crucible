@@ -149,6 +149,36 @@ spec:
                 - Private
                 - PublicAndPrivate
                 type: string
+              gcp:
+                description: gcp settings, for a Cluster on Google Cloud.
+                properties:
+                  nodeAutoprovisioning:
+                    description: |-
+                      nodeAutoprovisioning turns on GKE's node auto-provisioning: the
+                      cluster autoscaler creates node pools, and deletes them again, for
+                      pods that no NodePool fits, within these limits. It is GCP's
+                      counterpart to Karpenter. Its node pools run as the Cluster's node
+                      service account, in every zone of the cluster, with private nodes.
+                      They aren't NodePool objects: GKE owns them.
+                    properties:
+                      maxCPU:
+                        description: maxCPU is the most vCPUs the cluster's nodes
+                          may have in total.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                      maxMemoryGB:
+                        description: |-
+                          maxMemoryGB is the most memory, in GB, the cluster's nodes may
+                          have in total.
+                        format: int64
+                        minimum: 1
+                        type: integer
+                    required:
+                    - maxCPU
+                    - maxMemoryGB
+                    type: object
+                type: object
               hub:
                 description: hub is how a Workload cluster reaches its hub.
                 properties:
