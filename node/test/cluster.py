@@ -5,10 +5,10 @@ repaired, that kubeadm's certificates are renewed, and that it's restored from
 a snapshot after losing all three.
 
     cluster.py <image dir> <key dir> [servers | router] [outages] [repairs] [powers] [replacements] [renewals]
-        [restores]
+        [upgrades] [restores]
 
-Without a part it runs them all, one after the other, on one cluster:
-restores last, as it leaves one control-plane node of three. The
+Without a part it runs them all but upgrades, one after the other, on one
+cluster: restores last, as it leaves one control-plane node of three. The
 site's DHCP and DNS are crucible's own, on a site server (servers, the
 default), or a RouterOS router's (router).
 
@@ -48,7 +48,9 @@ from attest import TOKEN, CrucibleServer
 from install import INSTALLED, NO_PXE, REFUSED
 from vm import KVM, PANIC, TIMEOUT, VM, Site, certify_tpm, firmware_variables
 
-KUBERNETES = "v1.37.4"
+# What the cluster is made with. make node-test-upgrade starts it on the patch
+# before, and upgrades it.
+KUBERNETES = os.environ.get("CLUSTER_KUBERNETES", "v1.37.4")
 RUNTIME = "cri-o://1.37.5"
 NETWORK = "10.10.0"
 MINUTES = 60 * (10 if KVM else 40)
@@ -453,6 +455,12 @@ class Node:
         self.id = None
         # Whether its config restores the cluster from a snapshot.
         self.restores = False
+        # Where its console's failures start to count: a bad release's are
+        # expected.
+        self.failures_from = 0
+        # Whether its agent may reboot it, as an upgrade does to commit a slot
+        # it only kexec'd into. QEMU exits instead.
+        self.reboots = False
 
     def blank(self):
         """An empty disk, a new TPM and the firmware's first variables: a new
@@ -528,14 +536,25 @@ class Node:
         self.vm.stop()
         self.start()
 
+    def revive(self):
+        """Starts its VM again if the node shut itself down to reboot. Its
+        console starts over, and so do the failures that count."""
+        if self.vm.process.poll() == 0 and "crucible-init: going down" in self.vm.output():
+            self.vm.stop()
+            self.failures_from = 0
+            self.start()
+
     def check(self):
+        if self.reboots:
+            self.revive()
         output = self.vm.output()
         assert not re.search(PANIC, output), f"{self.name} panicked"
         status = self.vm.process.poll()
         hint = " (killed: was Docker out of memory?)" if status == -9 else ""
         assert status is None, f"{self.name}'s VM stopped with status {status}{hint}"
         # What keeps failing won't fix itself, and the deadline is far away.
-        failures = Counter(re.findall(r"crucible-init: (\S+) exited: |crucible-agent: (bootstrap): ", output))
+        failures = Counter(re.findall(r"crucible-init: (\S+) exited: |crucible-agent: (bootstrap): ",
+                                      output[self.failures_from:]))
         for names, count in failures.items():
             assert count < 8, f"{''.join(names)} failed {count} times on {self.name}"
 
@@ -1238,10 +1257,190 @@ def restores(program, cluster, checks, nodes, step):
     step("the worker came back by itself, without being touched")
 
 
+
+def patiently(what, check, nodes):
+    """eventually, for twice as long."""
+    try:
+        return eventually(what, check, nodes)
+    except AssertionError:
+        return eventually(what, check, nodes)
+
+
+class Writes:
+    """Writes to a ConfigMap every second, through whichever control-plane
+    node's API server answers, until it's stopped. A second when none took it
+    is a failure."""
+
+    def __init__(self, cluster, name):
+        self.cluster, self.name = cluster, name
+        cluster.apply(json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "data": {"n": "0"},
+                                  "metadata": {"name": name, "namespace": "default"}}))
+        self.stopped, self.failed, self.written = threading.Event(), [], 0
+        self.thread = threading.Thread(target=self.write, daemon=True)
+        self.thread.start()
+
+    def write(self):
+        while not self.stopped.is_set():
+            errors = []
+            for name in CONTROL_PLANES:
+                request = urllib.request.Request(
+                    f"https://{NODES[name]}:6443/api/v1/namespaces/default/configmaps/{self.name}", method="PATCH",
+                    data=json.dumps({"data": {"n": str(self.written)}}).encode(),
+                    headers={"Content-Type": "application/merge-patch+json"})
+                try:
+                    with urllib.request.urlopen(request, context=self.cluster.tls, timeout=5):
+                        self.written += 1
+                        break
+                except OSError as e:
+                    errors.append(f"{name}: {e}")
+            else:
+                self.failed.append((time.strftime("%H:%M:%S"), errors))
+            time.sleep(1)
+
+    def stop(self):
+        self.stopped.set()
+        self.thread.join()
+        assert not self.failed, f"no API server took a write at {self.failed[:3]}"
+        assert self.written > 60, f"only {self.written} writes"
+
+
+def upgrades(program, cluster, checks, nodes, step):
+    """The cluster, made on the patch of Kubernetes before the image's, rolls
+    forward to the image's release with kexec, one node at a time, while it
+    takes writes. A release whose kubelet never starts stops the rollout at the
+    first node it reaches, and setting the good release again brings that node
+    back."""
+    global KUBERNETES
+    image = program.parent
+    releases = {name: json.loads((image / path / "release.json").read_text())
+                for name, path in (("from", "."), ("next", "next"), ("broken", "broken"))}
+    assert releases["from"]["kubernetes"] == KUBERNETES[1:], releases["from"]
+    assert releases["next"]["kubernetes"] != releases["from"]["kubernetes"], "the releases have one Kubernetes"
+    clusters = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters"
+    cluster.ask(nodes[0].name)
+
+    def report(name):
+        node = cluster.get(f"/api/v1/nodes/{name}")
+        raw = node["metadata"].get("annotations", {}).get("crucible.hyperspike.io/release")
+        assert raw, f"{name} doesn't say which release it runs"
+        return json.loads(raw), node
+
+    def on(release, names=tuple(NODES), slot=None):
+        for name in names:
+            said, node = report(name)
+            assert (said["kernel"], said["root"]) == (release["kernel"], release["root"]), f"{name} runs {said}"
+            assert slot is None or said["slot"] == slot, f"{name} runs from slot {said['slot']}"
+            assert said["slots"] == 2 and said["efi"], f"{name} can't switch slots: {said}"
+            ready = next(c for c in node["status"]["conditions"] if c["type"] == "Ready")
+            assert ready["status"] == "True", f"{name}: {ready['message']}"
+            assert node["status"]["nodeInfo"]["kubeletVersion"] == f"v{release['kubernetes']}", node["status"]["nodeInfo"]
+
+    def roll(release, deadline):
+        cluster.apply(json.dumps({
+            "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "Cluster",
+            "metadata": {"name": CLUSTER_NAME, "namespace": "default"},
+            "spec": {"role": "Hub", "version": release["kubernetes"].rsplit(".", 1)[0], "selfManaged": {
+                "release": {k: release[k] for k in ("version", "kubernetes", "blocks", "root", "kernel")},
+                "upgrade": {"method": "Kexec", "nodeDeadline": deadline}}}}))
+
+    def upgraded(reason):
+        status = cluster.get(f"{clusters}/{CLUSTER_NAME}").get("status", {})
+        found = [c for c in status.get("conditions", []) if c["type"] == "Upgraded"]
+        assert found and found[0]["reason"] == reason, found or status
+        return found[0]
+
+    def one_at_a_time(release, done):
+        """Counts the nodes on the release, and checks that no two are being
+        upgraded at once."""
+        cordoned = [n["metadata"]["name"] for n in cluster.get("/api/v1/nodes")["items"]
+                    if n["spec"].get("unschedulable")]
+        assert len(cordoned) <= 1, f"{cordoned} are cordoned at once"
+        for name in NODES:
+            try:
+                on(release, [name])
+                done.add(name)
+            except AssertionError:
+                pass
+        return done
+
+    eventually("every node says it runs the first release from slot A",
+               lambda: on(releases["from"], slot="a"), nodes)
+    operator = Operator(program, cluster, "Off")
+    try:
+        roll(releases["from"], "25m")
+        eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
+        step("every node runs the first release from slot A, and the Cluster says it's up to date")
+
+        writes = Writes(cluster, "upgrading")
+        roll(releases["next"], "25m")
+        done = set()
+
+        def at_least(count):
+            assert len(one_at_a_time(releases["next"], done)) >= count, f"only {sorted(done)} run it"
+        for count in range(1, len(NODES) + 1):
+            # Each takes a while: kubeadm pulls the control plane's images.
+            patiently(f"{count} nodes run the new release", lambda c=count: at_least(c), nodes)
+        writes.stop()
+        KUBERNETES = f"v{releases['next']['kubernetes']}"
+        on(releases["next"], slot="b")
+        eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
+        eventually("nodes are Ready", checks.nodes, nodes)
+        eventually("kube-system is ready", checks.system, nodes)
+        said = "".join(n.vm.output() for n in nodes)
+        for line in ("kubeadm from slot b is done", "kexec into slot b"):
+            assert said.count(line) >= len(NODES), f"not every node said {line!r}"
+        step("every node took the new release in slot B with kexec, one at a time, and the cluster took writes")
+
+        # The first node, by name, is the one it reaches. Its kubelet keeps
+        # exiting, as it should, and its API server with it: the test and the
+        # operator ask another's.
+        first, *rest = nodes
+        cluster.ask(rest[0].name)
+        operator.stop()
+        operator = Operator(program, cluster, "Off")
+        # A node reboots to commit slot B before it writes slot A.
+        for n in nodes:
+            n.reboots = True
+        roll(releases["broken"], "8m")
+
+        def stopped():
+            first.revive()
+            return upgraded("NodeFailed")
+        failed = patiently("the rollout stops", stopped, rest)
+        stuck = [name for name in NODES if name in failed["message"]]
+        assert stuck == [first.name], failed
+        others = [name for name in NODES if name != stuck[0]]
+        time.sleep(60)
+        on(releases["next"], others, slot="b")
+        upgraded("NodeFailed")
+        assert "kubelet exited" in first.vm.output()[first.failures_from:], f"{first.name}'s kubelet ran"
+        step(f"a release whose kubelet doesn't start stopped the rollout at {stuck[0]}, and no other node changed")
+
+        roll(releases["next"], "25m")
+
+        def back():
+            first.revive()
+            on(releases["next"], stuck)
+        eventually(f"{stuck[0]} runs the good release again", back, rest)
+        first.failures_from = len(first.vm.output())
+        eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
+        on(releases["next"])
+        step(f"setting the good release again brought {stuck[0]} back")
+    except AssertionError:
+        print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
+        raise
+    finally:
+        operator.stop()
+        cluster.ask(nodes[0].name)
+
+
 # What to do to the cluster once it's made. None needs another, and restores
 # leaves only one control-plane node.
 PARTS = {"outages": outages, "repairs": repairs, "powers": powers, "replacements": replacements,
-         "renewals": renewals, "restores": restores}
+         "renewals": renewals, "upgrades": upgrades, "restores": restores}
+# make node-test-upgrade builds the releases that upgrades needs, so it's run
+# only when it's asked for.
+BY_DEFAULT = [p for p in PARTS if p != "upgrades"]
 
 
 class Checks:
@@ -1406,7 +1605,7 @@ def describe(cluster):
 def main():
     image, keys = Path(sys.argv[1]), Path(sys.argv[2])
     sites = [a for a in sys.argv[3:] if a in SITES] or ["servers"]
-    parts = [a for a in sys.argv[3:] if a not in SITES] or list(PARTS)
+    parts = [a for a in sys.argv[3:] if a not in SITES] or BY_DEFAULT
     if unknown := set(parts) - PARTS.keys():
         sys.exit(f"no such part: {', '.join(sorted(unknown))}; there are {', '.join(PARTS)}")
     if len(sites) > 1:
