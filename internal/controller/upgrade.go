@@ -203,12 +203,12 @@ func (r *UpgradeReconciler) roll(ctx context.Context, c *v1alpha1.Cluster, nodes
 			DefaultResyncInterval, err
 	}
 
-	var pending []nodeState
-	for _, s := range nodes {
-		if !s.on || !s.ready() || kubelet(s.node) != rel.Kubernetes {
-			pending = append(pending, s)
-		}
+	busy := map[string]bool{}
+	for _, o := range st.Upgrading {
+		busy[o.Node] = true
 	}
+	pending, perr := r.pending(ctx, nodes, rel, busy)
+	err = errors.Join(err, perr)
 	if len(pending) == 0 && len(st.Upgrading) == 0 {
 		return metav1.Condition{Status: metav1.ConditionTrue, Reason: reasonUpToDate,
 			Message: fmt.Sprintf("Every node runs release %s.", releaseName(rel))}, DefaultResyncInterval, err
@@ -219,11 +219,6 @@ func (r *UpgradeReconciler) roll(ctx context.Context, c *v1alpha1.Cluster, nodes
 	waiting := func(msg string) (metav1.Condition, time.Duration, error) {
 		return metav1.Condition{Status: metav1.ConditionFalse, Reason: reasonUpgradeWaiting, Message: msg}, upgradeWait, err
 	}
-	busy := map[string]bool{}
-	for _, o := range st.Upgrading {
-		busy[o.Node] = true
-	}
-
 	next, why := choose(pending, st.Upgrading, busy, up.MaxUnavailableOrDefault())
 	if why != "" {
 		return waiting(why)
@@ -266,6 +261,26 @@ func (r *UpgradeReconciler) roll(ctx context.Context, c *v1alpha1.Cluster, nodes
 	}
 	return rolling(fmt.Sprintf("Draining and upgrading %s to release %s.", strings.Join(names, ", "), releaseName(rel))),
 		upgradePoll, nil
+}
+
+// pending lists the nodes that don't run the release yet, and uncordons one
+// that does, which a rollout that stopped at it left cordoned: it came back
+// on the release before, and that's set again.
+func (r *UpgradeReconciler) pending(ctx context.Context, nodes []nodeState, rel *v1alpha1.NodeRelease,
+	busy map[string]bool) ([]nodeState, error) {
+	var out []nodeState
+	var errs []error
+	for _, s := range nodes {
+		if !s.on || !s.ready() || kubelet(s.node) != rel.Kubernetes {
+			out = append(out, s)
+			continue
+		}
+		if !busy[s.node.Name] && s.node.Annotations[annotationCordoned] == cordonedByUs {
+			errs = append(errs, r.finish(ctx, s.node))
+			logf.FromContext(ctx).Info("uncordoned a node that runs the release", "node", s.node.Name)
+		}
+	}
+	return out, errors.Join(errs...)
 }
 
 func releaseName(rel *v1alpha1.NodeRelease) string {

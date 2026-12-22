@@ -309,7 +309,9 @@ and the `Upgraded` condition how the rollout stands:
 | `NodeFailed` | A node refused the release, couldn't be drained, or wasn't back on it, Ready, by its deadline. The rollout stops there, and the node stays cordoned. |
 
 To go on after `NodeFailed`, fix the node and set the release again, or
-set the one before to go back: either is a rollout of its own. Repair
+set the one before to go back: either is a rollout of its own. A node
+that already runs the release set is uncordoned, as one whose new kernel
+didn't start and that went back to its old slot by itself does. Repair
 leaves a node alone while it's being upgraded, until its deadline.
 
 Only DHCP from `crucible netboot` gives a machine its own release's

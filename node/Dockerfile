@@ -152,10 +152,12 @@ COPY --from=glibc /usr/lib/x86_64-linux-gnu/libc.so.6 /usr/lib/x86_64-linux-gnu/
     /usr/lib/x86_64-linux-gnu/libresolv.so.2 root/usr/lib/x86_64-linux-gnu/
 COPY --from=binaries /out/ root/usr/bin/
 # The release's version is in its root, so two releases never have the same
-# root, and so the same partitions' UUIDs. TEST_BROKEN_KUBELET is only for
-# node/test/cluster.py's bad release: its kubelet is cp, which exits at once
-# whatever kubelet is given. Nothing else may set it.
-ARG RELEASE_VERSION=dev TEST_BROKEN_KUBELET=
+# root, and so the same partitions' UUIDs. TEST_BROKEN_KUBELET and
+# TEST_BROKEN_KERNEL are only for node/test/cluster.py's bad releases. The
+# first's kubelet is cp, which exits at once whatever kubelet is given; the
+# second's kernel looks for a PID 1 that isn't there, and panics. Nothing else
+# may set them.
+ARG RELEASE_VERSION=dev TEST_BROKEN_KUBELET= TEST_BROKEN_KERNEL=
 # The hash tree has no superblock and no salt; crates/init/src/verity.rs
 # says why. Times and UUID are fixed, so the same files make the same hash.
 RUN set -eu; \
@@ -180,7 +182,8 @@ RUN set -eu; \
     hash=$(awk '/^Root hash:/ {print $3}' verity.txt); \
     test ${#hash} = 64; \
     echo "$hash" > /out/root.hash; \
-    echo "console=tty0 console=ttyS0,115200 panic=10 crucible.verity=$blocks:$hash" > /out/cmdline
+    broken=; if [ -n "$TEST_BROKEN_KERNEL" ]; then broken="rdinit=/test-broken-kernel "; fi; \
+    echo "console=tty0 console=ttyS0,115200 panic=10 ${broken}crucible.verity=$blocks:$hash" > /out/cmdline
 
 # The kernel's objects, without the command line and initramfs, so a new
 # root only relinks it.

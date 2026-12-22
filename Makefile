@@ -217,14 +217,16 @@ UPGRADE_FROM = --build-arg KUBERNETES_VERSION=1.37.3 \
 	--build-arg KUBEADM_SHA256=7c3088f320de24b5bbf14998b2e4c6f04bf723e6346d923c843a671c3eae8e44
 
 .PHONY: node-test-upgrade
-node-test-upgrade: node-tools node-addons ## Make a cluster of four node VMs on Kubernetes 1.37.3, upgrade it to the image's release with kexec, stop at a bad release and go back (slow without KVM).
+node-test-upgrade: node-tools node-addons ## Make a cluster of four node VMs on Kubernetes 1.37.3, upgrade it to the image's release with kexec and by reinstalling, stop at bad releases and go back (slow without KVM).
 	mkdir -p "$(NODE_IMAGE)" "$(NODE_KEYS)"
-	rm -rf "$(NODE_IMAGE)/next" "$(NODE_IMAGE)/broken"
+	rm -rf "$(NODE_IMAGE)/next" "$(NODE_IMAGE)/broken" "$(NODE_IMAGE)/broken-kernel"
 	$(NODE_BUILD) --target image $(UPGRADE_FROM) --build-arg RELEASE_VERSION=from -o type=local,dest="$(NODE_IMAGE)" node
 	$(NODE_BUILD) --target image --build-arg RELEASE_VERSION=next -o type=local,dest="$(NODE_IMAGE)/next" node
 	$(NODE_BUILD) --target image --build-arg RELEASE_VERSION=broken --build-arg TEST_BROKEN_KUBELET=1 \
 		-o type=local,dest="$(NODE_IMAGE)/broken" node
-	for release in . next broken; do $(NODE_TOOLS) sh /node/image/sign.sh /image/$$release /keys; done
+	$(NODE_BUILD) --target image --build-arg RELEASE_VERSION=broken-kernel --build-arg TEST_BROKEN_KERNEL=1 \
+		-o type=local,dest="$(NODE_IMAGE)/broken-kernel" node
+	for release in . next broken broken-kernel; do $(NODE_TOOLS) sh /node/image/sign.sh /image/$$release /keys; done
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/crucible" ./cmd/crucible
 	CGO_ENABLED=0 GOOS=linux go build -o "$(NODE_IMAGE)/manager" ./cmd
 	cat config/crd/bases/*.yaml >"$(NODE_IMAGE)/crds.yaml"
