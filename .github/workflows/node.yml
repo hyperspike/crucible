@@ -73,7 +73,8 @@ jobs:
       contents: read
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # With the kernel to build again, when its cache is gone.
+    timeout-minutes: 120
     strategy:
       # The others' results are worth having when one fails.
       fail-fast: false
@@ -103,12 +104,21 @@ jobs:
       - name: Let the VM use KVM
         run: sudo chmod 0666 /dev/kvm
 
+      # The repository's caches share 10 GB, and GitHub drops the oldest
+      # when they're full, so the kernel job's can be gone by now. Then an
+      # older one has most of the layers, and the job builds the rest itself:
+      # half an hour slower, but no failure.
       - name: Get the kernel and udev
+        id: cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .node-cache
           key: ${{ needs.kernel.outputs.key }}
-          fail-on-cache-miss: true
+          restore-keys: node-
+
+      - name: Build the kernel and udev, as the kernel job's are gone
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: make node-cache
 
       - name: Run make ${{ matrix.target }}
         run: make ${{ matrix.target }}
@@ -122,7 +132,8 @@ jobs:
       contents: read
     name: ${{ matrix.name }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # With the kernel to build again, when its cache is gone.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -138,6 +149,8 @@ jobs:
             target: node-test-cluster CLUSTER_TESTS=powers
           - name: Cluster through a router, replacements
             target: node-test-cluster CLUSTER_SITE=router CLUSTER_TESTS=replacements
+          - name: Cluster, certificate renewal
+            target: node-test-cluster CLUSTER_TESTS=renewals
           - name: Cluster, backup and restore
             target: node-test-cluster CLUSTER_TESTS=restores
     steps: *steps

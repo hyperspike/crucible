@@ -57,8 +57,11 @@ func (p Policy) validate() error {
 // vouches for until it's replayed against them. Even then only the digests in
 // it are certain: a node that was broken into can call an event something else.
 // So what isn't understood is refused, not skipped.
-func (p Policy) check(pcrs [][]byte, log []byte) error {
-	if err := p.checkSite(pcrs[firmwarePCRs]); err != nil {
+//
+// closed allows PCR 14 to have been closed: the node has had its secrets, and
+// may have run anything since.
+func (p Policy) check(pcrs [][]byte, log []byte, closed bool) error {
+	if err := p.checkSite(pcrs[firmwarePCRs], closed); err != nil {
 		return err
 	}
 	events, err := replay(pcrs[:firmwarePCRs], log)
@@ -91,14 +94,26 @@ func (p Policy) check(pcrs [][]byte, log []byte) error {
 // checkSite checks whose machine config the node runs. The firmware's PCRs are
 // the same with anyone's, and a machine without a site takes the first that
 // comes, whose author then is root on it.
-func (p Policy) checkSite(pcr []byte) error {
+func (p Policy) checkSite(pcr []byte, closed bool) error {
 	site := sha256.Sum256(p.Site)
-	want := sha256.Sum256(append(make([]byte, sha256.Size), site[:]...))
-	if !bytes.Equal(pcr, want[:]) {
-		return errors.New("it runs another site's config, or it has already had its secrets")
+	open := sha256.Sum256(append(make([]byte, sha256.Size), site[:]...))
+	if bytes.Equal(pcr, open[:]) {
+		return nil
 	}
-	return nil
+	if closed {
+		label := sha256.Sum256([]byte(closedLabel))
+		after := sha256.Sum256(append(open[:], label[:]...))
+		if bytes.Equal(pcr, after[:]) {
+			return nil
+		}
+		return errors.New("it runs another site's config")
+	}
+	return errors.New("it runs another site's config, or it has already had its secrets")
 }
+
+// closedLabel is what the agent extends PCR 14 with once it has its secrets
+// (node/crates/trust).
+const closedLabel = "crucible attest closed\n"
 
 func replay(pcrs [][]byte, log []byte) ([]eventlog.Event, error) {
 	parsed, err := eventlog.ParseEventLog(log)

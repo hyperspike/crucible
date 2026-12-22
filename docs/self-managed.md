@@ -1460,8 +1460,8 @@ first control-plane node that's Ready.
 
 ## Certificate renewal
 
-Status: the operator's side is built: the reports it reads, its orders
-and `CertificatesValid`. The agent's side and the VM test aren't yet. Item 6
+Status: built: the agents' reports and renewals, the operator's orders and
+`CertificatesValid`, and a VM test (`renewals` in `node/test/cluster.py`). Item 6
 of [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster that's never upgraded renews its certificates before they expire.
 
@@ -1597,8 +1597,9 @@ is the answer: the ID, the new earliest time, and an error or `""`.
 
 - **A VM test** sets `renewBefore` longer than a year, so every
   control-plane node is due at once. It checks that they renew one at a
-  time, that each one's certificates now run out later, and that the API
-  server answers and objects can be written throughout.
+  time, that each one's certificates now run out later, that each API
+  server serves its renewed certificate, and that the cluster takes writes
+  throughout, through whichever API server answers.
 - It also stops one control-plane node first, and checks that nothing is
   renewed until it's back, and then every node is.
 - **envtest** runs the operator's choice of node, its orders, the retries
