@@ -1221,7 +1221,9 @@ def restores(program, cluster, checks, nodes, step):
     revision = json.loads(checks.etcdctl(first.name, "endpoint", "status"))[0]["Status"]["header"]["revision"]
     assert revision > 1_000_000_000, f"etcd's revision is {revision}: it went back"
     assert checks.member_names(first.name) == [first.name], "etcd has other members"
-    assert checks.machine(worker.name), "the cluster's Machines aren't back"
+    # The API server has just come up on the restored etcd, and may still
+    # turn requests away (429) for a moment.
+    eventually("the cluster's Machines are back", lambda: checks.machine(worker.name), up)
     step("the cluster has what it had at the snapshot, and etcd's revision jumped")
 
     def back():
