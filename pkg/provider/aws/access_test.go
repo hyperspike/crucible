@@ -81,8 +81,8 @@ func TestSeedAccess(t *testing.T) {
 		karpNode = "arn:aws:iam::111111111111:role/crucible-prod-karpenter-node"
 	)
 	f.iam.roles["crucible-seed"] = &fakeRole{role: iamtypes.Role{RoleName: aws.String("crucible-seed"), Arn: aws.String(seedRole)}}
-	cl := &v1alpha1.Cluster{Name: "prod", Namespace: testNamespace}
-	f.eks.clusters["prod"] = &ekstypes.Cluster{Name: aws.String("prod"), Tags: tags(cl, "prod")}
+	cl := &v1alpha1.Cluster{Name: testCluster, Namespace: testNamespace}
+	f.eks.clusters[testCluster] = &ekstypes.Cluster{Name: aws.String(testCluster), Tags: tags(cl, testCluster)}
 	f.eks.entries = map[string][]string{
 		// What EKS gives the cluster's creator, and Karpenter's nodes.
 		"prod " + seedRole: {"arn:aws:eks::aws:cluster-access-policy/AmazonEKSClusterAdminPolicy"},

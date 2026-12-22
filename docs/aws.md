@@ -213,7 +213,8 @@ before crucible-operator, in this order:
    networking, and there's no kube-proxy whose version has to track the
    control plane's. cilium-operator allocates the network interfaces, with
    an Identity bound to `kube-system/cilium-operator` and the `CiliumENI`
-   built-in policy (see the examples).
+   built-in policy (see the examples, and
+   [Cilium's permissions](#ciliums-permissions)).
    A job in the cluster makes Cilium's CA and Hubble's certificates the
    first time, and a CronJob renews them, so no two clusters share a key.
 3. **CoreDNS**, as the Service `kube-system/kube-dns` at the tenth address of
@@ -236,6 +237,47 @@ Node roles have `AmazonEKSWorkerNodePolicy` (which lets the agent exchange
 Pod Identity tokens), `AmazonEC2ContainerRegistryPullOnly` and
 `AmazonSSMManagedInstanceCore`, and no CNI permissions: those are
 cilium-operator's.
+
+### Cilium's permissions
+
+The `CiliumENI` built-in policy is scoped to the Identity's cluster. The
+seed's Cilium values (`eni.eniTags`) have cilium-operator tag each network
+interface it creates `crucible.hyperspike.io/cluster: <cluster>`, in the
+same call that creates it, and garbage-collect only detached interfaces
+with that tag (`eni.gcTags`). The policy, written as the inline policy
+`crucible-CiliumENI`, then allows:
+
+| Action | On |
+| --- | --- |
+| `CreateNetworkInterface` | a new interface only if the request tags it as the cluster's; subnets and security groups only in the cluster's VPC |
+| `CreateTags` | a new interface, as part of creating it, with the cluster's tag |
+| `AttachNetworkInterface`, `DetachNetworkInterface`, `ModifyNetworkInterfaceAttribute`, `DeleteNetworkInterface` | interfaces tagged as the cluster's; for the first three, instances tagged `eks:cluster-name: <cluster>` (what EKS tags a managed node group's instances with) or `kubernetes.io/cluster/<cluster>: owned` (what the `Karpenter` policy requires on the instances Karpenter launches) |
+| `AssignPrivateIpAddresses`, `UnassignPrivateIpAddresses` | interfaces tagged as the cluster's, and any interface in the cluster's VPC |
+| EC2's `Describe*` calls Cilium makes | everything |
+
+Two things can't be scoped closer:
+
+- **Addresses on a node's primary interface.** Cilium gives pods addresses
+  on each node's first interface too (`eni.nodeSpec.firstInterfaceIndex`
+  is 0), which EC2 creates with the instance. A managed node group doesn't
+  tag it, and IAM has no condition that ties an interface to the tags of
+  the instance it's attached to, so assigning and unassigning addresses is
+  allowed on any interface in the cluster's VPC. The VPC is the cluster's
+  Network's, so this reaches other clusters only if they share its VPC.
+  Setting `firstInterfaceIndex: 1` keeps pods off the primary interface,
+  at the cost of an interface's worth of addresses per node, but the
+  policy doesn't depend on it.
+- **Describe calls.** EC2's `Describe*` actions don't support resource
+  ARNs or tag conditions, so they're allowed on everything, as in any EC2
+  policy.
+
+The VPC comes from the EKS cluster, so the Identity waits for its Cluster:
+until the EKS cluster exists, the Identity reports that it can't be
+scoped yet. Interfaces Cilium made before the seed set `eni.eniTags`
+(clusters made by an earlier crucible) don't carry the tag: cilium-operator
+can no longer attach, modify or delete them, but it can still assign and
+unassign their addresses, and EC2 deletes them with their instance. To keep
+them working, tag them `crucible.hyperspike.io/cluster: <cluster>`.
 
 ## Karpenter
 
@@ -347,5 +389,3 @@ With `deletionPolicy: Delete`, resources are deleted in the order AWS needs:
 
 - `method: Instance`: an EC2 instance from a seed AMI. Only `Function` is
   supported.
-- Scoping the `CiliumENI` policy to the cluster's own instances: Cilium
-  doesn't tag what it makes in a way a condition could match.
