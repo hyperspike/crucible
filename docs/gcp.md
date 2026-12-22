@@ -24,7 +24,7 @@ shape it:
 | Kind | Google Cloud resources |
 | --- | --- |
 | `Network` | A custom-mode VPC network, one subnet in the region with secondary ranges for pods and Services and Private Google Access on, and a Cloud Router with Cloud NAT. |
-| `Cluster` | A regional GKE Standard cluster in the Network's subnet: private nodes, Dataplane V2, Workload Identity, no release channel, and node auto-provisioning if `gcp.nodeAutoprovisioning` is set. Also the service account its nodes run as, with `roles/container.defaultNodeServiceAccount` and `roles/artifactregistry.reader`. |
+| `Cluster` | A regional GKE Standard cluster in the Network's subnet: private nodes, Dataplane V2, Workload Identity, no release channel, a DNS endpoint open to IAM-authorized callers if `Private`, and node auto-provisioning if `gcp.nodeAutoprovisioning` is set. Also the service account its nodes run as, with `roles/container.defaultNodeServiceAccount` and `roles/artifactregistry.reader`. |
 | `NodePool` | A GKE node pool in every zone of the cluster, autoscaled by GKE between `minSize` and `maxSize` in total, running as the Cluster's node service account, with auto-repair on and auto-upgrade off. |
 | `Identity` | `spec.gcp.roles`, granted on the project to the ServiceAccount's principal; or, with `spec.gcp.googleServiceAccount`, a Google service account holding those roles, which only the ServiceAccount may impersonate. |
 
@@ -224,7 +224,8 @@ starts, which checks that the credentials can see the project.
 `Kubeconfig` hands the seed the caller's own OAuth access token, which lasts
 an hour at most. GKE authorizes it through IAM, so the seed needs
 `roles/container.admin`, which it has anyway to create the cluster. Nothing
-long-lived is written down.
+long-lived is written down. For a `Private` cluster it points at the DNS
+endpoint; see [Private clusters](#private-clusters).
 
 crucible-operator needs these roles on its own project:
 
@@ -452,10 +453,36 @@ A new node pool starts with the same number of nodes in each of the cluster's
 zones: enough for `minSize`, and at least one. A regional cluster has three
 zones, so `maxSize` must be at least three.
 
-With `endpointAccess: Private` the control plane has no public endpoint, and
-the seed must run inside the VPC to reach it. The seed job can't, because the
-seed makes the VPC, so a seeded cluster can't be `Private` yet. GKE clusters always have a
-private endpoint, so `Public` and `PublicAndPrivate` are the same.
+GKE clusters always have a private IP endpoint, so `Public` and
+`PublicAndPrivate` are the same.
+
+### Private clusters
+
+With `endpointAccess: Private` the control plane has no public IP endpoint.
+A seed runs outside the cluster's VPC, the job on Cloud Run and the seed
+instance in a network of its own, so it reaches the cluster through GKE's
+DNS-based endpoint instead. crucible turns that endpoint on for traffic from
+outside the VPC (`allowExternalTraffic`), and its address is in
+`status.gcp.dnsEndpoint`.
+
+That doesn't make the cluster public again. Google's front end serves the
+DNS endpoint, and lets a request through only if it carries Google
+credentials that IAM allows to connect to the cluster
+(`container.clusters.connect`, in `roles/container.admin`, which the seed
+has, and in `roles/container.viewer` and `roles/container.developer`).
+Kubernetes credentials alone, such as a ServiceAccount token or a client
+certificate, aren't accepted there, and nodes and pods still use the
+private IP endpoint. VPC Service Controls can fence the endpoint in further.
+
+The DNS endpoint stays open after the seed: the hub launches the seed again
+to renew the agent's certificate, and it comes in the same way. If
+someone closes it, crucible opens it again on the next reconcile. When a
+Cluster goes from `Private` back to `Public`, its DNS endpoint is left as it
+is.
+
+The seed's kubeconfig for a Private cluster points at the DNS endpoint, and
+names no certificate authority, because the endpoint's certificate is
+publicly trusted.
 
 ## Deleting
 
@@ -469,7 +496,3 @@ With `deletionPolicy: Delete`:
 - a Network's router, subnet and network are deleted, in that order.
   Firewall rules or load balancers left in the network block this, and the
   error says so.
-
-## Not yet
-
-- Seeding a cluster with `endpointAccess: Private`.

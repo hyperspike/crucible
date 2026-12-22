@@ -316,6 +316,7 @@ func (f *fakeGKE) CreateCluster(_ context.Context, parent string, c *container.C
 	c.Location = lastSegment(parent)
 	c.Locations = testZones
 	c.Endpoint = "203.0.113.10"
+	c.ControlPlaneEndpointsConfig = withDNSEndpoint(c.ControlPlaneEndpointsConfig, c.Name)
 	c.MasterAuth = &container.MasterAuth{ClusterCaCertificate: base64.StdEncoding.EncodeToString([]byte("ca"))}
 	c.CurrentMasterVersion = c.InitialClusterVersion + ".3-gke.100"
 	pools := c.NodePools
@@ -350,7 +351,7 @@ func (f *fakeGKE) UpdateCluster(_ context.Context, name string, u *container.Clu
 		}
 		c.CurrentMasterVersion = u.DesiredMasterVersion + ".1-gke.200"
 	case u.DesiredControlPlaneEndpointsConfig != nil:
-		c.ControlPlaneEndpointsConfig = u.DesiredControlPlaneEndpointsConfig
+		c.ControlPlaneEndpointsConfig = withDNSEndpoint(u.DesiredControlPlaneEndpointsConfig, c.Name)
 	case u.DesiredWorkloadIdentityConfig != nil:
 		c.WorkloadIdentityConfig = u.DesiredWorkloadIdentityConfig
 	case u.DesiredClusterAutoscaling != nil:
@@ -364,6 +365,23 @@ func (f *fakeGKE) UpdateCluster(_ context.Context, name string, u *container.Clu
 	}
 	c.Status = statusReconciling
 	return nil
+}
+
+// withDNSEndpoint is c as GKE keeps it: every cluster has a DNS endpoint,
+// closed to traffic from outside its network unless asked.
+func withDNSEndpoint(c *container.ControlPlaneEndpointsConfig, cluster string) *container.ControlPlaneEndpointsConfig {
+	if c == nil {
+		c = &container.ControlPlaneEndpointsConfig{}
+	} else {
+		c = clone(c)
+	}
+	if c.DnsEndpointConfig == nil {
+		c.DnsEndpointConfig = &container.DNSEndpointConfig{}
+	} else {
+		c.DnsEndpointConfig = clone(c.DnsEndpointConfig)
+	}
+	c.DnsEndpointConfig.Endpoint = "gke-" + cluster + "-0a1b2c.us-central1.gke.goog"
+	return c
 }
 
 func (f *fakeGKE) DeleteCluster(_ context.Context, name string) error {

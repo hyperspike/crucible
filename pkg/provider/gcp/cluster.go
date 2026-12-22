@@ -79,6 +79,9 @@ func (c *clusters) Observe(ctx context.Context, cl *v1alpha1.Cluster) (provider.
 	if wi := gke.WorkloadIdentityConfig; wi != nil {
 		cl.Status.GCP.WorkloadPool = wi.WorkloadPool
 	}
+	if dns := dnsEndpoint(gke); dns != nil && dns.Endpoint != "" {
+		cl.Status.GCP.DNSEndpoint = "https://" + dns.Endpoint
+	}
 
 	if gke.Status != statusRunning {
 		// GKE takes one operation at a time, and nothing can change until
@@ -110,7 +113,7 @@ func (c *clusters) drift(cl *v1alpha1.Cluster, st *clusterState) []string {
 	if v := minorOf(st.gke.CurrentMasterVersion); v != cl.Spec.Version {
 		d = append(d, fmt.Sprintf("version %s, want %s", v, cl.Spec.Version))
 	}
-	if publicEndpoint(st.gke) != wantPublicEndpoint(cl.Spec.EndpointAccess) {
+	if !endpointsMatch(st.gke, cl.Spec.EndpointAccess) {
 		d = append(d, "endpoint access")
 	}
 	if wi := st.gke.WorkloadIdentityConfig; wi == nil || wi.WorkloadPool != c.p.workloadPool() {
@@ -169,7 +172,7 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 		}
 		return nil
 	}
-	if publicEndpoint(gke) != wantPublicEndpoint(cl.Spec.EndpointAccess) {
+	if !endpointsMatch(gke, cl.Spec.EndpointAccess) {
 		if err := c.p.container.UpdateCluster(ctx, name, &container.ClusterUpdate{
 			DesiredControlPlaneEndpointsConfig: endpointsConfig(cl.Spec.EndpointAccess),
 		}); err != nil {
@@ -406,16 +409,52 @@ func clusterAutoscalingMatches(a *container.ClusterAutoscaling, cl *v1alpha1.Clu
 		d.Management != nil && d.Management.AutoRepair && d.Management.AutoUpgrade
 }
 
-// endpointsConfig is the control plane's IP endpoints. GKE clusters always
-// have a private endpoint, so Public and PublicAndPrivate are the same.
+// endpointsConfig is the control plane's endpoints. GKE clusters always
+// have a private IP endpoint, so Public and PublicAndPrivate are the same.
+//
+// A Private cluster has no public IP endpoint, but its DNS-based endpoint
+// takes traffic from outside the VPC. That is how a seed, which runs
+// outside the cluster's network, reaches it: the DNS endpoint is served by
+// Google's front end and lets in only requests carrying Google credentials
+// that IAM allows to connect to the cluster, so it adds no address that
+// answers to Kubernetes credentials alone.
 func endpointsConfig(a v1alpha1.EndpointAccess) *container.ControlPlaneEndpointsConfig {
-	return &container.ControlPlaneEndpointsConfig{
+	c := &container.ControlPlaneEndpointsConfig{
 		IpEndpointsConfig: &container.IPEndpointsConfig{
 			Enabled:              true,
 			EnablePublicEndpoint: wantPublicEndpoint(a),
 			ForceSendFields:      []string{"Enabled", "EnablePublicEndpoint"},
 		},
 	}
+	if a == v1alpha1.EndpointPrivate {
+		c.DnsEndpointConfig = &container.DNSEndpointConfig{
+			AllowExternalTraffic: true,
+			ForceSendFields:      []string{"AllowExternalTraffic"},
+		}
+	}
+	return c
+}
+
+// endpointsMatch reports whether the cluster's endpoints are as
+// endpointsConfig would make them for a. A Public cluster's DNS endpoint
+// is left as it is.
+func endpointsMatch(gke *container.Cluster, a v1alpha1.EndpointAccess) bool {
+	if publicEndpoint(gke) != wantPublicEndpoint(a) {
+		return false
+	}
+	if a == v1alpha1.EndpointPrivate {
+		dns := dnsEndpoint(gke)
+		return dns != nil && dns.AllowExternalTraffic
+	}
+	return true
+}
+
+// dnsEndpoint is the cluster's DNS-based endpoint, or nil.
+func dnsEndpoint(gke *container.Cluster) *container.DNSEndpointConfig {
+	if c := gke.ControlPlaneEndpointsConfig; c != nil {
+		return c.DnsEndpointConfig
+	}
+	return nil
 }
 
 func wantPublicEndpoint(a v1alpha1.EndpointAccess) bool { return a != v1alpha1.EndpointPrivate }

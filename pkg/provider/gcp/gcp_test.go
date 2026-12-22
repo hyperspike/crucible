@@ -2,15 +2,19 @@ package gcp
 
 import (
 	"context"
+	"os"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/go-logr/logr"
 	crm "google.golang.org/api/cloudresourcemanager/v3"
 	"k8s.io/client-go/tools/clientcmd"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
+	"hyperspike.io/crucible/pkg/seed"
 )
 
 func TestPlanRanges(t *testing.T) {
@@ -227,4 +231,104 @@ func TestKubeconfig(t *testing.T) {
 	if _, err := f.provider().Kubeconfig(context.Background(), missing); err == nil {
 		t.Error("a kubeconfig for a cluster that doesn't exist")
 	}
+}
+
+// TestPrivateCluster: a Private cluster has no public IP endpoint, but its
+// DNS endpoint takes traffic from outside its network, and that is what the
+// seed's kubeconfig points at, with no CA: the DNS endpoint's certificate
+// is publicly trusted.
+func TestPrivateCluster(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeGCP()
+	readyNetwork(t, f)
+	cl := cluster()
+	cl.Spec.EndpointAccess = v1alpha1.EndpointPrivate
+	clusters := f.provider().Clusters()
+	ensureReady(t, clusters, cl)
+
+	created := f.gke.created.ControlPlaneEndpointsConfig
+	if created.IpEndpointsConfig.EnablePublicEndpoint || created.DnsEndpointConfig == nil || !created.DnsEndpointConfig.AllowExternalTraffic {
+		t.Fatalf("created with endpoints %+v, DNS %+v", created.IpEndpointsConfig, created.DnsEndpointConfig)
+	}
+	const dns = "https://gke-prod-0a1b2c.us-central1.gke.goog"
+	if cl.Status.GCP.DNSEndpoint != dns {
+		t.Errorf("DNS endpoint %q", cl.Status.GCP.DNSEndpoint)
+	}
+
+	b, err := f.provider().Kubeconfig(ctx, cl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := clientcmd.Load(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := cfg.Clusters[cfg.Contexts[cfg.CurrentContext].Cluster]
+	if c.Server != dns || len(c.CertificateAuthorityData) != 0 {
+		t.Errorf("cluster %+v", c)
+	}
+
+	// Someone closes the DNS endpoint to outside traffic: the seed could no
+	// longer reach the cluster, so crucible opens it again.
+	gke := f.gke.clusters["projects/proj/locations/us-central1/clusters/prod"]
+	gke.ControlPlaneEndpointsConfig.DnsEndpointConfig.AllowExternalTraffic = false
+	if _, err := f.provider().Kubeconfig(ctx, cl); err == nil {
+		t.Error("a kubeconfig for an endpoint the seed can't reach")
+	}
+	if obs, err := clusters.Observe(ctx, cl); err != nil || obs.UpToDate {
+		t.Fatalf("observe: %+v, %v; want drift", obs, err)
+	}
+	ensureReady(t, clusters, cl)
+	if !gke.ControlPlaneEndpointsConfig.DnsEndpointConfig.AllowExternalTraffic {
+		t.Error("DNS endpoint still closed")
+	}
+}
+
+// TestSeedPrivateCluster: a seed bootstraps a Private cluster, reaching it
+// through its DNS endpoint.
+func TestSeedPrivateCluster(t *testing.T) {
+	data, err := os.ReadFile("../../../examples/hub-gcp/hub.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The example's Cluster, made Private.
+	data = []byte(strings.Replace(string(data), "  role: Hub\n", "  role: Hub\n  endpointAccess: Private\n", 1))
+	bundle, err := seed.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan, err := bundle.Plan("hub"); err != nil || plan.Cluster.Spec.EndpointAccess != v1alpha1.EndpointPrivate {
+		t.Fatalf("plan: %v, endpoint access %s", err, plan.Cluster.Spec.EndpointAccess)
+	}
+	f := newFakeGCP()
+	inst := &kubeconfigInstaller{}
+	_, err = seed.Run(context.Background(), bundle, "hub", seed.Options{
+		Provider: func(_ context.Context, pc *v1alpha1.ProviderConfig) (provider.Provider, error) {
+			p := f.provider()
+			p.project, p.region = pc.Spec.GCP.Project, pc.Spec.Region
+			return p, nil
+		},
+		Installer:    inst,
+		PollInterval: time.Millisecond,
+		Timeout:      5 * time.Second,
+		Log:          logr.Discard(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := clientcmd.Load(inst.kubeconfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := cfg.Clusters[cfg.Contexts[cfg.CurrentContext].Cluster]; !strings.HasSuffix(c.Server, ".gke.goog") {
+		t.Errorf("the seed installed through %s, not the DNS endpoint", c.Server)
+	}
+}
+
+// kubeconfigInstaller records the kubeconfig the seed installs with.
+type kubeconfigInstaller struct{ kubeconfig []byte }
+
+func (k *kubeconfigInstaller) Install(_ context.Context, kubeconfig []byte, _ *seed.Plan) error {
+	k.kubeconfig = kubeconfig
+	return nil
 }
