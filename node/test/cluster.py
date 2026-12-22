@@ -1079,6 +1079,14 @@ def renewals(program, cluster, checks, nodes, step):
             assert len(renewed) >= count, f"only {sorted(renewed)} renewed"
         for count in range(1, len(control_planes) + 1):
             eventually(f"{count} control-plane nodes renew", lambda c=count: one_more(c), nodes)
+
+        # A node's expiry moves once kubeadm has written its certificates,
+        # before it has restarted the static pods with them: the last one may
+        # still be at it, and the writes have to go on through that.
+        def said(n):
+            assert "renewed kubeadm's certificates" in n.vm.output(), f"{n.name} hasn't said it renewed"
+        for n in control_planes:
+            eventually(f"{n.name} says it renewed", lambda n=n: said(n), nodes)
         operator.stop()  # it would go on: they're all still within renewBefore
         stop.set()
         writer.join()
@@ -1087,8 +1095,6 @@ def renewals(program, cluster, checks, nodes, step):
         raise
     finally:
         operator.stop()
-    for n in control_planes:
-        assert "renewed kubeadm's certificates" in n.vm.output(), f"{n.name} never said it renewed"
     assert not failed, f"no API server took a write at {failed[:3]}"
     assert written[0] > 60, f"only {written[0]} writes"
     step("each control-plane node renewed in turn, and the cluster took writes throughout")
