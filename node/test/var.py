@@ -21,7 +21,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from vm import PANIC, VM, Site, firmware_variables, machine_id, make_disk
 
 MIB = 1 << 20
-VAR = (1 + 256 + 1024 + 16) * MIB  # where disk.sh puts it
+VAR = (1 + 256 + 2 * (1024 + 16)) * MIB  # where disk.sh puts it, after both slots
 VAR_SIZE = 512 * MIB
 HEADER = 16 * MIB  # as in crates/var
 # Not a hostname a node can have, so the agent stops there, and says so.

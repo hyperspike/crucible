@@ -1,5 +1,10 @@
-//! The layout of a node's disk: the EFI system partition, one slot's root and
-//! hash tree, and /var. image/disk.sh makes the same one for tests.
+//! The layout of a node's disk: the EFI system partition, two slots of a root
+//! and its hash tree, and /var. image/disk.sh makes the same one for tests.
+//!
+//! The installer writes slot A and leaves slot B empty: the agent writes B when
+//! it upgrades the node (docs/self-managed.md, "The disk's layout"). Disks
+//! installed before slot B existed have one slot, and /var right after it. A
+//! reinstall keeps that, as moving /var would mean wiping it.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -11,10 +16,12 @@ use gpt::disk::LogicalBlockSize;
 use gpt::partition::Partition;
 use gpt::partition_types::{OperatingSystem, Type};
 
+use crucible_image::verity;
+
+use crate::Result;
 use crate::disk::{Holds, is_zero};
 use crate::fat::{Notes, Volume};
 use crate::release::Release;
-use crate::{Result, verity};
 
 const MIB: u64 = 1 << 20;
 const ESP: u64 = 256 * MIB;
@@ -30,17 +37,27 @@ pub const VAR_HEADER: u64 = 16 * MIB;
 const VAR_MARK: &[u8] = b"crucible-var 1\n";
 
 /// The partitions' names, and their types in the Discoverable Partitions
-/// Specification.
-const PARTITIONS: [(&str, &str); 4] = [
+/// Specification, in their order on a disk with two slots.
+const PARTITIONS: [(&str, &str); 6] = [
     ("crucible-esp", "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"),
-    ("crucible-root-a", "4f68bce3-e8cd-4db1-96e7-fbcaf984b709"),
-    ("crucible-verity-a", "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5"),
+    ("crucible-root-a", ROOT_TYPE),
+    ("crucible-verity-a", VERITY_TYPE),
+    ("crucible-root-b", ROOT_TYPE),
+    ("crucible-verity-b", VERITY_TYPE),
     ("crucible-var", "4d21b016-b534-45c2-a9fb-5c16e091fd2d"),
 ];
+const ROOT_TYPE: &str = "4f68bce3-e8cd-4db1-96e7-fbcaf984b709";
+const VERITY_TYPE: &str = "2c7357ed-ebd2-46d9-aec1-23d437ec2bf5";
+
+/// The partitions of a layout: with two slots, or with one, as disks were
+/// installed before slot B.
+fn partitions(slots: usize) -> Vec<(&'static str, &'static str)> {
+    if slots == 2 { PARTITIONS.to_vec() } else { [&PARTITIONS[..3], &PARTITIONS[5..]].concat() }
+}
 
 /// Where the firmware looks when no boot entry says otherwise, so a machine
 /// that lost its boot entries still starts. fat.rs puts it there.
-pub const KERNEL: &str = "EFI/BOOT/BOOTX64.EFI";
+pub use crucible_efi::KERNEL;
 /// Everything that goes on the disk, already checked.
 pub struct Contents<'a> {
     pub root: &'a mut dyn Read,
@@ -73,10 +90,30 @@ pub struct Target {
     existing: Option<Table>,
 }
 
-#[derive(Debug, Clone, Copy)]
+/// A node's partitions, as `partitions` lists them for its number of slots.
+#[derive(Debug, Clone)]
 struct Table {
-    places: [Place; 4],
-    ids: [uuid::Uuid; 4],
+    places: Vec<Place>,
+    ids: Vec<uuid::Uuid>,
+}
+
+impl Table {
+    fn slots(&self) -> usize {
+        if self.places.len() == PARTITIONS.len() { 2 } else { 1 }
+    }
+
+    fn esp(&self) -> Place {
+        self.places[0]
+    }
+
+    /// Slot A's root and hash tree, the ones the installer writes.
+    fn slot_a(&self) -> (Place, Place) {
+        (self.places[1], self.places[2])
+    }
+
+    fn var(&self) -> Place {
+        self.places[self.places.len() - 1]
+    }
 }
 
 /// Whether a disk has a node's partitions.
@@ -87,23 +124,22 @@ pub fn is_node(path: &Path) -> bool {
 }
 
 /// Reads the table, if it's one this program could have written: these
-/// partitions, in this order, and no others.
+/// partitions, in this order, and no others, with one slot or two.
 fn read_table(file: &File, block: LogicalBlockSize) -> Option<Table> {
     let disk = GptConfig::new().writable(false).logical_block_size(block).open_from_device(file).ok()?;
     let used: Vec<_> = disk.partitions().iter().filter(|(_, p)| p.is_used()).collect();
-    if used.len() != PARTITIONS.len() {
-        return None;
-    }
-    let mut places = [Place { start: 0, size: 0 }; 4];
-    let mut ids = [uuid::Uuid::nil(); 4];
+    let expected = [1, 2].into_iter().map(partitions).find(|names| names.len() == used.len())?;
+    let mut places = Vec::new();
+    let mut ids = Vec::new();
     for (i, (number, p)) in used.into_iter().enumerate() {
-        if *number != i as u32 + 1 || p.name != PARTITIONS[i].0 {
+        if *number != i as u32 + 1 || p.name != expected[i].0 {
             return None;
         }
-        places[i] = Place { start: p.bytes_start(block).ok()?, size: p.bytes_len(block).ok()? };
-        ids[i] = p.part_guid;
+        places.push(Place { start: p.bytes_start(block).ok()?, size: p.bytes_len(block).ok()? });
+        ids.push(p.part_guid);
     }
-    (places[0].size >= ESP && places[1].size >= ROOT && places[2].size >= VERITY).then_some(Table { places, ids })
+    let roots_fit = places[1..places.len() - 1].chunks(2).all(|slot| slot[0].size >= ROOT && slot[1].size >= VERITY);
+    (places[0].size >= ESP && roots_fit).then_some(Table { places, ids })
 }
 
 impl Target {
@@ -124,7 +160,12 @@ impl Target {
 
     /// The EFI system partition of the node that's there.
     pub fn esp(&self) -> Option<Esp> {
-        self.existing.map(|t| self.describe(t.places[0], t.ids[0]))
+        self.existing.as_ref().map(|t| self.describe(t.esp(), t.ids[0]))
+    }
+
+    /// How many slots the node that's there has, if there is one.
+    pub fn slots(&self) -> Option<usize> {
+        self.existing.as_ref().map(Table::slots)
     }
 
     fn describe(&self, esp: Place, id: uuid::Uuid) -> Esp {
@@ -135,9 +176,10 @@ impl Target {
     /// Reads the whole root, and says if dm-verity would refuse any of it. The
     /// partitions' IDs are the two halves of its hash.
     pub fn check_root(&mut self) -> Result<()> {
-        let Some(Table { places: [_, root, tree, _], ids }) = self.existing else {
+        let Some(table) = &self.existing else {
             return Err("there's no root".into());
         };
+        let ((root, tree), ids) = (table.slot_a(), table.ids.clone());
         // EROFS has its size in its superblock: the magic number first, and the
         // blocks at 36.
         let mut superblock = [0; 40];
@@ -163,7 +205,7 @@ impl Target {
     /// Whether there's a finished /var, which the node keeps. An error if the
     /// node would refuse what's in its partition.
     pub fn has_var(&mut self) -> Result<bool> {
-        let Some(Table { places: [.., var], .. }) = self.existing else { return Ok(false) };
+        let Some(var) = self.existing.as_ref().map(Table::var) else { return Ok(false) };
         if is_zero(&mut self.file, var.start, VAR_HEADER)? {
             return Ok(false);
         }
@@ -179,7 +221,7 @@ impl Target {
     /// The record that opens a finished /var without the TPM it was made with
     /// (crates/recovery), if the node left one.
     pub fn recovery_record(&mut self) -> Result<Option<Vec<u8>>> {
-        let Some(Table { places: [.., var], .. }) = self.existing else { return Ok(None) };
+        let Some(var) = self.existing.as_ref().map(Table::var) else { return Ok(None) };
         if !self.has_var()? {
             return Ok(None);
         }
@@ -194,7 +236,7 @@ impl Target {
     /// install. Then the mark goes last: without it, but with something after it, the
     /// node and the installer would both refuse the partition.
     pub fn clear_var(&mut self) -> Result<()> {
-        let Some(Table { places: [esp, .., var], .. }) = self.existing else { return Ok(()) };
+        let Some((esp, var)) = self.existing.as_ref().map(|t| (t.esp(), t.var())) else { return Ok(()) };
         let mark = self.block.as_u64();
         for (start, size) in [(esp.start, mark), (var.start + mark, VAR_HEADER - mark), (var.start, mark)] {
             self.put(Place { start, size }, &mut io::repeat(0).take(size))?;
@@ -211,31 +253,36 @@ impl Target {
         if contents.tree.len() as u64 > VERITY || release.blocks * verity::BLOCK as u64 > ROOT {
             return Err("the release doesn't fit the partitions".into());
         }
-        let places = match self.existing {
-            Some(table) => table.places,
+        let places = match &self.existing {
+            Some(table) => table.places.clone(),
             None => {
                 let esp = if self.block == LogicalBlockSize::Lb4096 { ESP_4K } else { ESP };
-                let var = self.size.checked_sub(MIB + esp + ROOT + VERITY + MIB).map(|v| v / MIB * MIB);
+                let var = self.size.checked_sub(MIB + esp + 2 * (ROOT + VERITY) + MIB).map(|v| v / MIB * MIB);
                 let var = var.filter(|v| *v >= MIN_VAR).ok_or("the disk is too small")?;
                 let mut start = MIB;
-                [esp, ROOT, VERITY, var].map(|size| {
-                    let place = Place { start, size };
-                    start += size;
-                    place
-                })
+                [esp, ROOT, VERITY, ROOT, VERITY, var]
+                    .map(|size| {
+                        let place = Place { start, size };
+                        start += size;
+                        place
+                    })
+                    .to_vec()
             }
         };
-        let [esp, root, tree, var] = places;
+        let table = Table { places: places.clone(), ids: Vec::new() };
+        let (esp, (root, tree), var) = (table.esp(), table.slot_a(), table.var());
         let block = self.block.as_u64();
-        let boot = Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, &contents.notes)
-            .map_err(|e| format!("the EFI system partition: {e}"))?;
+        let two_slots = places.len() == PARTITIONS.len();
+        let boot =
+            Volume::new(esp.size, block as usize, esp.start / block, contents.kernel, &contents.notes, two_slots)
+                .map_err(|e| format!("the EFI system partition: {e}"))?;
         if self.existing.is_none() {
             // Only its ends were known to be empty.
             self.put(var, &mut io::repeat(0).take(VAR_HEADER))?;
         }
         self.put(esp, &mut io::repeat(0).take(block))?;
         self.file.sync_all()?;
-        let id = self.write_table(places, release)?;
+        let id = self.write_table(&places, release)?;
         self.file.sync_all()?;
         self.put(root, contents.root)?;
         self.put(tree, &mut { contents.tree })?;
@@ -249,8 +296,9 @@ impl Target {
     }
 
     /// Writes the partition table, and returns the ID of the EFI system
-    /// partition.
-    fn write_table(&self, places: [Place; 4], release: &Release) -> Result<uuid::Uuid> {
+    /// partition. Slot B, if there is one, gets IDs that no root's hash has, so
+    /// what it held can't be found: the slot is empty.
+    fn write_table(&self, places: &[Place], release: &Release) -> Result<uuid::Uuid> {
         let block = self.block.as_u64();
         let mut file = &self.file;
         let protective = u32::try_from(self.size / block - 1).unwrap_or(u32::MAX);
@@ -258,9 +306,11 @@ impl Target {
 
         // The root's partitions are found by the two halves of its hash.
         let half = |i: usize| -> Result<uuid::Uuid> { Ok(uuid::Uuid::from_slice(&release.root[i..i + 16])?) };
-        let ids = [uuid::Uuid::new_v4(), half(0)?, half(16)?, uuid::Uuid::new_v4()];
+        let mut ids = vec![uuid::Uuid::new_v4(), half(0)?, half(16)?];
+        ids.resize_with(places.len(), uuid::Uuid::new_v4);
+        let names = partitions(if places.len() == PARTITIONS.len() { 2 } else { 1 });
         let mut partitions = BTreeMap::new();
-        for (i, (place, (name, kind))) in places.into_iter().zip(PARTITIONS).enumerate() {
+        for (i, (place, (name, kind))) in places.iter().zip(names).enumerate() {
             partitions.insert(
                 i as u32 + 1,
                 Partition {
@@ -302,7 +352,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    const SIZE: u64 = 2048 * MIB + 12345 * 4096;
+    const SIZE: u64 = 3072 * MIB + 12345 * 4096;
 
     struct Image(PathBuf);
 
@@ -369,7 +419,7 @@ mod tests {
         for block in [512, 4096] {
             let image = Image::new(&format!("install-{block}"));
             let root = MIB + if block == 512 { ESP } else { ESP_4K };
-            let var = root + ROOT + VERITY;
+            let var = root + 2 * (ROOT + VERITY);
             // Left behind where the check for an empty disk doesn't look.
             image.write(var + 5000, b"old");
             assert_eq!(holds(&image.0, SIZE).unwrap(), Holds::Nothing);
@@ -377,6 +427,7 @@ mod tests {
             assert!(!t.has_var().unwrap());
             let esp = install(&mut t, 1, b"config");
             assert_eq!((esp.number, esp.first_block), (1, MIB / u64::from(block)));
+            assert_eq!(image.open(block).slots(), Some(2));
             assert_eq!(on_esp(&image, KERNEL), [1; 9000]);
             assert_eq!(on_esp(&image, "crucible/machine.json"), b"config");
             assert_eq!(image.read(root, 4096), [1; 4096]);
@@ -412,6 +463,69 @@ mod tests {
             image.write(var, b"LUKS");
             assert!(image.open(block).has_var().is_err());
         }
+    }
+
+    /// A disk made before slot B, as image/disk.sh made them: one slot, and
+    /// /var right after it.
+    fn one_slot(image: &Image) -> (u64, u64) {
+        let (root, var) = (MIB + ESP, MIB + ESP + ROOT + VERITY);
+        let f = OpenOptions::new().read(true).write(true).open(&image.0).unwrap();
+        gpt::mbr::ProtectiveMBR::with_lb_size(u32::try_from(SIZE / 512 - 1).unwrap()).overwrite_lba0(&mut &f).unwrap();
+        let mut disk = GptConfig::new()
+            .writable(true)
+            .logical_block_size(LogicalBlockSize::Lb512)
+            .create_from_device(&f, None)
+            .unwrap();
+        let mut table = BTreeMap::new();
+        let places = [(MIB, ESP), (root, ROOT), (root + ROOT, VERITY), (var, 300 * MIB)];
+        for (i, ((start, size), (name, kind))) in places.into_iter().zip(partitions(1)).enumerate() {
+            table.insert(
+                i as u32 + 1,
+                Partition {
+                    part_type_guid: Type { guid: kind.parse().unwrap(), os: OperatingSystem::None },
+                    part_guid: uuid::Uuid::new_v4(),
+                    first_lba: start / 512,
+                    last_lba: (start + size) / 512 - 1,
+                    flags: 0,
+                    name: name.into(),
+                },
+            );
+        }
+        disk.update_partitions(table).unwrap();
+        disk.write().unwrap();
+        (root, var)
+    }
+
+    #[test]
+    fn keeps_a_disk_with_one_slot() {
+        let image = Image::new("one-slot");
+        let (root, var) = one_slot(&image);
+        image.write(var, VAR_MARK);
+        image.write(var + VAR_HEADER, b"data");
+        assert_eq!(holds(&image.0, SIZE).unwrap(), Holds::Node);
+        let mut t = image.open(512);
+        assert_eq!(t.slots(), Some(1));
+        assert!(t.has_var().unwrap());
+        install(&mut t, 4, b"config");
+        let t = image.open(512);
+        assert_eq!(t.slots(), Some(1), "a reinstall doesn't add slot B, which would move /var");
+        assert_eq!(image.read(root, 4096), [4; 4096]);
+        assert_eq!(image.read(var, VAR_MARK.len()), VAR_MARK);
+        assert_eq!(image.read(var + VAR_HEADER, 4), b"data");
+    }
+
+    #[test]
+    fn slot_b_is_empty_after_a_reinstall() {
+        let image = Image::new("slot-b");
+        install(&mut image.open(512), 5, b"");
+        let ids = |image: &Image| image.open(512).existing.unwrap().ids;
+        let first = ids(&image);
+        assert_eq!(first[1].as_bytes(), &[5; 16]);
+        assert_ne!(first[3].as_bytes(), &[5; 16], "slot B holds nothing");
+        install(&mut image.open(512), 6, b"");
+        let second = ids(&image);
+        assert_eq!(second[1].as_bytes(), &[6; 16]);
+        assert_ne!(second[3], first[3], "slot B gets new IDs, so what it held is gone");
     }
 
     #[test]

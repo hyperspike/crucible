@@ -13,6 +13,7 @@ crucible-attest = { path = "crates/attest" }
 crucible-boot-key = { path = "crates/boot-key" }
 crucible-efi = { path = "crates/efi" }
 crucible-dm = { path = "crates/dm" }
+crucible-image = { path = "crates/image" }
 crucible-recovery = { path = "crates/recovery" }
 crucible-tpm = { path = "crates/tpm" }
 crucible-trust = { path = "crates/trust" }

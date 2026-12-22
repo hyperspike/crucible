@@ -90,6 +90,40 @@ fn same_id(a: &Value, b: &Value) -> bool {
     text(a) == text(b)
 }
 
+/// Whether this node's own member takes connections. One that doesn't is out
+/// of etcd's majority already, as on a node whose kubelet doesn't start, so
+/// taking the node down costs etcd nothing.
+pub fn serving() -> bool {
+    std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 2379).into(), ALIVE).is_ok()
+}
+
+/// Whether a control-plane node may be taken down for an upgrade: every member
+/// answers, none reports an error, and none is a learner, which doesn't count
+/// towards a majority. The node going down is one of them, so with one that's
+/// already unwell etcd would lose its majority.
+pub fn healthy() -> Result<()> {
+    let etcd = client(Duration::from_secs(15))?;
+    let members = members(&etcd)?;
+    if members.is_empty() {
+        return Err("etcd lists no members".into());
+    }
+    let alive = client(ALIVE)?;
+    for member in &members {
+        let name = if member.name.is_empty() { "one that hasn't started" } else { &member.name };
+        if member.learner {
+            return Err(format!("etcd member {name} is a learner").into());
+        }
+        let url = member.client_urls.first().ok_or_else(|| format!("etcd member {name} has no client URL"))?;
+        let mut status = post(&alive, &format!("{}/v3/maintenance/status", url.trim_end_matches('/')), &json!({}))
+            .map_err(|e| format!("etcd member {name} doesn't answer: {e}"))?;
+        let status: Value = serde_json::from_slice(&status.body_mut().with_config().limit(1 << 20).read_to_vec()?)?;
+        if let Some(errors) = status.get("errors").and_then(Value::as_array).filter(|e| !e.is_empty()) {
+            return Err(format!("etcd member {name} has errors: {errors:?}").into());
+        }
+    }
+    Ok(())
+}
+
 /// Removes the member that kubeadm named after a node, unless it still answers.
 /// Returns whether it was there. Never this node's own.
 pub fn remove_member(name: &str, own: &str) -> Result<bool> {

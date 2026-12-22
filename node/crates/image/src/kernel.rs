@@ -1,7 +1,7 @@
 //! What a signature of a kernel covers: its Authenticode digest. Signing
 //! doesn't change it, so the build can put the digest of the unsigned kernel
-//! in the installer, and the signing key never has to be where things are
-//! built.
+//! in the installer and in release.json, and the signing key never has to be
+//! where things are built.
 
 use sha2::{Digest, Sha256};
 
@@ -11,13 +11,13 @@ use crate::Result;
 /// itself is good is for the firmware to say, when it boots it.
 pub fn check(kernel: &[u8], expected: &[u8; 32]) -> Result<()> {
     if digest(kernel).ok_or("the node's kernel isn't a signed EFI program")? != *expected {
-        return Err("the node's kernel isn't the one this installer was made for".into());
+        return Err("the node's kernel isn't the one expected".into());
     }
     Ok(())
 }
 
 /// Whether a signed kernel is still what was signed. It can be of another
-/// release than this installer's, so its signature says what it should be: the
+/// release than the one expected, so its signature says what it should be: the
 /// digest is in there as it is. This finds damage, not an attacker.
 pub fn is_whole(kernel: &[u8]) -> bool {
     let Some(digest) = digest(kernel) else { return false };
@@ -33,7 +33,7 @@ fn signatures_at(file: &[u8]) -> Option<usize> {
 
 /// The digest of a signed PE32+ file: all of it but its checksum, the entry
 /// that says where its signatures are, and the signatures.
-fn digest(file: &[u8]) -> Option<[u8; 32]> {
+pub fn digest(file: &[u8]) -> Option<[u8; 32]> {
     let word = |at: usize| Some(u32::from_le_bytes(file.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize);
     let pe = word(0x3c)?;
     if file.get(..2)? != b"MZ" || file.get(pe..pe.checked_add(4)?)? != b"PE\0\0" {

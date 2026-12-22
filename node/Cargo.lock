@@ -289,7 +289,9 @@ dependencies = [
  "crucible-attest",
  "crucible-boot-key",
  "crucible-config",
+ "crucible-dm",
  "crucible-efi",
+ "crucible-image",
  "crucible-init-api",
  "crucible-net",
  "crucible-recovery",
@@ -302,6 +304,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "ureq",
+ "uuid",
  "x509-cert",
 ]
 
@@ -354,6 +357,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crucible-image"
+version = "0.1.0"
+dependencies = [
+ "gpt",
+ "sha2 0.10.9",
+ "uuid",
+]
+
+[[package]]
 name = "crucible-init"
 version = "0.1.0"
 dependencies = [
@@ -376,6 +388,7 @@ dependencies = [
  "crucible-boot-key",
  "crucible-config",
  "crucible-efi",
+ "crucible-image",
  "crucible-net",
  "crucible-recovery",
  "crucible-tpm",
@@ -385,7 +398,6 @@ dependencies = [
  "libc",
  "nix 0.32.0",
  "serde_json",
- "sha2 0.10.9",
  "ureq",
  "uuid",
 ]

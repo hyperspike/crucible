@@ -11,7 +11,8 @@ use nix::mount::{MsFlags, mount, umount};
 
 use crate::disk::{self, Disk, Holds};
 use crate::layout::{Esp, KERNEL, Target};
-use crate::{Result, kernel, log};
+use crate::{Result, log};
+use crucible_image::kernel;
 
 /// How long disks have to appear. Storage controllers and their disks are
 /// probed while this already runs.

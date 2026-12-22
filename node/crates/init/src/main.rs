@@ -15,6 +15,7 @@ mod cmdline;
 mod control;
 mod failed_boots;
 mod install;
+mod kexec;
 mod log;
 mod ring;
 mod service;

@@ -44,8 +44,19 @@ pub fn create(name: &str, sectors: u64, kind: &str, params: &str, access: Access
     Ok(PathBuf::from(format!("/dev/dm-{minor}")))
 }
 
+/// Removes a device that nothing has open.
+pub fn remove(name: &str) -> Result<(), Error> {
+    let dm = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/mapper/control")
+        .map_err(|e| Error(format!("open /dev/mapper/control: {e}")))?;
+    Buf::new(name, 0)?.ioctl(&dm, DEV_REMOVE)
+}
+
 // From linux/dm-ioctl.h.
 const DEV_CREATE: u32 = 3;
+const DEV_REMOVE: u32 = 4;
 const DEV_SUSPEND: u32 = 6;
 const TABLE_LOAD: u32 = 9;
 const READONLY_FLAG: u32 = 1;

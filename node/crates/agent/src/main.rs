@@ -16,6 +16,7 @@ mod kubeadm;
 mod orders;
 mod recovery;
 mod restore;
+mod upgrade;
 
 use std::fs;
 use std::io::ErrorKind;
@@ -113,7 +114,8 @@ fn main() {
                 recovery_key: machine.recovery_key.clone(),
                 servers: machine.backup_servers.iter().map(|s| (s.url.clone(), s.key.clone())).collect(),
             };
-            orders::start(&machine.hostname, machine.wipe, control_plane, mac.clone(), backup)
+            let upgrades = upgrade::Setup { url: machine.secrets.as_ref().map(|s| s.url.clone()), control_plane };
+            orders::start(&machine.hostname, machine.wipe, control_plane, mac.clone(), backup, upgrades)
         });
     }
     watch();

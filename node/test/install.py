@@ -28,8 +28,9 @@ from boot import tamper
 from vm import PANIC, VM, Site, certify_tpm, firmware_variables, machine_id
 
 MIB = 1 << 20
-# Where /var starts, after the other partitions (crates/installer/src/layout.rs).
-VAR = (1 + 256 + 1024 + 16) * MIB
+# Where /var starts, after the other partitions and both slots
+# (crates/installer/src/layout.rs).
+VAR = (1 + 256 + 2 * (1024 + 16)) * MIB
 MAC = "52:54:00:09:00:01"
 SITE, BOOT, NODE = "10.9.0.1", "10.9.0.2", "10.9.0.50"
 INSTALLED = r"crucible-installer: installed"
@@ -92,7 +93,8 @@ class Machine:
     def __init__(self, work, keys):
         self.work, self.variables = work, work / "vars"
         self.disk, self.data = work / "disk", work / "data"
-        for disk, size in ((self.disk, 2048), (self.data, 3072)):
+        # Both slots and the smallest /var need 2.6 GiB.
+        for disk, size in ((self.disk, 3072), (self.data, 4096)):
             with open(disk, "wb") as f:
                 f.truncate(size * MIB)
         with open(self.data, "r+b") as f:
@@ -103,7 +105,7 @@ class Machine:
     def replace_disk(self):
         self.disk.unlink()
         with open(self.disk, "wb") as f:
-            f.truncate(2048 * MIB)
+            f.truncate(3072 * MIB)
 
     def boot(self, network):
         # The network before the disk. With a boot order from QEMU, the firmware
@@ -183,8 +185,9 @@ def starts(hostname, *says, never=None):
         for line in says:
             assert line in vm.output(), f"it never said {line!r}"
         assert never is None or never not in vm.output(), f"it said {never!r}"
-        # From the installer's boot entry, not the firmware's fallback path.
-        assert re.search(r'BdsDxe: starting Boot\w+ "crucible"', vm.output()), "not from the crucible boot entry"
+        # From a slot's boot entry, which the installer makes, not the
+        # firmware's fallback path.
+        assert re.search(r'BdsDxe: starting Boot\w+ "crucible-[ab]"', vm.output()), "not from a slot's boot entry"
         vm.ctrl_alt_delete()
         vm.wait_down()
     return check

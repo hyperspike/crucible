@@ -14,8 +14,49 @@ pub const VARIABLES: &str = "/sys/firmware/efi/efivars";
 pub const GLOBAL: &str = "8be4df61-93ca-11d2-aa0d-00e098032b8c";
 /// Whose crucible's are.
 pub const CRUCIBLE: &str = "5f0e7c52-3b1d-4d5e-9a57-0c9e2f6b41d3";
-/// The entry that starts the node on the disk. The firmware's menu shows it.
+/// The entry that starts the node on the disk, from the committed kernel at
+/// the removable-media path (KERNEL). The firmware's menu shows it.
 pub const NODE: &str = "crucible";
+/// Where the firmware looks when no boot entry says otherwise, so a machine
+/// that lost its boot entries still starts. It holds the committed kernel.
+pub const KERNEL: &str = "EFI/BOOT/BOOTX64.EFI";
+
+/// One of the two slots of a disk: a root, its hash tree, and a kernel on the
+/// EFI system partition (docs/self-managed.md, "Booting without a bootloader").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    A,
+    B,
+}
+
+impl Slot {
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::A => "a",
+            Self::B => "b",
+        }
+    }
+
+    /// Its boot entry's name.
+    pub fn entry(self) -> &'static str {
+        match self {
+            Self::A => "crucible-a",
+            Self::B => "crucible-b",
+        }
+    }
+
+    /// Its kernel's path on the EFI system partition.
+    pub fn kernel(self) -> String {
+        format!("EFI/crucible/{}.efi", self.letter())
+    }
+}
 /// The entry that starts the installer from the network.
 pub const INSTALLER: &str = "crucible installer";
 
@@ -50,6 +91,13 @@ impl Entry {
         self.option.get(start..start + usize::from(length))
     }
 
+    /// The first node of its path, if that's a partition of a disk.
+    pub fn partition(&self) -> Option<&[u8]> {
+        let path = self.path()?;
+        let length = usize::from(u16::from_le_bytes(path.get(2..4)?.try_into().ok()?));
+        (path.get(..2) == Some(&[4, 1]) && length >= 4).then(|| path.get(..length)).flatten()
+    }
+
     /// Whether it starts something from the network: its path has a network
     /// card's address in it.
     pub fn is_network(&self) -> bool {
@@ -70,6 +118,32 @@ impl Entry {
 /// An EFI_LOAD_OPTION for a program at a device path.
 pub fn option(name: &str, path: &[u8]) -> Result<Vec<u8>> {
     Ok([&1u32.to_le_bytes()[..], &u16::try_from(path.len())?.to_le_bytes(), &utf16(name), path].concat())
+}
+
+/// A device path's node for a GPT partition.
+pub fn partition(number: u32, first_block: u64, blocks: u64, id: &[u8; 16]) -> Vec<u8> {
+    let data = [
+        &number.to_le_bytes()[..],
+        &first_block.to_le_bytes(),
+        &blocks.to_le_bytes(),
+        id,
+        // A GPT partition, and its ID is a GUID.
+        &[2, 2],
+    ]
+    .concat();
+    node(4, 1, &data)
+}
+
+/// A device path for a file on a partition, as `partition` or
+/// `Entry::partition` gives it: the partition, the file's path, the end.
+pub fn file_path(partition: &[u8], file: &str) -> Vec<u8> {
+    let file = utf16(&format!("\\{}", file.replace('/', "\\")));
+    [partition, &node(4, 4, &file), &node(0x7f, 0xff, &[])].concat()
+}
+
+fn node(kind: u8, subkind: u8, data: &[u8]) -> Vec<u8> {
+    let length = (data.len() as u16 + 4).to_le_bytes();
+    [&[kind, subkind, length[0], length[1]], data].concat()
 }
 
 pub fn utf16(s: &str) -> Vec<u8> {
@@ -93,6 +167,26 @@ pub fn entry_name(number: u16) -> String {
     format!("Boot{number:04X}")
 }
 
+/// The entries the firmware tries, in order.
+pub fn boot_order() -> Result<Vec<u16>> {
+    Ok(read("BootOrder", GLOBAL)?.unwrap_or_default().as_chunks().0.iter().copied().map(u16::from_le_bytes).collect())
+}
+
+pub fn set_boot_order(order: &[u16]) -> Result<()> {
+    write("BootOrder", GLOBAL, &order.iter().flat_map(|n| n.to_le_bytes()).collect::<Vec<_>>())
+}
+
+/// The entry the firmware started this boot with. A kexec doesn't change it.
+pub fn boot_current() -> Result<Option<u16>> {
+    Ok(read("BootCurrent", GLOBAL)?.and_then(|n| Some(u16::from_le_bytes(n.try_into().ok()?))))
+}
+
+/// The number of the entry with this name, or one that's free and not taken.
+pub fn number(known: &[Entry], name: &str, taken: &[u16]) -> u16 {
+    let free = |n: &u16| !taken.contains(n) && known.iter().all(|e| e.number != *n);
+    known.iter().find(|e| e.is_named(name)).map_or_else(|| (0..u16::MAX).find(free).unwrap_or(0), |e| e.number)
+}
+
 /// Has the firmware start this entry the next time, and only then.
 pub fn boot_next(number: u16) -> Result<()> {
     write("BootNext", GLOBAL, &number.to_le_bytes())
@@ -111,19 +205,33 @@ pub fn read(name: &str, vendor: &str) -> Result<Option<Vec<u8>>> {
     }
 }
 
+/// Deletes a variable, if it's there.
+pub fn remove(name: &str, vendor: &str) -> Result<()> {
+    let path = path(name, vendor);
+    match File::open(&path) {
+        Ok(f) => mutable(&f, name)?,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("{name}: {e}").into()),
+    }
+    fs::remove_file(&path).map_err(|e| format!("remove {name}: {e}").into())
+}
+
+/// The kernel makes most variables immutable, against rm -rf.
+fn mutable(f: &File, name: &str) -> Result<()> {
+    let mut flags = 0;
+    // SAFETY: f is open, and flags outlives both calls.
+    unsafe {
+        get_flags(f.as_raw_fd(), &mut flags).map_err(|e| format!("{name}: {e}"))?;
+        flags &= !IMMUTABLE;
+        set_flags(f.as_raw_fd(), &flags).map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(())
+}
+
 pub fn write(name: &str, vendor: &str, value: &[u8]) -> Result<()> {
     let path = path(name, vendor);
-    // The kernel makes most variables immutable, against rm -rf.
     match File::open(&path) {
-        Ok(f) => {
-            let mut flags = 0;
-            // SAFETY: f is open, and flags outlives both calls.
-            unsafe {
-                get_flags(f.as_raw_fd(), &mut flags)?;
-                flags &= !IMMUTABLE;
-                set_flags(f.as_raw_fd(), &flags)?;
-            }
-        }
+        Ok(f) => mutable(&f, name)?,
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(format!("{name}: {e}").into()),
     }
@@ -152,6 +260,35 @@ mod tests {
         assert!(installer.is_named(INSTALLER) && !installer.is_named(NODE));
         assert_eq!((node.path(), installer.path()), (Some(DISK), Some(NETWORK)));
         assert!(!node.is_network() && installer.is_network());
+    }
+
+    #[test]
+    fn a_file_on_a_partition() {
+        let hd = partition(1, 2048, 524_288, &[0xab; 16]);
+        let path = file_path(&hd, &Slot::B.kernel());
+        // Walking the nodes by their lengths ends exactly at the end.
+        let (mut at, mut kinds) = (0, Vec::new());
+        while at < path.len() {
+            kinds.push((path[at], path[at + 1], u16::from_le_bytes([path[at + 2], path[at + 3]])));
+            at += usize::from(kinds.last().unwrap().2);
+        }
+        assert_eq!(at, path.len());
+        assert_eq!(kinds, [(4, 1, 42), (4, 4, 4 + 2 * 20), (0x7f, 0xff, 4)]);
+        let entry = Entry::new(3, option(Slot::B.entry(), &path).unwrap());
+        assert_eq!(entry.partition(), Some(&hd[..]));
+        assert_eq!(file_path(entry.partition().unwrap(), KERNEL), file_path(&hd, KERNEL));
+        assert!(Entry::new(0, option(NODE, DISK).unwrap()).partition().is_some());
+        assert!(Entry::new(0, option(INSTALLER, NETWORK).unwrap()).partition().is_none());
+    }
+
+    #[test]
+    fn entries_are_reused() {
+        let other = |n| Entry::new(n, option("UEFI HTTPv4", b"").unwrap());
+        assert_eq!(number(&[other(0), other(1)], NODE, &[]), 2);
+        assert_eq!(number(&[other(0), other(1)], INSTALLER, &[2]), 3);
+        let ours = Entry::new(7, option(NODE, DISK).unwrap());
+        assert_eq!(number(&[other(0), ours], NODE, &[]), 7);
+        assert_eq!(number(&[], NODE, &[]), 0);
     }
 
     #[test]

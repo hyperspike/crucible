@@ -11,7 +11,9 @@ base64 = "0.23"
 crucible-attest.workspace = true
 crucible-boot-key.workspace = true
 crucible-config.workspace = true
+crucible-dm.workspace = true
 crucible-efi.workspace = true
+crucible-image.workspace = true
 crucible-init-api.workspace = true
 crucible-net.workspace = true
 crucible-recovery.workspace = true
@@ -24,6 +26,7 @@ nix = { version = "0.32", features = ["fs", "hostname", "mount", "net", "socket"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
 sha2 = "0.11"
 ureq = { version = "3.6.0", default-features = false, features = ["rustls"] }
+uuid = { version = "1", features = ["v4"] }
 x509-cert = { version = "0.3.1", features = ["builder"] }
 
 [lints]

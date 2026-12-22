@@ -136,7 +136,8 @@ RUN set -eu; \
     install -m 0755 kubelet kubeadm etcdutl cri-o/bin/crio cri-o/bin/crun cri-o/bin/conmonrs cri-o/bin/pinns /out/usr/bin/; \
     cd cri-o/cni-plugins; \
     install -m 0755 bandwidth bridge host-device host-local ipvlan loopback macvlan sbr static tuning vlan \
-        /out/usr/lib/cni/
+        /out/usr/lib/cni/; \
+    echo "$KUBERNETES_VERSION" > /kubernetes-version
 
 # The root: read-only, with a dm-verity hash tree beside it.
 FROM --platform=$BUILDPLATFORM ${ALPINE} AS root
@@ -220,7 +221,25 @@ RUN set -eu; \
     make -s olddefconfig; \
     grep -qF "crucible.install=$install" .config; \
     make -s -j"$(nproc)" bzImage; \
-    install -D arch/x86/boot/bzImage /installer/installer.efi
+    install -D arch/x86/boot/bzImage /installer/installer.efi; \
+    mkdir -p /release; echo "$install" > /release/install
+
+# release.json: what the operator is given to roll this release out
+# (docs/self-managed.md, "What a release is"). The same values as the
+# installer's crucible.install=, so a person copies them rather than types
+# them. A stage of its own, so a new version string rebuilds nothing else.
+FROM --platform=$BUILDPLATFORM ${ALPINE} AS release
+ARG RELEASE_VERSION=dev
+COPY --from=installer-kernel /release/install /build/install
+COPY --from=kubernetes /kubernetes-version /build/kubernetes-version
+RUN set -eu; \
+    case "$RELEASE_VERSION" in *[!A-Za-z0-9._+-]*|"") echo "bad RELEASE_VERSION"; exit 1;; esac; \
+    IFS=: read -r blocks root kernel < /build/install; \
+    kubernetes=$(cat /build/kubernetes-version); \
+    for v in "$root" "$kernel"; do test ${#v} = 64; done; \
+    mkdir /out; \
+    printf '{"version":"%s","kubernetes":"%s","blocks":%d,"root":"%s","kernel":"%s"}\n' \
+        "$RELEASE_VERSION" "$kubernetes" "$blocks" "$root" "$kernel" > /out/release.json
 
 # A node's kernel with another PID 1, for test/kexec.py. It isn't part of the
 # image.
@@ -241,6 +260,7 @@ FROM scratch AS image
 COPY --from=root /out/ /
 COPY --from=kernel /out/ /
 COPY --from=installer-kernel /installer/ /
+COPY --from=release /out/ /
 
 # What takes long and rarely changes, for `make node-cache`.
 FROM scratch AS slow
