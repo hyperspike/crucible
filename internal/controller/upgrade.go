@@ -437,7 +437,8 @@ func kubeadmAction(s nodeState, kubernetes string, nodes []nodeState) string {
 // follow says how an order stands: "done", "draining" before it's ordered,
 // "" while it's under way, or why it failed.
 func follow(o v1alpha1.NodeUpgradeOrder, s nodeState, rel *v1alpha1.NodeRelease, now time.Time) string {
-	if s.on && s.ready() && kubelet(s.node) == rel.Kubernetes && o.ID != "" {
+	kubeadmDue := awaitsKubeadm(o, s)
+	if s.on && s.ready() && kubelet(s.node) == rel.Kubernetes && o.ID != "" && !kubeadmDue {
 		return outcomeDone
 	}
 	if o.ID != "" {
@@ -456,6 +457,8 @@ func follow(o v1alpha1.NodeUpgradeOrder, s nodeState, rel *v1alpha1.NodeRelease,
 			return "it didn't come back on the release by its deadline, and runs " + s.report.Kernel
 		case !s.ready():
 			return "it isn't Ready on the release by its deadline"
+		case kubeadmDue && kubelet(s.node) == rel.Kubernetes:
+			return "it didn't say by its deadline that kubeadm upgraded it, after it was reinstalled"
 		default:
 			return fmt.Sprintf("its kubelet is %s, not %s, by its deadline", kubelet(s.node), rel.Kubernetes)
 		}
@@ -471,14 +474,14 @@ func follow(o v1alpha1.NodeUpgradeOrder, s nodeState, rel *v1alpha1.NodeRelease,
 // registry holds the rollout up, not a cordoned node. It says why to wait, or
 // "" once the node has answered or the order has run out: kubeadm pulls what's
 // missing itself, after the drain. Workers' kubeadm runs no control plane,
-// and a node that's reinstalled runs no kubeadm, so neither is asked. Nor is
-// one that isn't Ready, as one a bad release left: it runs no pods that
+// so they aren't asked. A node that's reinstalled is: it keeps its /var, and
+// so the images, for the kubeadm it runs once it's back. Nor is one that
+// isn't Ready, as one a bad release left: it runs no pods that
 // cordoning it would stop, and its agent may never answer.
 func (r *UpgradeReconciler) pullFirst(ctx context.Context, c *v1alpha1.Cluster, s nodeState,
 	now time.Time) (string, error) {
 	rel, up := c.Spec.SelfManaged.Release, c.Spec.SelfManaged.Upgrade
-	if !s.controlPlane() || !s.ready() || kubelet(s.node) == rel.Kubernetes ||
-		method(up, s) == v1alpha1.UpgradeReinstall {
+	if !s.controlPlane() || !s.ready() || kubelet(s.node) == rel.Kubernetes {
 		return "", nil
 	}
 	// One order a rollout: the same version again, later, is pulled again.
@@ -521,6 +524,24 @@ func (r *UpgradeReconciler) pullFirst(ctx context.Context, c *v1alpha1.Cluster, 
 		return "", nil
 	}
 	return why, nil
+}
+
+// awaitsKubeadm says whether a node reinstalled with a new Kubernetes version
+// has yet to say that it ran kubeadm. Its kubelet is the new one as soon as
+// it's back, but its static pods aren't until kubeadm has run.
+func awaitsKubeadm(o v1alpha1.NodeUpgradeOrder, s nodeState) bool {
+	if o.Method != v1alpha1.UpgradeReinstall || o.ID == "" {
+		return false
+	}
+	var order v1alpha1.UpgradeOrder
+	if json.Unmarshal([]byte(s.node.Annotations[v1alpha1.AnnotationUpgrade]), &order) != nil ||
+		order.ID != o.ID || order.Kubeadm == "" {
+		return false
+	}
+	var answer v1alpha1.UpgradeReport
+	answered := json.Unmarshal([]byte(s.node.Annotations[v1alpha1.AnnotationUpgraded]), &answer) == nil &&
+		answer.ID == o.ID && answer.Error == ""
+	return !answered
 }
 
 // backedUpSince says whether a snapshot newer than t reached every target.
@@ -629,17 +650,18 @@ func (r *UpgradeReconciler) order(ctx context.Context, c *v1alpha1.Cluster, s no
 		n.Annotations[v1alpha1.AnnotationReboot] = n.Annotations[v1alpha1.AnnotationBoot]
 		n.Annotations[v1alpha1.AnnotationRebootBefore] = fmt.Sprint(before.Unix())
 		n.Annotations[v1alpha1.AnnotationRebootTo] = v1alpha1.RebootToInstaller
-	} else {
-		raw, err := json.Marshal(v1alpha1.UpgradeOrder{
-			ID: id, Before: before.Unix(), Method: m, Kubeadm: kubeadmAction(s, rel.Kubernetes, nodes),
-			Kubernetes: rel.Kubernetes,
-			Release:    v1alpha1.UpgradeRelease{Blocks: rel.Blocks, Root: rel.Root, Kernel: rel.Kernel},
-		})
-		if err != nil {
-			return "", err
-		}
-		n.Annotations[v1alpha1.AnnotationUpgrade] = string(raw)
 	}
+	// A node that's reinstalled gets it too: once it's back on the release,
+	// its agent runs the new root's kubeadm, which nothing else does.
+	raw, err := json.Marshal(v1alpha1.UpgradeOrder{
+		ID: id, Before: before.Unix(), Method: m, Kubeadm: kubeadmAction(s, rel.Kubernetes, nodes),
+		Kubernetes: rel.Kubernetes,
+		Release:    v1alpha1.UpgradeRelease{Blocks: rel.Blocks, Root: rel.Root, Kernel: rel.Kernel},
+	})
+	if err != nil {
+		return "", err
+	}
+	n.Annotations[v1alpha1.AnnotationUpgrade] = string(raw)
 	if err := r.Client.Patch(ctx, n, patch); err != nil {
 		return "", fmt.Errorf("order %s to take the release: %w", n.Name, err)
 	}

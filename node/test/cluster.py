@@ -56,9 +56,10 @@ NETWORK = "10.10.0"
 MINUTES = 60 * (10 if KVM else 40)
 NODES = {"cp1": f"{NETWORK}.11", "cp2": f"{NETWORK}.12", "cp3": f"{NETWORK}.13", "worker1": f"{NETWORK}.21"}
 CONTROL_PLANES = [name for name in NODES if name.startswith("cp")]
-# For upgrades, the node installed as nodes were before slot B: it's
-# reinstalled with each release.
-ONE_SLOT = "worker1"
+# For upgrades, the nodes installed as nodes were before slot B: they're
+# reinstalled with each release. A control-plane node's kubeadm then runs from
+# the new root once it's back.
+ONE_SLOT = ("cp3", "worker1")
 # The proxy in each node's agent.
 API = "127.0.0.1:7443"
 MAC = {name: f"52:54:00:10:10:{i:02x}" for i, name in enumerate(NODES, 1)}
@@ -1360,7 +1361,7 @@ def upgrades(program, cluster, checks, nodes, step):
         for name in names:
             said, node = report(name)
             assert (said["kernel"], said["root"]) == (release["kernel"], release["root"]), f"{name} runs {said}"
-            slots = 1 if name == ONE_SLOT else 2
+            slots = 1 if name in ONE_SLOT else 2
             want = "a" if slots == 1 else slot
             assert want is None or said["slot"] == want, f"{name} runs from slot {said['slot']}"
             assert said["slots"] == slots and said["efi"], f"{name} has the wrong slots: {said}"
@@ -1407,15 +1408,17 @@ def upgrades(program, cluster, checks, nodes, step):
 
     eventually("every node says it runs the first release from slot A",
                lambda: on(releases["from"], slot="a"), nodes)
-    one_slot = by_name[ONE_SLOT]
+    one_slot = [by_name[name] for name in ONE_SLOT]
 
     def succeeds(pod):
         phase = cluster.get(f"/api/v1/namespaces/default/pods/{pod}")["status"]["phase"]
         assert phase == "Succeeded", f"the pod {pod} is {phase}"
-    on_host(cluster, "upgrade-mark", ONE_SLOT, "mkdir -p /host/var/local && echo kept >/host/var/local/upgrade")
-    eventually(f"{ONE_SLOT} has something on its /var", lambda: succeeds("upgrade-mark"), nodes)
-    cluster.kubectl("delete", "pod", "-n", "default", "upgrade-mark")
-    one_slot.reinstalls = True
+    for n in one_slot:
+        on_host(cluster, f"upgrade-mark-{n.name}", n.name,
+                "mkdir -p /host/var/local && echo kept >/host/var/local/upgrade")
+        eventually(f"{n.name} has something on its /var", lambda n=n: succeeds(f"upgrade-mark-{n.name}"), nodes)
+        cluster.kubectl("delete", "pod", "-n", "default", f"upgrade-mark-{n.name}")
+        n.reinstalls = True
     operator = Operator(program, cluster, "Off")
     try:
         roll(releases["from"], "25m")
@@ -1437,16 +1440,25 @@ def upgrades(program, cluster, checks, nodes, step):
         eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
         eventually("nodes are Ready", checks.nodes, nodes)
         eventually("kube-system is ready", checks.system, nodes)
-        said = "".join(n.vm.output() for n in nodes if n is not one_slot)
+        said = "".join(n.vm.output() for n in nodes if n not in one_slot)
         for line in ("kubeadm from slot b is done", "kexec into slot b"):
-            assert said.count(line) >= len(NODES) - 1, f"not every node with two slots said {line!r}"
+            assert said.count(line) >= len(NODES) - len(ONE_SLOT), f"not every node with two slots said {line!r}"
         step("every node with two slots took the new release in slot B with kexec, one at a time, the "
              "control-plane nodes with its images pulled before they were cordoned, and the cluster took writes")
-        assert ", keeping its /var" in one_slot.installer, f"{ONE_SLOT} wasn't reinstalled over its node"
-        on_host(cluster, "upgrade-kept", ONE_SLOT, "grep -x kept /host/var/local/upgrade")
-        eventually(f"{ONE_SLOT} still has it", lambda: succeeds("upgrade-kept"), nodes)
-        cluster.kubectl("delete", "pod", "-n", "default", "upgrade-kept")
-        step(f"{ONE_SLOT}, with one slot, was reinstalled with the new release, and kept its /var")
+        for n in one_slot:
+            assert ", keeping its /var" in n.installer, f"{n.name} wasn't reinstalled over its node"
+            assert "kubeadm upgraded the reinstalled node" in n.vm.output(), f"{n.name} didn't run kubeadm"
+            on_host(cluster, f"upgrade-kept-{n.name}", n.name, "grep -x kept /host/var/local/upgrade")
+            eventually(f"{n.name} still has it", lambda n=n: succeeds(f"upgrade-kept-{n.name}"), nodes)
+            cluster.kubectl("delete", "pod", "-n", "default", f"upgrade-kept-{n.name}")
+        # kubeadm, not the installer, moves the control plane's static pods.
+        for name in (n for n in ONE_SLOT if n in CONTROL_PLANES):
+            for component in ("kube-apiserver", "kube-controller-manager", "kube-scheduler"):
+                pod = cluster.get(f"/api/v1/namespaces/kube-system/pods/{component}-{name}")
+                image = pod["spec"]["containers"][0]["image"]
+                assert image.endswith(f":{KUBERNETES}"), f"{component}-{name} runs {image}"
+        step(f"{' and '.join(ONE_SLOT)}, with one slot, were reinstalled with the new release, kept their /var, "
+             "and ran its kubeadm once they were back")
 
         # The first node, by name, is the one it reaches. Its kubelet keeps
         # exiting, as it should, and its API server with it: the test and the
@@ -1718,7 +1730,9 @@ def main():
             cluster.backups = Backups(cluster, image)
         cp1, *others = nodes = [Node(cluster, keys, i, name) for i, name in enumerate(NODES, 1)]
         if "upgrades" in parts:
-            next(n for n in nodes if n.name == ONE_SLOT).one_slot()
+            for n in nodes:
+                if n.name in ONE_SLOT:
+                    n.one_slot()
         makers = Path(tmp) / "makers"
         certify_tpm(others[0].work / "tpm", makers)  # the rest have no certificate
         # A site's first machine has no cluster to be recorded in.

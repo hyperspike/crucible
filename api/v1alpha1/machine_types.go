@@ -178,8 +178,9 @@ const (
 	// AnnotationRelease is what the node's agent says it runs: a
 	// ReleaseReport, as JSON.
 	AnnotationRelease = "crucible.hyperspike.io/release"
-	// AnnotationUpgrade orders a node with two slots to take a release: an
-	// UpgradeOrder, as JSON.
+	// AnnotationUpgrade orders a node to take a release: an UpgradeOrder, as
+	// JSON. A node that's reinstalled gets one too, for what kubeadm is to do
+	// once it's back.
 	AnnotationUpgrade = "crucible.hyperspike.io/upgrade"
 	// AnnotationUpgraded is the node's answer: an UpgradeReport, as JSON.
 	AnnotationUpgraded = "crucible.hyperspike.io/upgraded"
@@ -244,7 +245,9 @@ type UpgradeOrder struct {
 	ID string `json:"id"`
 	// Before is when it runs out, in Unix time.
 	Before int64 `json:"before"`
-	// Method is Kexec or Reboot.
+	// Method is Kexec, Reboot or Reinstall. With Reinstall the operator
+	// reboots the node into the installer, and the agent only runs kubeadm,
+	// from the new root, once the node is back on the release.
 	Method UpgradeMethod `json:"method"`
 	// Kubeadm is "apply" on the first control-plane node to take a new
 	// Kubernetes version, "node" on every other, or "".

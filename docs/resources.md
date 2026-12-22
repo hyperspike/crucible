@@ -283,7 +283,9 @@ or reboots with `method: Reboot`. A node installed with one slot, or
 without them, or every node with `method: Reinstall`, is reinstalled: the
 operator sets its `Machine`'s `spec.release`, which makes the boot server
 give that machine the release's installer, and reboots it into the
-installer as repair does. `spec.release` stays set, so a node repaired
+installer as repair does. Once a reinstalled node is back, its agent runs
+the new release's `kubeadm upgrade`, which the installer doesn't, and the
+node counts as upgraded only when the agent says that's done. `spec.release` stays set, so a node repaired
 later is reinstalled with the release it's meant to have. A node counts as
 upgraded once it reports the release's kernel and root, is Ready, and its
 kubelet is the release's version; then it's uncordoned.
