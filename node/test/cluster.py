@@ -1517,7 +1517,13 @@ def upgrades(program, cluster, checks, nodes, step):
              "by itself after the firmware tried the new slot once more")
 
         roll(releases["next"], "25m")
-        eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
+
+        def done():
+            upgraded("UpToDate")
+            assert not cluster.get(f"/api/v1/nodes/{first.name}")["spec"].get("unschedulable"), \
+                f"{first.name} is still cordoned"
+        eventually(f"the Cluster says it's up to date, and {first.name} is uncordoned", done, nodes)
+        step(f"setting the good release again uncordoned {first.name}")
     except AssertionError:
         print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
         raise

@@ -485,6 +485,8 @@ var _ = Describe("upgrades", func() {
 		Expect(k8sClient.Update(ctx, c)).To(Succeed())
 		look()
 		Expect(condition().Reason).To(Equal(reasonUpgradeWaiting), "for a snapshot newer than this rollout")
+		Expect(nodes["w1"].Spec.Unschedulable).To(BeFalse(), "w1 runs the release, and isn't being upgraded")
+		Expect(nodes["w1"].Annotations).NotTo(HaveKey(annotationCordoned))
 		c.Status.Backup.Latest.Time = metav1.NewTime(clock.Add(time.Minute))
 		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 		clock = clock.Add(2 * time.Minute)

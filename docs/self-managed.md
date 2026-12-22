@@ -1216,7 +1216,8 @@ boots it once more through the firmware before it falls back.
 
 **Going back** is setting the old release on the `Cluster` again. The
 upgraded nodes still have it in their other slot, so they switch without
-fetching anything; reinstalled nodes reinstall it. Within a Kubernetes
+fetching anything; reinstalled nodes reinstall it. A node that went back to its
+old slot by itself runs it already, and the operator only uncordons it. Within a Kubernetes
 minor that works at any point. Across one, it works only until the first
 `kubeadm upgrade apply` has succeeded, because kubeadm doesn't take the
 control plane down a minor. After that, the way out is a fixed release, or
