@@ -1392,8 +1392,12 @@ def upgrades(program, cluster, checks, nodes, step):
         step("every node took the new release in slot B with kexec, one at a time, and the cluster took writes")
 
         # The first node, by name, is the one it reaches. Its kubelet keeps
-        # exiting, as it should.
+        # exiting, as it should, and its API server with it: the test and the
+        # operator ask another's.
         first, *rest = nodes
+        cluster.ask(rest[0].name)
+        operator.stop()
+        operator = Operator(program, cluster, "Off")
         # A node reboots to commit slot B before it writes slot A.
         for n in nodes:
             n.reboots = True
@@ -1427,6 +1431,7 @@ def upgrades(program, cluster, checks, nodes, step):
         raise
     finally:
         operator.stop()
+        cluster.ask(nodes[0].name)
 
 
 # What to do to the cluster once it's made. None needs another, and restores
