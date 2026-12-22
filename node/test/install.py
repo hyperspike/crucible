@@ -185,8 +185,9 @@ def starts(hostname, *says, never=None):
         for line in says:
             assert line in vm.output(), f"it never said {line!r}"
         assert never is None or never not in vm.output(), f"it said {never!r}"
-        # From the installer's boot entry, not the firmware's fallback path.
-        assert re.search(r'BdsDxe: starting Boot\w+ "crucible"', vm.output()), "not from the crucible boot entry"
+        # From a slot's boot entry, which the installer makes, not the
+        # firmware's fallback path.
+        assert re.search(r'BdsDxe: starting Boot\w+ "crucible-[ab]"', vm.output()), "not from a slot's boot entry"
         vm.ctrl_alt_delete()
         vm.wait_down()
     return check
