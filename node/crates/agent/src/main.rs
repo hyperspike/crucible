@@ -12,6 +12,7 @@ mod certs;
 mod etcd;
 mod handover;
 mod host;
+mod images;
 mod kubeadm;
 mod orders;
 mod recovery;

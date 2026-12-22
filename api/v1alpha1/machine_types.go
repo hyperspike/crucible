@@ -183,6 +183,13 @@ const (
 	AnnotationUpgrade = "crucible.hyperspike.io/upgrade"
 	// AnnotationUpgraded is the node's answer: an UpgradeReport, as JSON.
 	AnnotationUpgraded = "crucible.hyperspike.io/upgraded"
+	// AnnotationPullImages orders a control-plane node to pull the images of
+	// the Kubernetes version it's to take, before it's cordoned for the
+	// upgrade: an ImagePullOrder, as JSON.
+	AnnotationPullImages = "crucible.hyperspike.io/pull-images"
+	// AnnotationPulledImages is the node's answer: an ImagePullReport, as
+	// JSON.
+	AnnotationPulledImages = "crucible.hyperspike.io/pulled-images"
 )
 
 // CertificatesExpiry is what AnnotationCertificatesExpire holds.
@@ -260,6 +267,26 @@ type UpgradeReport struct {
 	// ID is the order's.
 	ID string `json:"id"`
 	// Error says why the node didn't take the release.
+	Error string `json:"error,omitempty"`
+}
+
+// ImagePullOrder is what AnnotationPullImages holds.
+type ImagePullOrder struct {
+	// ID names the order.
+	ID string `json:"id"`
+	// Before is when it runs out, in Unix time.
+	Before int64 `json:"before"`
+	// Kubernetes is the version whose control-plane images to pull, such as
+	// 1.37.4.
+	Kubernetes string `json:"kubernetes"`
+}
+
+// ImagePullReport is what AnnotationPulledImages holds.
+type ImagePullReport struct {
+	// ID is the order's.
+	ID string `json:"id"`
+	// Error says why the node didn't pull them. kubeadm then pulls them
+	// itself, once the node is drained.
 	Error string `json:"error,omitempty"`
 }
 

@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -191,6 +192,44 @@ func TestFollow(t *testing.T) {
 	}
 }
 
+func TestPullFirst(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	started := metav1.NewTime(now.Add(-time.Hour))
+	rel := newRelease
+	c := &v1alpha1.Cluster{}
+	c.Spec.SelfManaged = &v1alpha1.SelfManagedCluster{Release: &rel}
+	c.Status.Release = &v1alpha1.ReleaseStatus{Started: &started}
+	r := &UpgradeReconciler{}
+	old := reportOf(oldRelease, 2)
+	for _, s := range []nodeState{
+		upgradeNode("w1", false, true, "v1.35.2", old),
+		upgradeNode(cp1Name, true, true, "v1.35.3", old),
+		upgradeNode(cp1Name, true, true, "v1.35.2", reportOf(oldRelease, 1)),
+	} {
+		if why, err := r.pullFirst(ctx, c, s, now); why != "" || err != nil {
+			t.Errorf("%s (kubelet %s, %d slots, ready %t) was asked to pull: %q %v",
+				s.node.Name, kubelet(s.node), s.report.Slots, s.ready(), why, err)
+		}
+	}
+	late := upgradeNode(cp1Name, true, true, "v1.35.2", old)
+	id := "pull-" + rel.Kubernetes + "-" + started.UTC().Format(orderIDFormat)
+	late.node.Annotations[v1alpha1.AnnotationPullImages] = fmt.Sprintf(
+		`{"id":%q,"before":%d,"kubernetes":%q}`, id, now.Unix(), rel.Kubernetes)
+	if why, err := r.pullFirst(ctx, c, late, now); why != "" || err != nil {
+		t.Errorf("an order that ran out holds it up: %q %v", why, err)
+	}
+	late.node.Annotations[v1alpha1.AnnotationPullImages] = fmt.Sprintf(
+		`{"id":%q,"before":%d,"kubernetes":%q}`, id, now.Add(time.Minute).Unix(), rel.Kubernetes)
+	if why, _ := r.pullFirst(ctx, c, late, now); !strings.Contains(why, "pull the images") {
+		t.Errorf("an order under way: %q", why)
+	}
+	late.node.Annotations[v1alpha1.AnnotationPulledImages] = `{"id":"pull-1.35.3-older"}`
+	if why, _ := r.pullFirst(ctx, c, late, now); why == "" {
+		t.Error("another rollout's answer counts")
+	}
+}
+
 func TestEvictable(t *testing.T) {
 	pod := func(edit func(*corev1.Pod)) *corev1.Pod {
 		p := &corev1.Pod{}
@@ -324,6 +363,16 @@ var _ = Describe("upgrades", func() {
 			Expect(json.Unmarshal([]byte(nodes[name].Annotations[v1alpha1.AnnotationUpgrade]), &o)).To(Succeed())
 			return o
 		}
+		// As a control-plane node's agent answers an order to pull images.
+		pulled := func(name, failure string) {
+			n := nodes[name]
+			var o v1alpha1.ImagePullOrder
+			Expect(json.Unmarshal([]byte(n.Annotations[v1alpha1.AnnotationPullImages]), &o)).To(Succeed())
+			Expect(o.Kubernetes).To(Equal(c.Spec.SelfManaged.Release.Kubernetes))
+			raw, _ := json.Marshal(v1alpha1.ImagePullReport{ID: o.ID, Error: failure})
+			n.Annotations[v1alpha1.AnnotationPulledImages] = string(raw)
+			Expect(k8sClient.Update(ctx, n)).To(Succeed())
+		}
 		// As the agent does once it's back: the report, and the new kubelet.
 		upgraded := func(name string, to v1alpha1.NodeRelease) {
 			n := nodes[name]
@@ -343,6 +392,16 @@ var _ = Describe("upgrades", func() {
 		}}
 		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 		clock = clock.Add(2 * time.Minute)
+
+		// cp1 takes a new Kubernetes version, so it pulls the images first,
+		// and isn't cordoned until it says it has.
+		look()
+		Expect(nodes[cp1Name].Annotations).To(HaveKey(v1alpha1.AnnotationPullImages))
+		Expect(condition().Message).To(ContainSubstring("pull the images"))
+		look()
+		Expect(nodes[cp1Name].Spec.Unschedulable).To(BeFalse(), "it hasn't answered")
+		Expect(ordered()).To(BeEmpty())
+		pulled(cp1Name, "")
 
 		// cp1 is cordoned, and its pod's budget holds the drain up.
 		look()
@@ -375,16 +434,25 @@ var _ = Describe("upgrades", func() {
 		Expect(nodes[cp1Name].Spec.Unschedulable).To(BeFalse())
 		Expect(nodes[cp1Name].Annotations).NotTo(HaveKey(v1alpha1.AnnotationUpgrade))
 		Expect(nodes[cp1Name].Annotations).NotTo(HaveKey(annotationUpgradingUntil))
+		Expect(nodes[cp1Name].Annotations).NotTo(HaveKey(v1alpha1.AnnotationPullImages))
+		Expect(nodes[cp1Name].Annotations).NotTo(HaveKey(v1alpha1.AnnotationPulledImages))
 		Expect(c.Status.Release.Nodes).To(HaveKeyWithValue("upgrade-cp1", rel.Kernel))
+		Expect(nodes["cp2"].Spec.Unschedulable).To(BeFalse(), "it pulls the images first")
+		// It can't: kubeadm pulls them after the drain, so it goes on.
+		pulled("cp2", "registry.k8s.io: no route to host")
+		look()
+		Expect(nodes["cp2"].Spec.Unschedulable).To(BeTrue())
 		look() // drained at once: nothing runs on it
 		Expect(ordered()).To(Equal([]string{"cp2"}))
 		Expect(order("cp2").Kubeadm).To(Equal(kubeadmNode))
 
 		// Then both workers at once: w2 has one slot, so it's reinstalled.
+		// Neither pulls images first: they run no control plane.
 		upgraded("cp2", rel)
 		look()
 		look()
 		Expect(ordered()).To(ConsistOf("w1", "w2"))
+		Expect(nodes["w1"].Annotations).NotTo(HaveKey(v1alpha1.AnnotationPullImages))
 		Expect(order("w1").Kubeadm).To(Equal(kubeadmNode))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(w1Machine), w1Machine)).To(Succeed())
 		Expect(w1Machine.Spec.Release).To(Equal(rel.Kernel), "an A/B node's Machine names the release too")
@@ -420,6 +488,9 @@ var _ = Describe("upgrades", func() {
 		c.Status.Backup.Latest.Time = metav1.NewTime(clock.Add(time.Minute))
 		Expect(k8sClient.Status().Update(ctx, c)).To(Succeed())
 		clock = clock.Add(2 * time.Minute)
+		look()
+		Expect(condition().Message).To(ContainSubstring("pull the images of Kubernetes " + oldRelease.Kubernetes))
+		pulled(cp1Name, "")
 		look()
 		look()
 		Expect(condition().Reason).To(Equal(reasonRollingOut))

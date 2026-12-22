@@ -1349,12 +1349,21 @@ def upgrades(program, cluster, checks, nodes, step):
         assert found and found[0]["reason"] == reason, found or status
         return found[0]
 
+    by_name = {n.name: n for n in nodes}
+
     def one_at_a_time(release, done):
         """Counts the nodes on the release, and checks that no two are being
-        upgraded at once."""
+        upgraded at once, and that a control-plane node had the new
+        version's images before it was cordoned."""
         cordoned = [n["metadata"]["name"] for n in cluster.get("/api/v1/nodes")["items"]
                     if n["spec"].get("unschedulable")]
         assert len(cordoned) <= 1, f"{cordoned} are cordoned at once"
+        version = f"v{release['kubernetes']}"
+        for name in set(cordoned) & set(CONTROL_PLANES):
+            pulled = re.search(rf"crucible-agent: pulled the images of Kubernetes {version}: (.*)",
+                               by_name[name].vm.output())
+            assert pulled, f"{name} was cordoned before it pulled the images of {version}"
+            assert f"/kube-apiserver:{version}" in pulled[1], f"{name} pulled only {pulled[1]}"
         for name in NODES:
             try:
                 on(release, [name])
@@ -1389,7 +1398,8 @@ def upgrades(program, cluster, checks, nodes, step):
         said = "".join(n.vm.output() for n in nodes)
         for line in ("kubeadm from slot b is done", "kexec into slot b"):
             assert said.count(line) >= len(NODES), f"not every node said {line!r}"
-        step("every node took the new release in slot B with kexec, one at a time, and the cluster took writes")
+        step("every node took the new release in slot B with kexec, one at a time, the control-plane nodes "
+             "with its images pulled before they were cordoned, and the cluster took writes")
 
         # The first node, by name, is the one it reaches. Its kubelet keeps
         # exiting, as it should, and its API server with it: the test and the
