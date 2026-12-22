@@ -100,6 +100,10 @@ func (c *clusters) drift(ctx context.Context, cl *v1alpha1.Cluster, kc *godo.Kub
 	if bootstrapRemovable(kc, cl) {
 		d = append(d, "bootstrap node pool not removed yet")
 	}
+	if in, err := c.p.project.contains(ctx, clusterURN(kc.ID)); err != nil || !in {
+		// Update says why, if the project can't be read.
+		d = append(d, "not in project "+c.p.project.name)
+	}
 	return d
 }
 
@@ -132,6 +136,11 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 		if err := checkRanges(cl, vpc.IPRange); err != nil {
 			return err
 		}
+		// A project that can't be found stops the cluster before it's
+		// made, rather than leaving it in the default project.
+		if _, err := c.p.project.ID(ctx); err != nil {
+			return err
+		}
 		return c.create(ctx, cl, region, vpc.ID)
 	}
 	if clusterState(kc) != godo.KubernetesClusterStatusRunning {
@@ -147,6 +156,15 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 	if d := rangeDrift(cl, kc); len(d) > 0 {
 		return fmt.Errorf("DOKS cluster %s has %s, and DOKS can't change a cluster's pod or Service range: set spec.digitalOcean back, or create a new Cluster",
 			cl.Name, strings.Join(d, " and "))
+	}
+	// Moving the cluster into its project isn't a DOKS operation, so it
+	// doesn't wait for one.
+	if in, err := c.p.project.contains(ctx, clusterURN(kc.ID)); err != nil {
+		return err
+	} else if !in {
+		if err := c.p.project.assign(ctx, clusterURN(kc.ID)); err != nil {
+			return err
+		}
 	}
 	current := versionOf(kc.VersionSlug)
 	switch cmp := compareMinor(minorOf(current), cl.Spec.Version); {
@@ -215,7 +233,9 @@ func (c *clusters) create(ctx context.Context, cl *v1alpha1.Cluster, region, vpc
 		return fmt.Errorf("create DOKS cluster %s: %w", cl.Name, err)
 	}
 	cl.Status.ExternalID = kc.ID
-	return nil
+	// DOKS takes no project when it creates a cluster. If this fails, the
+	// next reconcile finds the cluster outside its project and tries again.
+	return c.p.project.assign(ctx, clusterURN(kc.ID))
 }
 
 // upgrade moves the cluster one step towards spec.version: to the newest

@@ -78,6 +78,8 @@ type Launcher struct {
 	size    string
 	timeout time.Duration
 	now     func() time.Time
+	// project is the ProviderConfig's project, which seed Droplets go in.
+	project *project
 }
 
 var _ seed.Launcher = (*Launcher)(nil)
@@ -95,10 +97,12 @@ func NewLauncher(_ context.Context, pc *v1alpha1.ProviderConfig, creds provider.
 	if pc.Spec.Region == "" {
 		return nil, fmt.Errorf("providerConfig %s: spec.region is required to launch a seed Droplet", pc.Name)
 	}
+	api := newSDKAPI(creds.Token)
 	return &Launcher{
 		region:  pc.Spec.Region,
 		token:   creds.Token,
-		api:     newSDKAPI(creds.Token),
+		api:     api,
+		project: &project{api: api, name: projectOf(pc)},
 		size:    DefaultSeedSize,
 		timeout: DefaultSeedTimeout,
 		now:     time.Now,
@@ -132,9 +136,16 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 		return "", fmt.Errorf("the seed's user data is %d bytes, but a Droplet takes at most %d", len(ud), maxUserData)
 	}
 
+	// A project that can't be found stops the seed before its Droplet is
+	// made, rather than leaving the Droplet in the default project.
+	if _, err := l.project.ID(ctx); err != nil {
+		return "", err
+	}
 	if d, err := l.find(ctx, s); err != nil || d != nil {
 		if d != nil {
-			return strconv.Itoa(d.ID), nil
+			// The last Launch may have made the Droplet and failed to move
+			// it; moving it again does nothing.
+			return strconv.Itoa(d.ID), l.project.assign(ctx, dropletURN(d.ID))
 		}
 		return "", err
 	}
@@ -149,7 +160,9 @@ func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload)
 	if err != nil {
 		return "", fmt.Errorf("create seed Droplet: %w", err)
 	}
-	return strconv.Itoa(d.ID), nil
+	// A Droplet's create request takes no project. If this fails, the next
+	// Launch finds the Droplet and moves it.
+	return strconv.Itoa(d.ID), l.project.assign(ctx, dropletURN(d.ID))
 }
 
 // find is the Droplet that runs the Seed, or nil.

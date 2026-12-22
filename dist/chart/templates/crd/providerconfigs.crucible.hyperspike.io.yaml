@@ -128,6 +128,17 @@ spec:
                 x-kubernetes-validations:
                 - message: secretRef is required when source is Secret
                   rule: self.source != 'Secret' || has(self.secretRef)
+              digitalOcean:
+                description: digitalOcean settings, for provider DigitalOcean.
+                properties:
+                  project:
+                    description: |-
+                      project is the DigitalOcean project, by name or ID, that crucible
+                      puts its DOKS clusters, NAT gateways and seed Droplets in. It must
+                      already exist. Unset, they land in the team's default project.
+                    minLength: 1
+                    type: string
+                type: object
               gcp:
                 description: gcp settings, required when provider is GCP.
                 properties:
