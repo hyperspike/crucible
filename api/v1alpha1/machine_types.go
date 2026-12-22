@@ -157,7 +157,45 @@ const (
 	AnnotationBackup = "crucible.hyperspike.io/backup"
 	// AnnotationBackedUp is the node's answer: a BackupReport, as JSON.
 	AnnotationBackedUp = "crucible.hyperspike.io/backed-up"
+	// AnnotationCertificatesExpire is every node's report of when the
+	// first of its certificates runs out: a CertificatesExpiry, as JSON.
+	AnnotationCertificatesExpire = "crucible.hyperspike.io/certificates-expire"
+	// AnnotationRenewCertificates orders a control-plane node to renew
+	// kubeadm's certificates: a CertificateRenewalOrder, as JSON.
+	AnnotationRenewCertificates = "crucible.hyperspike.io/renew-certificates"
+	// AnnotationRenewedCertificates is the node's answer: a
+	// CertificateRenewalReport, as JSON.
+	AnnotationRenewedCertificates = "crucible.hyperspike.io/renewed-certificates"
 )
+
+// CertificatesExpiry is what AnnotationCertificatesExpire holds.
+type CertificatesExpiry struct {
+	// Time the earliest certificate on the node runs out, in RFC 3339.
+	Time string `json:"time"`
+	// File it's in: relative to /etc/kubernetes, such as pki/apiserver.crt or
+	// admin.conf, or absolute for kubelet's, such as
+	// /var/lib/kubelet/pki/kubelet-client-current.pem.
+	File string `json:"file"`
+}
+
+// CertificateRenewalOrder is what AnnotationRenewCertificates holds.
+type CertificateRenewalOrder struct {
+	// ID names the renewal.
+	ID string `json:"id"`
+	// Before is when the order runs out, in Unix time.
+	Before int64 `json:"before"`
+}
+
+// CertificateRenewalReport is what AnnotationRenewedCertificates holds.
+type CertificateRenewalReport struct {
+	// ID is the order's.
+	ID string `json:"id"`
+	// Expires is when the earliest certificate on the node runs out after
+	// the renewal, in RFC 3339.
+	Expires string `json:"expires,omitempty"`
+	// Error says why they weren't renewed.
+	Error string `json:"error,omitempty"`
+}
 
 // BackupOrder is what AnnotationBackup holds.
 type BackupOrder struct {

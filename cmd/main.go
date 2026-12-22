@@ -98,6 +98,9 @@ func main() {
 		"How long to repair nothing after the operator or the API server starts.")
 	etcdBackup := flag.Bool("etcd-backup", true,
 		"Take snapshots of etcd for self-managed Clusters with spec.selfManaged.backup.")
+	certificateRenewal := flag.Bool("certificate-renewal", true,
+		"Have the control-plane nodes of self-managed Clusters renew kubeadm's certificates, one at a time, "+
+			"before they run out.")
 	networkDevices := flag.Bool("network-devices", true,
 		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
 			"as its NetworkDevices say.")
@@ -220,6 +223,7 @@ func main() {
 		// Off, it leaves NetworkDevices alone, and Nodes unwatched.
 		NetworkDevices: *networkDevices,
 		Backup:         *etcdBackup,
+		Certificates:   *certificateRenewal,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
