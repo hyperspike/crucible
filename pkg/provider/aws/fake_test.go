@@ -3,6 +3,7 @@ package aws
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/url"
 	"slices"
 	"strings"
@@ -531,6 +532,54 @@ func (f *fakeEC2) AssociateRouteTable(_ context.Context, in *ec2.AssociateRouteT
 	return &ec2.AssociateRouteTableOutput{}, nil
 }
 
+func (f *fakeEC2) ReplaceRouteTableAssociation(_ context.Context, in *ec2.ReplaceRouteTableAssociationInput, _ ...func(*ec2.Options)) (*ec2.ReplaceRouteTableAssociationOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	var moved *ec2types.RouteTableAssociation
+	for _, rt := range f.rts {
+		var keep []ec2types.RouteTableAssociation
+		for _, a := range rt.Associations {
+			if *a.RouteTableAssociationId == *in.AssociationId {
+				moved = &a
+				continue
+			}
+			keep = append(keep, a)
+		}
+		rt.Associations = keep
+	}
+	if moved == nil {
+		return nil, apiErr("InvalidAssociationID.NotFound")
+	}
+	to := f.rts[*in.RouteTableId]
+	to.Associations = append(slices.Clone(to.Associations), ec2types.RouteTableAssociation{
+		RouteTableAssociationId: aws.String(f.id("rtbassoc")), SubnetId: moved.SubnetId, Main: aws.Bool(false)})
+	return &ec2.ReplaceRouteTableAssociationOutput{}, nil
+}
+
+// CreateTags tags the route tables and addresses a Network migrates.
+func (f *fakeEC2) CreateTags(_ context.Context, in *ec2.CreateTagsInput, _ ...func(*ec2.Options)) (*ec2.CreateTagsOutput, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	set := func(ts []ec2types.Tag) []ec2types.Tag {
+		m := ec2TagMap(ts)
+		maps.Copy(m, ec2TagMap(in.Tags))
+		return ec2Tags(m)
+	}
+	for _, id := range in.Resources {
+		switch {
+		case f.rts[id] != nil:
+			f.rts[id].Tags = set(f.rts[id].Tags)
+		case f.eips[id] != nil:
+			f.eips[id].Tags = set(f.eips[id].Tags)
+		default:
+			return nil, fmt.Errorf("fake CreateTags: unknown resource %s", id)
+		}
+	}
+	return &ec2.CreateTagsOutput{}, nil
+}
+
 func (f *fakeEC2) DisassociateRouteTable(_ context.Context, in *ec2.DisassociateRouteTableInput, _ ...func(*ec2.Options)) (*ec2.DisassociateRouteTableOutput, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -607,7 +656,8 @@ func (f *fakeEC2) CreateNatGateway(_ context.Context, in *ec2.CreateNatGatewayIn
 	defer f.mu.Unlock()
 	sub := f.subnets[*in.SubnetId]
 	n := &ec2types.NatGateway{NatGatewayId: aws.String(f.id("nat")), SubnetId: in.SubnetId, VpcId: sub.VpcId,
-		State: ec2types.NatGatewayStatePending, Tags: tagsOf(in.TagSpecifications)}
+		State: ec2types.NatGatewayStatePending, Tags: tagsOf(in.TagSpecifications),
+		NatGatewayAddresses: []ec2types.NatGatewayAddress{{AllocationId: in.AllocationId}}}
 	f.nats[*n.NatGatewayId] = n
 	cp := *n
 	return &ec2.CreateNatGatewayOutput{NatGateway: &cp}, nil

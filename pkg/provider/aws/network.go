@@ -27,9 +27,10 @@ const (
 )
 
 // networks manages a Network as a VPC with a public and a private subnet
-// in each zone, an internet gateway, and one NAT gateway that the private
-// subnets route through. Nodes and the EKS control plane's interfaces
-// live in the private subnets; the public ones are for load balancers.
+// in each zone, an internet gateway, and a NAT gateway in each zone that
+// the zone's private subnet routes through, so losing a zone cuts off
+// only that zone. Nodes and the EKS control plane's interfaces live in
+// the private subnets; the public ones are for load balancers.
 type networks struct{ p *Provider }
 
 // netState is what exists in the cloud for one Network.
@@ -39,14 +40,31 @@ type netState struct {
 	igw          *ec2types.InternetGateway
 	// subnets by subnetKey(tier, zone).
 	subnets map[string]ec2types.Subnet
-	// routeTables by tier.
+	// routeTables by routeKey(tier, zone): one for the public subnets, and
+	// one per zone for the private ones. Before NAT gateways were per zone
+	// the private subnets shared one, which has no zone tag and is kept
+	// under routeKey(tierPrivate, "") until ensure gives it the first zone.
 	routeTables map[string]ec2types.RouteTable
-	nat         *ec2types.NatGateway
+	// nats are the live (pending or available) NAT gateways, by the zone
+	// of their subnet.
+	nats        map[string]ec2types.NatGateway
 	natDeleting bool
-	eip         *ec2types.Address
+	// eips by zone: the zone tag, or else the zone of the NAT gateway
+	// using the address. An address with neither, from before NAT gateways
+	// were per zone, is kept under "".
+	eips map[string]ec2types.Address
 }
 
 func subnetKey(tier, zone string) string { return tier + "/" + zone }
+
+// routeKey is a route table's key in netState.routeTables. Public subnets
+// share one table; each zone's private subnet has its own.
+func routeKey(tier, zone string) string {
+	if tier == tierPublic {
+		return tierPublic
+	}
+	return tierPrivate + "/" + zone
+}
 
 // subnetPlan is one subnet the Network should have.
 type subnetPlan struct {
@@ -59,7 +77,7 @@ func (c *networks) Observe(ctx context.Context, n *v1alpha1.Network) (provider.O
 	if err != nil {
 		return provider.Observation{}, err
 	}
-	if st.vpc == nil && st.eip == nil {
+	if st.vpc == nil && len(st.eips) == 0 {
 		return provider.Observation{}, nil
 	}
 	obs := provider.Observation{Exists: true}
@@ -83,8 +101,8 @@ func (c *networks) Observe(ctx context.Context, n *v1alpha1.Network) (provider.O
 		obs.Message = "missing " + strings.Join(missing, ", ")
 	case st.vpc.State != ec2types.VpcStateAvailable:
 		obs.Message = "VPC is " + string(st.vpc.State)
-	case st.nat.State != ec2types.NatGatewayStateAvailable:
-		obs.Message = "NAT gateway is " + string(st.nat.State)
+	case st.natPending(plan) != "":
+		obs.Message = "NAT gateway in " + st.natPending(plan) + " is pending"
 	default:
 		obs.Ready = true
 	}
@@ -177,85 +195,143 @@ func (c *networks) ensure(ctx context.Context, n *v1alpha1.Network) error {
 		st.subnets[subnetKey(sp.tier, sp.zone)] = *out.Subnet
 	}
 
-	if st.eip == nil {
-		out, err := r.ec2.AllocateAddress(ctx, &ec2.AllocateAddressInput{
-			Domain:            ec2types.DomainTypeVpc,
-			TagSpecifications: tagSpec(ec2types.ResourceTypeElasticIp, t, n.Name+"-nat"),
-		})
-		if err != nil {
-			return fmt.Errorf("allocate NAT address: %w", err)
+	for i, zone := range zonesOf(plan) {
+		if err := c.ensureNAT(ctx, r, n, st, zone, i == 0); err != nil {
+			return err
 		}
-		st.eip = &ec2types.Address{AllocationId: out.AllocationId}
-	}
-	if st.nat == nil {
-		// One NAT gateway, in the first zone's public subnet.
-		pub := st.subnets[subnetKey(tierPublic, plan[0].zone)]
-		out, err := r.ec2.CreateNatGateway(ctx, &ec2.CreateNatGatewayInput{
-			SubnetId:          pub.SubnetId,
-			AllocationId:      st.eip.AllocationId,
-			ClientToken:       aws.String(clientToken(resourceTag(n), aws.ToString(vpcID), aws.ToString(st.eip.AllocationId))),
-			TagSpecifications: tagSpec(ec2types.ResourceTypeNatgateway, t, n.Name),
-		})
-		if err != nil {
-			return fmt.Errorf("create NAT gateway: %w", err)
-		}
-		st.nat = out.NatGateway
 	}
 
-	for _, tier := range []string{tierPublic, tierPrivate} {
-		if err := c.ensureRoutes(ctx, r, n, st, plan, tier); err != nil {
+	if err := c.ensureRoutes(ctx, r, n, st, plan, tierPublic, ""); err != nil {
+		return err
+	}
+	for _, zone := range zonesOf(plan) {
+		if err := c.ensureRoutes(ctx, r, n, st, plan, tierPrivate, zone); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ensureRoutes makes a tier's route table, its default route (to the
-// internet gateway for public, the NAT gateway for private), and its
-// subnet associations.
-func (c *networks) ensureRoutes(ctx context.Context, r *regional, n *v1alpha1.Network, st *netState, plan []subnetPlan, tier string) error {
-	rt, ok := st.routeTables[tier]
+// ensureNAT makes a zone's Elastic IP and its NAT gateway, in the zone's
+// public subnet. A Network made when it had one NAT gateway has it, and
+// its address, in the first zone: first is set for that zone, so the
+// untagged address is adopted there and tagged with the zone.
+func (c *networks) ensureNAT(ctx context.Context, r *regional, n *v1alpha1.Network, st *netState, zone string, first bool) error {
+	t := tags(n, "", tagZone, zone)
+	eip, ok := st.eips[zone]
+	if old, legacy := st.eips[""]; !ok && legacy && first {
+		if _, err := r.ec2.CreateTags(ctx, &ec2.CreateTagsInput{
+			Resources: []string{aws.ToString(old.AllocationId)},
+			Tags:      ec2Tags(map[string]string{tagZone: zone}),
+		}); err != nil {
+			return fmt.Errorf("tag NAT address with its zone: %w", err)
+		}
+		eip, ok = old, true
+		delete(st.eips, "")
+		st.eips[zone] = eip
+	}
 	if !ok {
-		out, err := r.ec2.CreateRouteTable(ctx, &ec2.CreateRouteTableInput{
-			VpcId:             st.vpc.VpcId,
-			TagSpecifications: tagSpec(ec2types.ResourceTypeRouteTable, tags(n, "", tagTier, tier), n.Name+"-"+tier),
+		out, err := r.ec2.AllocateAddress(ctx, &ec2.AllocateAddressInput{
+			Domain:            ec2types.DomainTypeVpc,
+			TagSpecifications: tagSpec(ec2types.ResourceTypeElasticIp, t, n.Name+"-nat-"+zone),
 		})
 		if err != nil {
-			return fmt.Errorf("create %s route table: %w", tier, err)
+			return fmt.Errorf("allocate NAT address in %s: %w", zone, err)
+		}
+		eip = ec2types.Address{AllocationId: out.AllocationId}
+		st.eips[zone] = eip
+	}
+	if _, ok := st.nats[zone]; ok {
+		return nil
+	}
+	pub := st.subnets[subnetKey(tierPublic, zone)]
+	out, err := r.ec2.CreateNatGateway(ctx, &ec2.CreateNatGatewayInput{
+		SubnetId:          pub.SubnetId,
+		AllocationId:      eip.AllocationId,
+		ClientToken:       aws.String(clientToken(resourceTag(n), aws.ToString(st.vpc.VpcId), aws.ToString(eip.AllocationId))),
+		TagSpecifications: tagSpec(ec2types.ResourceTypeNatgateway, t, n.Name+"-"+zone),
+	})
+	if err != nil {
+		return fmt.Errorf("create NAT gateway in %s: %w", zone, err)
+	}
+	st.nats[zone] = *out.NatGateway
+	return nil
+}
+
+// ensureRoutes makes a route table, its default route (to the internet
+// gateway for the public subnets, the zone's NAT gateway for a private
+// one), and its subnet associations. zone is empty for the public table,
+// which every public subnet shares.
+func (c *networks) ensureRoutes(ctx context.Context, r *regional, n *v1alpha1.Network, st *netState, plan []subnetPlan, tier, zone string) error {
+	key := routeKey(tier, zone)
+	rt, ok := st.routeTables[key]
+	if legacy, found := st.routeTables[routeKey(tierPrivate, "")]; !ok && tier == tierPrivate && found {
+		// The private subnets' shared table, from before NAT gateways were
+		// per zone, becomes the first zone's to get here. Its subnets in
+		// other zones are moved to their own tables below.
+		if _, err := r.ec2.CreateTags(ctx, &ec2.CreateTagsInput{
+			Resources: []string{aws.ToString(legacy.RouteTableId)},
+			Tags:      ec2Tags(map[string]string{tagZone: zone, tagName: n.Name + "-" + tier + "-" + zone}),
+		}); err != nil {
+			return fmt.Errorf("tag private route table with its zone: %w", err)
+		}
+		rt, ok = legacy, true
+		delete(st.routeTables, routeKey(tierPrivate, ""))
+		st.routeTables[key] = rt
+	}
+	if !ok {
+		t, name := tags(n, "", tagTier, tier), n.Name+"-"+tier
+		if zone != "" {
+			t[tagZone], name = zone, name+"-"+zone
+		}
+		out, err := r.ec2.CreateRouteTable(ctx, &ec2.CreateRouteTableInput{
+			VpcId:             st.vpc.VpcId,
+			TagSpecifications: tagSpec(ec2types.ResourceTypeRouteTable, t, name),
+		})
+		if err != nil {
+			return fmt.Errorf("create %s route table: %w", key, err)
 		}
 		rt = *out.RouteTable
-		st.routeTables[tier] = rt
+		st.routeTables[key] = rt
+	}
+	var gw, natGW *string
+	if tier == tierPublic {
+		gw = st.igw.InternetGatewayId
+	} else {
+		natGW = st.nats[zone].NatGatewayId
 	}
 	switch route := defaultRoute(rt); {
 	case route == nil:
-		in := &ec2.CreateRouteInput{RouteTableId: rt.RouteTableId, DestinationCidrBlock: aws.String("0.0.0.0/0")}
-		if tier == tierPublic {
-			in.GatewayId = st.igw.InternetGatewayId
-		} else {
-			in.NatGatewayId = st.nat.NatGatewayId
+		if _, err := r.ec2.CreateRoute(ctx, &ec2.CreateRouteInput{
+			RouteTableId: rt.RouteTableId, DestinationCidrBlock: aws.String("0.0.0.0/0"), GatewayId: gw, NatGatewayId: natGW,
+		}); err != nil {
+			return fmt.Errorf("default route for %s subnets: %w", key, err)
 		}
-		if _, err := r.ec2.CreateRoute(ctx, in); err != nil {
-			return fmt.Errorf("default route for %s subnets: %w", tier, err)
-		}
-	case !st.routesOK(rt, tier):
+	case !st.routesOK(rt, tier, zone):
 		// The route points somewhere else, such as a NAT gateway that was
-		// deleted and replaced.
-		in := &ec2.ReplaceRouteInput{RouteTableId: rt.RouteTableId, DestinationCidrBlock: aws.String("0.0.0.0/0")}
-		if tier == tierPublic {
-			in.GatewayId = st.igw.InternetGatewayId
-		} else {
-			in.NatGatewayId = st.nat.NatGatewayId
-		}
-		if _, err := r.ec2.ReplaceRoute(ctx, in); err != nil {
-			return fmt.Errorf("default route for %s subnets: %w", tier, err)
+		// deleted and replaced, or another zone's.
+		if _, err := r.ec2.ReplaceRoute(ctx, &ec2.ReplaceRouteInput{
+			RouteTableId: rt.RouteTableId, DestinationCidrBlock: aws.String("0.0.0.0/0"), GatewayId: gw, NatGatewayId: natGW,
+		}); err != nil {
+			return fmt.Errorf("default route for %s subnets: %w", key, err)
 		}
 	}
 	for _, sp := range plan {
-		if sp.tier != tier {
+		if sp.tier != tier || (zone != "" && sp.zone != zone) {
 			continue
 		}
 		sub := st.subnets[subnetKey(tier, sp.zone)]
 		if associated(rt, aws.ToString(sub.SubnetId)) {
+			continue
+		}
+		// A subnet has one route table; one associated with another of
+		// the Network's tables is moved.
+		if assoc := st.association(aws.ToString(sub.SubnetId)); assoc != "" {
+			if _, err := r.ec2.ReplaceRouteTableAssociation(ctx, &ec2.ReplaceRouteTableAssociationInput{
+				AssociationId: aws.String(assoc), RouteTableId: rt.RouteTableId,
+			}); err != nil {
+				return fmt.Errorf("move %s subnet %s to its route table: %w", tier, aws.ToString(sub.SubnetId), err)
+			}
 			continue
 		}
 		if _, err := r.ec2.AssociateRouteTable(ctx, &ec2.AssociateRouteTableInput{
@@ -265,6 +341,19 @@ func (c *networks) ensureRoutes(ctx context.Context, r *regional, n *v1alpha1.Ne
 		}
 	}
 	return nil
+}
+
+// association finds the association of a subnet with any of the Network's
+// route tables.
+func (st *netState) association(subnetID string) string {
+	for _, rt := range st.routeTables {
+		for _, a := range rt.Associations {
+			if aws.ToString(a.SubnetId) == subnetID {
+				return aws.ToString(a.RouteTableAssociationId)
+			}
+		}
+	}
+	return ""
 }
 
 // Delete tears the Network down in the order AWS allows. A NAT gateway
@@ -277,18 +366,19 @@ func (c *networks) Delete(ctx context.Context, n *v1alpha1.Network) error {
 	if err != nil {
 		return err
 	}
-	if st.nat != nil {
-		_, err := r.ec2.DeleteNatGateway(ctx, &ec2.DeleteNatGatewayInput{NatGatewayId: st.nat.NatGatewayId})
+	for _, zone := range slices.Sorted(maps.Keys(st.nats)) {
+		g := st.nats[zone]
+		_, err := r.ec2.DeleteNatGateway(ctx, &ec2.DeleteNatGatewayInput{NatGatewayId: g.NatGatewayId})
 		if err != nil && !isCode(err, "NatGatewayNotFound") {
-			return fmt.Errorf("delete NAT gateway: %w", err)
+			return fmt.Errorf("delete NAT gateway %s: %w", aws.ToString(g.NatGatewayId), err)
 		}
+	}
+	if len(st.nats) > 0 || st.natDeleting {
 		return nil
 	}
-	if st.natDeleting {
-		return nil
-	}
-	if st.eip != nil {
-		if _, err := r.ec2.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: st.eip.AllocationId}); err != nil &&
+	for _, zone := range slices.Sorted(maps.Keys(st.eips)) {
+		eip := st.eips[zone]
+		if _, err := r.ec2.ReleaseAddress(ctx, &ec2.ReleaseAddressInput{AllocationId: eip.AllocationId}); err != nil &&
 			!isCode(err, "InvalidAllocationID.NotFound") {
 			return fmt.Errorf("release NAT address: %w", err)
 		}
@@ -341,7 +431,10 @@ func (c *networks) Delete(ctx context.Context, n *v1alpha1.Network) error {
 
 // load finds the Network's resources by status.externalID or by tags.
 func (c *networks) load(ctx context.Context, r *regional, n *v1alpha1.Network) (*netState, error) {
-	st := &netState{subnets: map[string]ec2types.Subnet{}, routeTables: map[string]ec2types.RouteTable{}}
+	st := &netState{
+		subnets: map[string]ec2types.Subnet{}, routeTables: map[string]ec2types.RouteTable{},
+		nats: map[string]ec2types.NatGateway{}, eips: map[string]ec2types.Address{},
+	}
 	own := ownFilters(n)
 
 	var vpcs []ec2types.Vpc
@@ -377,10 +470,20 @@ func (c *networks) load(ctx context.Context, r *regional, n *v1alpha1.Network) (
 	if err != nil {
 		return nil, fmt.Errorf("describe addresses: %w", err)
 	}
-	if len(eips.Addresses) > 0 {
-		st.eip = &eips.Addresses[0]
+	// Addresses without a zone tag are sorted out once the NAT gateways
+	// are known.
+	var untagged []ec2types.Address
+	for _, a := range eips.Addresses {
+		if zone := ec2TagMap(a.Tags)[tagZone]; zone != "" {
+			st.eips[zone] = a
+		} else {
+			untagged = append(untagged, a)
+		}
 	}
 	if len(vpcs) == 0 {
+		for _, a := range untagged {
+			st.eips[aws.ToString(a.AllocationId)] = a
+		}
 		return st, nil
 	}
 	st.vpc = &vpcs[0]
@@ -417,23 +520,64 @@ func (c *networks) load(ctx context.Context, r *regional, n *v1alpha1.Network) (
 		return nil, fmt.Errorf("describe route tables: %w", err)
 	}
 	for _, rt := range rts.RouteTables {
-		st.routeTables[ec2TagMap(rt.Tags)[tagTier]] = rt
+		tm := ec2TagMap(rt.Tags)
+		st.routeTables[routeKey(tm[tagTier], tm[tagZone])] = rt
 	}
 
 	nats, err := r.ec2.DescribeNatGateways(ctx, &ec2.DescribeNatGatewaysInput{Filter: inVPC})
 	if err != nil {
 		return nil, fmt.Errorf("describe NAT gateways: %w", err)
 	}
-	for _, g := range nats.NatGateways {
+	st.sortNATs(nats.NatGateways, untagged)
+	return st, nil
+}
+
+// sortNATs files the live NAT gateways by the zone of their subnet, and
+// the addresses without a zone tag by the gateway that uses them.
+func (st *netState) sortNATs(nats []ec2types.NatGateway, untagged []ec2types.Address) {
+	zoneOf := map[string]string{}
+	for _, s := range st.subnets {
+		zoneOf[aws.ToString(s.SubnetId)] = aws.ToString(s.AvailabilityZone)
+	}
+	for _, g := range nats {
 		switch g.State {
 		case ec2types.NatGatewayStatePending, ec2types.NatGatewayStateAvailable:
-			st.nat = &g
+			zone, ok := zoneOf[aws.ToString(g.SubnetId)]
+			if !ok {
+				// Not in one of the Network's subnets: keep it apart, so
+				// Delete still finds it.
+				zone = aws.ToString(g.SubnetId)
+			}
+			if _, dup := st.nats[zone]; dup {
+				zone = aws.ToString(g.NatGatewayId)
+			}
+			st.nats[zone] = g
+			for _, a := range g.NatGatewayAddresses {
+				for i, u := range untagged {
+					if aws.ToString(u.AllocationId) == aws.ToString(a.AllocationId) {
+						if _, taken := st.eips[zone]; !taken {
+							st.eips[zone] = u
+							untagged = slices.Delete(untagged, i, i+1)
+						}
+						break
+					}
+				}
+			}
 		case ec2types.NatGatewayStateDeleting:
 			st.natDeleting = true
 		}
 		// A failed or deleted gateway is ignored; ensure makes a new one.
 	}
-	return st, nil
+	// An untagged address no gateway uses is the one NAT gateway's, from
+	// before they were per zone, whose gateway failed; ensure adopts it
+	// for the first zone. Any more are kept apart, so Delete finds them.
+	for i, a := range untagged {
+		key := ""
+		if i > 0 {
+			key = aws.ToString(a.AllocationId)
+		}
+		st.eips[key] = a
+	}
 }
 
 // plan lists the subnets the Network should have. Without zones in the
@@ -538,25 +682,56 @@ func (st *netState) missing(plan []subnetPlan) []string {
 			m = append(m, sp.tier+" subnet in "+sp.zone)
 		}
 	}
-	if st.eip == nil {
-		m = append(m, "NAT address")
-	}
-	if st.nat == nil {
-		m = append(m, "NAT gateway")
-	}
-	for _, tier := range []string{tierPublic, tierPrivate} {
-		rt, ok := st.routeTables[tier]
-		if !ok || !st.routesOK(rt, tier) {
-			m = append(m, tier+" route table")
-			continue
+	zones := zonesOf(plan)
+	for _, zone := range zones {
+		if _, ok := st.eips[zone]; !ok {
+			m = append(m, "NAT address in "+zone)
 		}
-		for _, sp := range plan {
-			if sub, ok := st.subnets[subnetKey(tier, sp.zone)]; ok && sp.tier == tier && !associated(rt, aws.ToString(sub.SubnetId)) {
-				m = append(m, tier+" route table association in "+sp.zone)
+		if _, ok := st.nats[zone]; !ok {
+			m = append(m, "NAT gateway in "+zone)
+		}
+	}
+	if rt, ok := st.routeTables[routeKey(tierPublic, "")]; !ok || !st.routesOK(rt, tierPublic, "") {
+		m = append(m, "public route table")
+	} else {
+		for _, zone := range zones {
+			if sub, ok := st.subnets[subnetKey(tierPublic, zone)]; ok && !associated(rt, aws.ToString(sub.SubnetId)) {
+				m = append(m, "public route table association in "+zone)
 			}
 		}
 	}
+	for _, zone := range zones {
+		rt, ok := st.routeTables[routeKey(tierPrivate, zone)]
+		if !ok || !st.routesOK(rt, tierPrivate, zone) {
+			m = append(m, "private route table in "+zone)
+			continue
+		}
+		if sub, ok := st.subnets[subnetKey(tierPrivate, zone)]; ok && !associated(rt, aws.ToString(sub.SubnetId)) {
+			m = append(m, "private route table association in "+zone)
+		}
+	}
 	return m
+}
+
+// natPending names the first zone whose NAT gateway isn't available yet.
+func (st *netState) natPending(plan []subnetPlan) string {
+	for _, zone := range zonesOf(plan) {
+		if st.nats[zone].State != ec2types.NatGatewayStateAvailable {
+			return zone
+		}
+	}
+	return ""
+}
+
+// zonesOf lists the plan's zones, in order.
+func zonesOf(plan []subnetPlan) []string {
+	var zones []string
+	for _, sp := range plan {
+		if sp.tier == tierPrivate {
+			zones = append(zones, sp.zone)
+		}
+	}
+	return zones
 }
 
 // subnetIDs lists the subnets in plan order: private, then public.
@@ -648,9 +823,10 @@ func defaultRoute(rt ec2types.RouteTable) *ec2types.Route {
 	return nil
 }
 
-// routesOK reports whether a tier's default route goes where it should:
-// the internet gateway for public subnets, the NAT gateway for private.
-func (st *netState) routesOK(rt ec2types.RouteTable, tier string) bool {
+// routesOK reports whether a route table's default route goes where it
+// should: the internet gateway for public subnets, the zone's NAT gateway
+// for a private one.
+func (st *netState) routesOK(rt ec2types.RouteTable, tier, zone string) bool {
 	r := defaultRoute(rt)
 	if r == nil {
 		return false
@@ -658,7 +834,8 @@ func (st *netState) routesOK(rt ec2types.RouteTable, tier string) bool {
 	if tier == tierPublic {
 		return st.igw != nil && aws.ToString(r.GatewayId) == aws.ToString(st.igw.InternetGatewayId)
 	}
-	return st.nat != nil && aws.ToString(r.NatGatewayId) == aws.ToString(st.nat.NatGatewayId)
+	g, ok := st.nats[zone]
+	return ok && aws.ToString(r.NatGatewayId) == aws.ToString(g.NatGatewayId)
 }
 
 func associated(rt ec2types.RouteTable, subnetID string) bool {
