@@ -353,6 +353,12 @@ func (f *fakeGKE) UpdateCluster(_ context.Context, name string, u *container.Clu
 		c.ControlPlaneEndpointsConfig = u.DesiredControlPlaneEndpointsConfig
 	case u.DesiredWorkloadIdentityConfig != nil:
 		c.WorkloadIdentityConfig = u.DesiredWorkloadIdentityConfig
+	case u.DesiredClusterAutoscaling != nil:
+		a := u.DesiredClusterAutoscaling
+		if a.EnableNodeAutoprovisioning && len(a.ResourceLimits) == 0 {
+			return apiErr(400, "node auto-provisioning needs cpu and memory limits")
+		}
+		c.Autoscaling = a
 	default:
 		return apiErr(400, "empty update")
 	}

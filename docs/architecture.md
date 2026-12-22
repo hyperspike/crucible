@@ -103,7 +103,8 @@ what an earlier run made.
 
 A `NodePool` is for system nodes only: enough to run crucible-operator,
 Argo CD or argocd-agent, and Karpenter. Every other node belongs to Karpenter
-(EKS, and AKS through Node Auto Provisioning) or the provider's autoscaler.
+(EKS, and AKS through Node Auto Provisioning), GKE's node
+auto-provisioning, or the provider's autoscaler.
 crucible never creates or deletes those nodes.
 
 ## Deleting

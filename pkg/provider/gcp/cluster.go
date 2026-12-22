@@ -116,6 +116,9 @@ func (c *clusters) drift(cl *v1alpha1.Cluster, st *clusterState) []string {
 	if wi := st.gke.WorkloadIdentityConfig; wi == nil || wi.WorkloadPool != c.p.workloadPool() {
 		d = append(d, "Workload Identity off")
 	}
+	if st.sa != nil && !clusterAutoscalingMatches(st.gke.Autoscaling, cl, st.sa.Email) {
+		d = append(d, "node auto-provisioning")
+	}
 	if bootstrapPoolOf(st.gke, cl) != nil {
 		d = append(d, "bootstrap node pool not removed yet")
 	}
@@ -182,6 +185,14 @@ func (c *clusters) ensure(ctx context.Context, cl *v1alpha1.Cluster) error {
 		}
 		return nil
 	}
+	if !clusterAutoscalingMatches(gke.Autoscaling, cl, sa.Email) {
+		if err := c.p.container.UpdateCluster(ctx, name, &container.ClusterUpdate{
+			DesiredClusterAutoscaling: clusterAutoscaling(cl, sa.Email),
+		}); err != nil {
+			return fmt.Errorf("node auto-provisioning of GKE cluster %s: %w", cl.Name, err)
+		}
+		return nil
+	}
 	if bp := bootstrapPoolOf(gke, cl); bp != nil && bp.Status != statusStopping {
 		if err := c.p.container.DeleteNodePool(ctx, c.p.nodePoolPath(region, cl.Name, bootstrapPool)); err != nil && !isNotFound(err) {
 			return fmt.Errorf("delete bootstrap node pool of GKE cluster %s: %w", cl.Name, err)
@@ -236,6 +247,9 @@ func (c *clusters) create(ctx context.Context, cl *v1alpha1.Cluster, region, nod
 				ForceSendFields: []string{"AutoRepair", "AutoUpgrade"},
 			},
 		}},
+	}
+	if napOf(cl) != nil {
+		gke.Autoscaling = clusterAutoscaling(cl, nodeSA)
 	}
 	return retryPropagation(ctx, func() error {
 		err := c.p.container.CreateCluster(ctx, c.p.locationPath(region), gke)
@@ -323,6 +337,73 @@ func bootstrapPoolOf(gke *container.Cluster, cl *v1alpha1.Cluster) *container.No
 		}
 	}
 	return nil
+}
+
+// GKE's names for the resources node auto-provisioning is limited by.
+const (
+	resourceCPU    = "cpu"
+	resourceMemory = "memory"
+)
+
+func napOf(cl *v1alpha1.Cluster) *v1alpha1.GCPNodeAutoprovisioning {
+	if cl.Spec.GCP == nil {
+		return nil
+	}
+	return cl.Spec.GCP.NodeAutoprovisioning
+}
+
+// clusterAutoscaling is the cluster autoscaler's settings: node
+// auto-provisioning within the Cluster's limits, or none.
+//
+// Auto-provisioned node pools run as the Cluster's node service account,
+// never the Compute Engine default. Unlike NodePools, they have
+// auto-upgrade on: crucible doesn't manage them, so they would otherwise
+// stay on the version they were made with while the control plane moves
+// on. In a cluster with no release channel, auto-upgrade takes them to the
+// control plane's version, which is spec.version.
+func clusterAutoscaling(cl *v1alpha1.Cluster, nodeSA string) *container.ClusterAutoscaling {
+	nap := napOf(cl)
+	if nap == nil {
+		return &container.ClusterAutoscaling{
+			EnableNodeAutoprovisioning: false,
+			ForceSendFields:            []string{"EnableNodeAutoprovisioning"},
+		}
+	}
+	return &container.ClusterAutoscaling{
+		EnableNodeAutoprovisioning: true,
+		ResourceLimits: []*container.ResourceLimit{
+			{ResourceType: resourceCPU, Maximum: nap.MaxCPU},
+			{ResourceType: resourceMemory, Maximum: nap.MaxMemoryGB},
+		},
+		AutoprovisioningNodePoolDefaults: &container.AutoprovisioningNodePoolDefaults{
+			ServiceAccount: nodeSA,
+			OauthScopes:    []string{cloudPlatformScope},
+			Management:     &container.NodeManagement{AutoRepair: true, AutoUpgrade: true},
+		},
+	}
+}
+
+// clusterAutoscalingMatches reports whether the cluster's autoscaler has node
+// auto-provisioning as the Cluster wants it: off, or on within its limits
+// with nodes running as nodeSA.
+func clusterAutoscalingMatches(a *container.ClusterAutoscaling, cl *v1alpha1.Cluster, nodeSA string) bool {
+	nap := napOf(cl)
+	on := a != nil && a.EnableNodeAutoprovisioning
+	if nap == nil || !on {
+		return (nap == nil) == !on
+	}
+	limit := func(resource string) int64 {
+		for _, l := range a.ResourceLimits {
+			if l.ResourceType == resource {
+				return l.Maximum
+			}
+		}
+		return 0
+	}
+	d := a.AutoprovisioningNodePoolDefaults
+	return limit(resourceCPU) == nap.MaxCPU && limit(resourceMemory) == nap.MaxMemoryGB &&
+		d != nil && d.ServiceAccount == nodeSA &&
+		d.Management != nil && d.Management.AutoRepair && d.Management.AutoUpgrade
 }
 
 // endpointsConfig is the control plane's IP endpoints. GKE clusters always
