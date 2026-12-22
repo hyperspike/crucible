@@ -9,8 +9,10 @@ import (
 	"time"
 
 	"golang.org/x/oauth2/google"
+	"google.golang.org/api/compute/v1"
 	"google.golang.org/api/option"
 	run "google.golang.org/api/run/v2"
+	"google.golang.org/api/secretmanager/v1"
 	"k8s.io/apimachinery/pkg/types"
 
 	"hyperspike.io/crucible/api/v1alpha1"
@@ -57,11 +59,20 @@ type runAPI interface {
 // Each execution also carries the Seed's UID, so Launch finds one it
 // started before rather than starting another. The hub keeps nothing in
 // memory: Cloud Run is the record, and survives the hub restarting.
+//
+// With method Instance, the seed runs on the seed instance account init
+// made instead; see instance.go and launchInstance.
 type Launcher struct {
 	project string
 	region  string
 	api     runAPI
 	timeout time.Duration
+
+	// instances and secrets start and read the seed instance, and write
+	// its payload secret, for method Instance.
+	instances instancesAPI
+	secrets   secretsAPI
+	now       func() time.Time
 }
 
 var _ seed.Launcher = (*Launcher)(nil)
@@ -82,15 +93,27 @@ func NewLauncher(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provide
 	if err != nil {
 		return nil, fmt.Errorf("gcp credentials: %w", err)
 	}
-	rs, err := run.NewService(ctx, option.WithTokenSource(ts))
+	o := option.WithTokenSource(ts)
+	rs, err := run.NewService(ctx, o)
 	if err != nil {
 		return nil, fmt.Errorf("cloud run client: %w", err)
 	}
+	cs, err := compute.NewService(ctx, o)
+	if err != nil {
+		return nil, fmt.Errorf("compute client: %w", err)
+	}
+	ss, err := secretmanager.NewService(ctx, o)
+	if err != nil {
+		return nil, fmt.Errorf("secret manager client: %w", err)
+	}
 	return &Launcher{
-		project: pc.Spec.GCP.Project,
-		region:  pc.Spec.Region,
-		api:     &sdkRun{rs.Projects.Locations.Jobs},
-		timeout: DefaultSeedTimeout,
+		project:   pc.Spec.GCP.Project,
+		region:    pc.Spec.Region,
+		api:       &sdkRun{rs.Projects.Locations.Jobs},
+		timeout:   DefaultSeedTimeout,
+		instances: &sdkInstances{&sdkCompute{cs}},
+		secrets:   &sdkSecrets{ss.Projects.Secrets},
+		now:       time.Now,
 	}, nil
 }
 
@@ -99,8 +122,12 @@ func NewLauncher(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provide
 // has an execution for this Seed, as when a status write after the last
 // Launch conflicted, it returns that one instead.
 func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload) (string, error) {
-	if s.Spec.Method != v1alpha1.SeedFunction {
-		return "", fmt.Errorf("seed method %s isn't supported on GCP yet; use Function", s.Spec.Method)
+	switch s.Spec.Method {
+	case v1alpha1.SeedFunction:
+	case v1alpha1.SeedInstance:
+		return l.launchInstance(ctx, s, p)
+	default:
+		return "", fmt.Errorf("seed method %s isn't supported on GCP", s.Spec.Method)
 	}
 	job, err := l.jobName(s.Spec.Function)
 	if err != nil {
@@ -219,6 +246,9 @@ func executionOf(op *run.GoogleLongrunningOperation) (string, error) {
 // status.launchID; one that no longer exists is lost, and the hub runs
 // the job again.
 func (l *Launcher) Poll(ctx context.Context, s *v1alpha1.Seed) (seed.LaunchState, string, error) {
+	if s.Spec.Method == v1alpha1.SeedInstance {
+		return l.pollInstance(ctx, s)
+	}
 	name := s.Status.LaunchID
 	if name == "" {
 		return seed.LaunchLost, "", nil
@@ -260,7 +290,8 @@ func executionState(e *run.GoogleCloudRunV2Execution) (seed.LaunchState, string)
 }
 
 // Cleanup implements seed.Launcher. An execution leaves nothing running
-// once it completes, and Cloud Run keeps its record and logs.
+// once it completes, and Cloud Run keeps its record and logs. The seed
+// instance powers itself off and is used again for the next seed.
 func (l *Launcher) Cleanup(context.Context, *v1alpha1.Seed) error { return nil }
 
 // jobName resolves spec.function to a job's full name in

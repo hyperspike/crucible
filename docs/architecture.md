@@ -145,6 +145,10 @@ Done:
 - The GCP seed job: the seed image runs as a Cloud Run job, which the hub
   runs once per seed with the payload as an override. See
   [Google Cloud](gcp.md#the-seed-job).
+- The GCP seed instance: `crucible account init` makes a stopped VM from a
+  seed image; the hub writes the payload to a secret and starts it, and it
+  runs the seed and powers off. See
+  [Google Cloud](gcp.md#the-seed-instance).
 - The Azure seed job: the seed image runs as a Container Apps job, which the
   hub starts once per seed with the payload in its environment. See
   [Azure](azure.md#the-seed-job).

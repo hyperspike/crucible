@@ -41,6 +41,7 @@ import (
 	"hyperspike.io/crucible/pkg/provider"
 	"hyperspike.io/crucible/pkg/provider/aws"
 	"hyperspike.io/crucible/pkg/provider/digitalocean"
+	"hyperspike.io/crucible/pkg/provider/gcp"
 
 	"hyperspike.io/crucible/pkg/bootstrap"
 	"hyperspike.io/crucible/pkg/seed"
@@ -57,7 +58,9 @@ Usage:
                                                              (on AWS Lambda, serve the function's invocations;
                                                              in a Cloud Run or Container Apps job, read
                                                              $CRUCIBLE_SEED_PAYLOAD; in a DigitalOcean seed
-                                                             Droplet, --droplet reads its user data)
+                                                             Droplet, --droplet reads its user data; in a
+                                                             GCP seed instance, --gce-instance reads its
+                                                             payload secret)
   crucible account init <provider> [flags]                    install the seed in a workload account (aws, gcp, azure)
   crucible keygen [flags]                                     make a seed key: the private key for the seed,
                                                              the public key for its Seeds
@@ -254,6 +257,9 @@ func runSeed(ctx context.Context, args []string) error {
 	keepAccess := fs.Bool("keep-access", false,
 		"keep the seed's own access to the cluster's API server after the install; "+
 			"by default the seed removes it where the cloud lets it (EKS), and takes it back when it next needs it")
+	gceInstance := fs.Bool("gce-instance", false,
+		"run as a GCP seed instance: read the payload from the instance's payload secret, "+
+			"and label the instance with the outcome")
 	_ = fs.Parse(args)
 
 	token, err := readToken(*tokenFile)
@@ -293,6 +299,9 @@ func runSeed(ctx context.Context, args []string) error {
 	}
 	if *ec2Seed {
 		return (&aws.SeedInstance{}).Run(ctx, opts)
+	}
+	if *gceInstance {
+		return (&gcp.SeedInstance{}).Run(ctx, opts)
 	}
 	if onLambda() {
 		serveLambda(ctx, opts)

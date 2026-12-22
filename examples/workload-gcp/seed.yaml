@@ -24,6 +24,9 @@ spec:
   # A Cloud Run job: its name in the ProviderConfig's region, or
   # projects/<project>/locations/<region>/jobs/<job>.
   function: crucible-seed
+  # Or the seed instance `crucible account init gcp --instance-zone` made:
+  #   method: Instance
+  #   image: zones/us-central1-b/instances/crucible-seed
   # The seed's public key, which `crucible account init` prints; the job
   # holds the private key in $CRUCIBLE_SEED_KEY. The hub seals the workload's argocd-agent
   # key to it.
