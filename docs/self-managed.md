@@ -1137,11 +1137,13 @@ before. For each node that isn't on the release, control-plane nodes first:
    cluster takes backups, a snapshot newer than the rollout's start reached
    every target. A cluster asked to skip a minor gets `Upgraded` False,
    `SkipsMinor`, and nothing moves.
-2. **Cordons and drains it**, respecting PodDisruptionBudgets and never
+2. **Has it pull the images**, if it's a control-plane node and the
+   Kubernetes version changes (below).
+3. **Cordons and drains it**, respecting PodDisruptionBudgets and never
    forcing a drain ([with Ceph](on-prem.md#upgrades-with-ceph-running)).
-3. **Orders it**, on its `Node`, as for a backup: an ID, the release, the
+4. **Orders it**, on its `Node`, as for a backup: an ID, the release, the
    method, what kubeadm is to do, and a deadline.
-4. **Waits** until the node is Ready, its kubelet has the release's version,
+5. **Waits** until the node is Ready, its kubelet has the release's version,
    and its agent says it runs the release. Then it uncordons it and moves
    on.
 
@@ -1172,10 +1174,24 @@ before it starts, and refuses a CoreDNS it doesn't know how to migrate, so
 the agent tells it to ignore `CoreDNSMigration` and
 `CoreDNSUnsupportedPlugins`.
 
-A release with the same Kubernetes version runs no kubeadm. The
-control-plane images the new version needs are to be pulled before the node
-is drained, so a slow registry doesn't keep it cordoned; that isn't built
-yet, and kubeadm pulls them itself after the drain.
+A release with the same Kubernetes version runs no kubeadm.
+
+**Images are pulled before the drain**, so a slow registry holds the rollout
+up rather than keeping a node cordoned. Before the operator cordons a
+control-plane node that's to take a new Kubernetes version, it orders it,
+on its `Node`, to pull that version's images
+(`crucible.hyperspike.io/pull-images`: an ID, the version, and a deadline
+of `nodeDeadline`). The agent runs `kubeadm config images pull` for the
+version, from the registry its API server's image came from, and answers
+(`crucible.hyperspike.io/pulled-images`). The operator goes on once it has
+answered, or once the deadline has passed. An error doesn't stop the
+rollout: kubeadm pulls what's missing itself after the drain.
+
+- It's the running root's kubeadm, as the new root isn't written yet.
+  Within a minor its images are the new version's; across one, it may not
+  know the new etcd's, which the new kubeadm then pulls.
+- Workers aren't asked: their kubeadm runs no control plane. Nor are nodes
+  that are reinstalled, which run no kubeadm.
 
 ### When a release is bad
 
@@ -1231,6 +1247,8 @@ a [restore](#restoring).
     answers;
   - every node runs the second release from slot B, and ran kubeadm from
     it;
+  - each control-plane node had pulled the second release's images before
+    it was cordoned;
   - the bad release stops the rollout with `NodeFailed` at the first node,
     and no other node changes;
   - setting the second release again brings that node back.

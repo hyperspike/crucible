@@ -13,7 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crucible_tpm::Tpm;
 use serde::Deserialize;
 
-use crate::{Result, api_proxy, backup, certs, etcd, log, reboot, upgrade};
+use crate::{Result, api_proxy, backup, certs, etcd, images, log, reboot, upgrade};
 
 /// internal/controller/repair.go writes and reads them.
 const MACHINE: &str = "crucible.hyperspike.io/machine";
@@ -40,6 +40,11 @@ const MAC: &str = "crucible.hyperspike.io/mac";
 const RELEASE: &str = "crucible.hyperspike.io/release";
 const UPGRADE: &str = "crucible.hyperspike.io/upgrade";
 const UPGRADED: &str = "crucible.hyperspike.io/upgraded";
+/// The upgrade controller writes the order and reads the answer: a
+/// control-plane node's images for the next Kubernetes version, pulled before
+/// it's cordoned.
+const PULL_IMAGES: &str = "crucible.hyperspike.io/pull-images";
+const PULLED_IMAGES: &str = "crucible.hyperspike.io/pulled-images";
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 
@@ -158,6 +163,19 @@ pub fn start(
                     }
                 });
             }
+            if let Ok(Orders { pull: Some(order), .. }) = &orders
+                && control_plane
+            {
+                let path = path.clone();
+                images::start(order.clone(), move |done| {
+                    let answer = serde_json::to_string(&done).map(Some);
+                    if let Err(e) =
+                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(PULLED_IMAGES, a)])))
+                    {
+                        log(&format!("can't say how pulling images went ({}): {e}", done.id));
+                    }
+                });
+            }
             if let Ok(Orders { remove_member: Some(name), .. }) = &orders
                 && control_plane
             {
@@ -224,6 +242,8 @@ struct Orders {
     backup: Option<backup::Order>,
     /// A release to move to.
     upgrade: Option<upgrade::Order>,
+    /// The images of a Kubernetes version to pull before that.
+    pull: Option<images::Order>,
     /// Whether kubelet says the node is Ready.
     ready: bool,
     /// The certificates to renew.
@@ -262,6 +282,7 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
         remove_member: removal(&found, now),
         backup: snapshot(&found, now),
         upgrade: upgrading(&found, now),
+        pull: pulling(&found, now),
         ready,
         renew: renewal(&found, now),
     })
@@ -313,6 +334,17 @@ fn upgrading(annotations: &BTreeMap<String, String>, now: u64) -> Option<upgrade
         id: String,
     }
     let answered = annotations.get(UPGRADED).and_then(|a| serde_json::from_str::<Answered>(a).ok());
+    (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
+}
+
+/// The images to pull, if the order hasn't been answered or run out.
+fn pulling(annotations: &BTreeMap<String, String>, now: u64) -> Option<images::Order> {
+    let order: images::Order = serde_json::from_str(annotations.get(PULL_IMAGES)?).ok()?;
+    #[derive(Deserialize)]
+    struct Answered {
+        id: String,
+    }
+    let answered = annotations.get(PULLED_IMAGES).and_then(|a| serde_json::from_str::<Answered>(a).ok());
     (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
 }
 
@@ -394,6 +426,21 @@ mod tests {
         let late = order.1.replace("1001", "1000");
         assert_eq!(given(&[(UPGRADE, &late)]), None, "it ran out");
         assert_eq!(given(&[(UPGRADE, "{")]), None);
+    }
+
+    #[test]
+    fn images_are_pulled_until_it_is_answered_or_late() {
+        let given = |annotations: &[(&str, &str)]| {
+            let annotations = annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            pulling(&annotations, 1000).map(|o| o.id)
+        };
+        let order = (PULL_IMAGES, r#"{"id":"p1","before":1001,"kubernetes":"1.37.4"}"#);
+        assert_eq!(given(&[order]), Some("p1".into()));
+        assert_eq!(given(&[order, (PULLED_IMAGES, r#"{"id":"p1"}"#)]), None, "it's done");
+        assert_eq!(given(&[order, (PULLED_IMAGES, r#"{"id":"p1","error":"no"}"#)]), None, "it failed");
+        assert_eq!(given(&[order, (PULLED_IMAGES, r#"{"id":"p0"}"#)]), Some("p1".into()));
+        assert_eq!(given(&[(PULL_IMAGES, r#"{"id":"p1","before":1000,"kubernetes":"1.37.4"}"#)]), None, "it ran out");
+        assert_eq!(given(&[(PULL_IMAGES, "{")]), None);
     }
 
     #[test]

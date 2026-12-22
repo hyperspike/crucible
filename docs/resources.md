@@ -288,6 +288,14 @@ later is reinstalled with the release it's meant to have. A node counts as
 upgraded once it reports the release's kernel and root, is Ready, and its
 kubelet is the release's version; then it's uncordoned.
 
+A control-plane node that's to take a new Kubernetes version pulls that
+version's control-plane images first, while it still runs its pods, so a
+slow registry doesn't keep it cordoned. The operator orders it on the
+`Node` (`crucible.hyperspike.io/pull-images`) and cordons it once its agent
+answers (`crucible.hyperspike.io/pulled-images`), or after `nodeDeadline`.
+A pull that fails doesn't stop the rollout: kubeadm pulls the images itself
+after the drain.
+
 `status.release` says what each node runs and which are being upgraded,
 and the `Upgraded` condition how the rollout stands:
 
@@ -295,7 +303,7 @@ and the `Upgraded` condition how the rollout stands:
 | --- | --- |
 | `UpToDate` | Every node runs the release. |
 | `RollingOut` | Nodes are being drained or taking it. |
-| `Waiting` | For a node to be Ready, for one to renew its certificates, or, with backups on, for a snapshot newer than the rollout's start before the first control-plane node. |
+| `Waiting` | For a node to be Ready, for one to renew its certificates or pull its images, or, with backups on, for a snapshot newer than the rollout's start before the first control-plane node. |
 | `VersionMismatch` | The release's Kubernetes isn't of `spec.version`. |
 | `SkipsMinor` | It's more than one minor ahead of a node's kubelet. Go one minor at a time. |
 | `NodeFailed` | A node refused the release, couldn't be drained, or wasn't back on it, Ready, by its deadline. The rollout stops there, and the node stays cordoned. |

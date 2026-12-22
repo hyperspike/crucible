@@ -643,7 +643,7 @@ fn uuid() -> uuid::Uuid {
 }
 
 /// A Kubernetes version as releases have it: 1.37.4, with no v.
-fn is_version(v: &str) -> bool {
+pub(crate) fn is_version(v: &str) -> bool {
     let parts: Vec<&str> = v.split('.').collect();
     parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }

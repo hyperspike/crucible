@@ -52,6 +52,9 @@ const (
 	// mirrorPod marks a static pod's mirror, which can't be evicted.
 	mirrorPod = "kubernetes.io/config.mirror"
 
+	// orderIDFormat makes an order's ID of a time.
+	orderIDFormat = "20060102T150405Z"
+
 	kubeadmApply = "apply"
 	kubeadmNode  = "node"
 
@@ -238,6 +241,13 @@ func (r *UpgradeReconciler) roll(ctx context.Context, c *v1alpha1.Cluster, nodes
 		// A node renewing its certificates isn't upgraded until it's done.
 		if _, ok := s.node.Annotations[v1alpha1.AnnotationRenewCertificates]; ok {
 			return waiting(fmt.Sprintf("Waiting for node %s to renew its certificates.", s.node.Name))
+		}
+	}
+	for _, s := range next {
+		why, perr := r.pullFirst(ctx, c, s, now)
+		if why != "" || perr != nil {
+			err = errors.Join(err, perr)
+			return waiting(why)
 		}
 	}
 	deadline := now.Add(up.NodeDeadlineOrDefault())
@@ -441,6 +451,60 @@ func follow(o v1alpha1.NodeUpgradeOrder, s nodeState, rel *v1alpha1.NodeRelease,
 	return ""
 }
 
+// pullFirst has a control-plane node that's to take a new Kubernetes version
+// pull that version's images while it still runs pods, so that a slow
+// registry holds the rollout up, not a cordoned node. It says why to wait, or
+// "" once the node has answered or the order has run out: kubeadm pulls what's
+// missing itself, after the drain. Workers' kubeadm runs no control plane,
+// and a node that's reinstalled runs no kubeadm, so neither is asked.
+func (r *UpgradeReconciler) pullFirst(ctx context.Context, c *v1alpha1.Cluster, s nodeState,
+	now time.Time) (string, error) {
+	rel, up := c.Spec.SelfManaged.Release, c.Spec.SelfManaged.Upgrade
+	if !s.controlPlane() || kubelet(s.node) == rel.Kubernetes || method(up, s) == v1alpha1.UpgradeReinstall {
+		return "", nil
+	}
+	// One order a rollout: the same version again, later, is pulled again.
+	id := "pull-" + rel.Kubernetes
+	if started := c.Status.Release.Started; started != nil {
+		id += "-" + started.UTC().Format(orderIDFormat)
+	}
+	log := logf.FromContext(ctx).WithValues("node", s.node.Name, "kubernetes", rel.Kubernetes)
+	why := fmt.Sprintf("Waiting for node %s to pull the images of Kubernetes %s before it's drained.",
+		s.node.Name, rel.Kubernetes)
+	var order v1alpha1.ImagePullOrder
+	if json.Unmarshal([]byte(s.node.Annotations[v1alpha1.AnnotationPullImages]), &order) != nil || order.ID != id {
+		raw, err := json.Marshal(v1alpha1.ImagePullOrder{
+			ID: id, Before: now.Add(up.NodeDeadlineOrDefault()).Unix(), Kubernetes: rel.Kubernetes,
+		})
+		if err != nil {
+			return why, err
+		}
+		n := s.node
+		patch := client.MergeFrom(n.DeepCopy())
+		if n.Annotations == nil {
+			n.Annotations = map[string]string{}
+		}
+		n.Annotations[v1alpha1.AnnotationPullImages] = string(raw)
+		if err := r.Client.Patch(ctx, n, patch); err != nil {
+			return why, fmt.Errorf("order %s to pull images: %w", n.Name, err)
+		}
+		log.Info("ordered a node to pull the images of its next Kubernetes version", "id", id)
+		return why, nil
+	}
+	var answer v1alpha1.ImagePullReport
+	if json.Unmarshal([]byte(s.node.Annotations[v1alpha1.AnnotationPulledImages]), &answer) == nil && answer.ID == id {
+		if answer.Error != "" {
+			log.Info("a node couldn't pull its images first; kubeadm pulls them after the drain", "error", answer.Error)
+		}
+		return "", nil
+	}
+	if now.Unix() >= order.Before {
+		log.Info("a node didn't pull its images in time; kubeadm pulls them after the drain")
+		return "", nil
+	}
+	return why, nil
+}
+
 // backedUpSince says whether a snapshot newer than t reached every target.
 func backedUpSince(c *v1alpha1.Cluster, t time.Time) bool {
 	b := c.Status.Backup
@@ -526,7 +590,7 @@ func evictable(p *corev1.Pod) bool {
 func (r *UpgradeReconciler) order(ctx context.Context, c *v1alpha1.Cluster, s nodeState, nodes []nodeState,
 	before, now time.Time) (string, error) {
 	rel, up := c.Spec.SelfManaged.Release, c.Spec.SelfManaged.Upgrade
-	id := now.UTC().Format("20060102T150405Z")
+	id := now.UTC().Format(orderIDFormat)
 	n := s.node
 	patch := client.MergeFrom(n.DeepCopy())
 	if n.Annotations == nil {
@@ -605,7 +669,8 @@ func (r *UpgradeReconciler) finish(ctx context.Context, n *corev1.Node) error {
 	if n.Annotations[annotationCordoned] == cordonedByUs {
 		n.Spec.Unschedulable = false
 	}
-	for _, a := range []string{annotationCordoned, annotationUpgradingUntil, v1alpha1.AnnotationUpgrade} {
+	for _, a := range []string{annotationCordoned, annotationUpgradingUntil, v1alpha1.AnnotationUpgrade,
+		v1alpha1.AnnotationPullImages, v1alpha1.AnnotationPulledImages} {
 		delete(n.Annotations, a)
 	}
 	return client.IgnoreNotFound(r.Client.Patch(ctx, n, patch))
@@ -615,8 +680,10 @@ func (r *UpgradeReconciler) finish(ctx context.Context, n *corev1.Node) error {
 // person to look at. Repair may have it once its deadline has passed.
 func (r *UpgradeReconciler) cancel(ctx context.Context, n *corev1.Node) error {
 	patch := client.MergeFrom(n.DeepCopy())
-	delete(n.Annotations, v1alpha1.AnnotationUpgrade)
-	delete(n.Annotations, annotationUpgradingUntil)
+	for _, a := range []string{v1alpha1.AnnotationUpgrade, annotationUpgradingUntil,
+		v1alpha1.AnnotationPullImages, v1alpha1.AnnotationPulledImages} {
+		delete(n.Annotations, a)
+	}
 	return client.IgnoreNotFound(r.Client.Patch(ctx, n, patch))
 }
 

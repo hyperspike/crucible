@@ -79,11 +79,20 @@ pub(crate) fn run(args: &[&str]) -> Result<()> {
 
 /// Runs a kubeadm of another root, as an upgrade does with the new slot's.
 pub(crate) fn run_with(kubeadm: &Path, args: &[&str]) -> Result<()> {
+    output_with(kubeadm, args).map(drop)
+}
+
+/// Runs kubeadm as `run` does, and returns what it printed.
+pub(crate) fn output(args: &[&str]) -> Result<String> {
+    output_with(Path::new("/usr/bin/kubeadm"), args)
+}
+
+fn output_with(kubeadm: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new(kubeadm).args(args).stdin(Stdio::null()).output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     print!("{text}");
     if output.status.success() {
-        return Ok(());
+        return Ok(text.into_owned());
     }
     // Its preflight checks list every kernel option that's fine as well.
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.contains("enabled\x1b[0m")).collect();
