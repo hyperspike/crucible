@@ -45,7 +45,12 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const FIND: Duration = Duration::from_secs(120);
 /// Where the root is kept until it's checked. A tmpfs.
 const ROOT: &str = "/run/root.erofs";
-const INSTALLER: &str = "/images/installer.efi";
+/// The installer's name, where the boot server serves it: under /images/ for
+/// blank machines, and under /images/<kernel digest>/ for a machine whose
+/// Machine names another release. The release's root and kernel are next to
+/// it.
+const INSTALLER: &str = "/installer.efi";
+const IMAGES: &str = "/images";
 
 nix::ioctl_read_bad!(block_size, 0x1268, libc::c_int);
 
@@ -184,9 +189,10 @@ fn install(
         );
     }
     let mut out = BufWriter::new(File::create(ROOT)?);
-    let tree = verity::copy(release.blocks, &release.root, &mut server.get("images/root.erofs")?, &mut out)?;
+    let mut root = server.get(&format!("{}/root.erofs", server.images))?;
+    let tree = verity::copy(release.blocks, &release.root, &mut root, &mut out)?;
     out.into_inner()?;
-    let kernel = server.get_small("images/kernel.signed.efi", 256 << 20)?;
+    let kernel = server.get_small(&format!("{}/kernel.signed.efi", server.images), 256 << 20)?;
     kernel::check(&kernel, &release.kernel)?;
     log("fetched and checked the release");
 
@@ -264,6 +270,8 @@ fn recovery_record() -> Result<Option<Vec<u8>>> {
 /// The boot server, on the network it was found on.
 struct Server {
     base: String,
+    /// Where its release is, under the base: images, or images/<digest>.
+    images: String,
     agent: ureq::Agent,
 }
 
@@ -290,7 +298,8 @@ impl Server {
     }
 
     fn new(name: String, mac: String, lease: &Lease) -> Result<Self> {
-        let base = base(&lease.url)?.to_string();
+        let (base, images) = base(&lease.url)?;
+        let (base, images) = (base.to_string(), images.to_string());
         let interface = Interface {
             name,
             mac,
@@ -306,7 +315,7 @@ impl Server {
             .max_redirects(0)
             .build()
             .into();
-        Ok(Self { base, agent })
+        Ok(Self { base, images, agent })
     }
 
     fn get(&self, path: &str) -> Result<impl Read + use<>> {
@@ -333,9 +342,23 @@ fn mac(nic: &crucible_net::Nic) -> String {
 }
 
 /// The server's root, from where it serves this installer.
-fn base(url: &str) -> Result<&str> {
-    let base = url.strip_suffix(INSTALLER).filter(|b| b.starts_with("http://") && b.len() > 7);
-    base.ok_or_else(|| format!("{url:?} isn't a crucible boot server").into())
+/// The boot server the installer came from, and where its release is there,
+/// without the slashes: `http://10.9.0.2/images/installer.efi` is
+/// `http://10.9.0.2` and `images`.
+fn base(url: &str) -> Result<(&str, &str)> {
+    let found = url.strip_suffix(INSTALLER).and_then(|dir| {
+        let base = match dir.strip_suffix(IMAGES) {
+            Some(base) => base,
+            None => {
+                let (images, digest) = dir.rsplit_once('/')?;
+                let hex = digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit());
+                images.strip_suffix(IMAGES).filter(|_| hex)?
+            }
+        };
+        let images = &dir[base.len() + 1..];
+        (base.starts_with("http://") && base.len() > 7).then_some((base, images))
+    });
+    found.ok_or_else(|| format!("{url:?} isn't a crucible boot server").into())
 }
 
 fn log(msg: &str) {
@@ -354,9 +377,16 @@ mod tests {
 
     #[test]
     fn the_server_is_where_the_installer_came_from() {
-        assert_eq!(base("http://10.9.0.2:8080/images/installer.efi").unwrap(), "http://10.9.0.2:8080");
-        for bad in ["", "/images/installer.efi", "http:///images/installer.efi", "http://10.9.0.2/ipxe.efi"] {
+        assert_eq!(base("http://10.9.0.2:8080/images/installer.efi").unwrap(), ("http://10.9.0.2:8080", "images"));
+        // A machine whose Machine names a release gets that one's.
+        let digest = "ab".repeat(32);
+        let release = format!("http://10.9.0.2/images/{digest}/installer.efi");
+        assert_eq!(base(&release).unwrap(), ("http://10.9.0.2", format!("images/{digest}").as_str()));
+        let short = "http://10.9.0.2/images/abc/installer.efi";
+        for bad in ["", "/images/installer.efi", "http:///images/installer.efi", "http://10.9.0.2/ipxe.efi", short] {
             assert!(base(bad).is_err(), "{bad}");
         }
+        assert!(base(&format!("http://10.9.0.2/other/{digest}/installer.efi")).is_err());
+        assert!(base(&format!("http:///images/{digest}/installer.efi")).is_err());
     }
 }
