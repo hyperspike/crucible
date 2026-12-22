@@ -1157,6 +1157,13 @@ way round isn't.
 - `kubeadm upgrade node` on every other node, control plane first, then
   workers.
 
+kubeadm upgrades neither CoreDNS nor kube-proxy: the cluster's config
+disables both, as CoreDNS is crucible's add-on and Cilium replaces
+kube-proxy. `kubeadm upgrade apply` still checks the `coredns` Deployment
+before it starts, and refuses a CoreDNS it doesn't know how to migrate, so
+the agent tells it to ignore `CoreDNSMigration` and
+`CoreDNSUnsupportedPlugins`.
+
 A release with the same Kubernetes version runs no kubeadm. The
 control-plane images the new version needs are to be pulled before the node
 is drained, so a slow registry doesn't keep it cordoned; that isn't built

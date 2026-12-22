@@ -565,7 +565,17 @@ fn run_kubeadm(booted: &Booted, slot: Slot, release: &Release, how: Kubeadm, ver
         let kubeadm = Path::new(NEXT_ROOT).join("usr/bin/kubeadm");
         let target = format!("v{version}");
         let args: &[&str] = match how {
-            Kubeadm::Apply => &["upgrade", "apply", &target, "--yes"],
+            // CoreDNS is crucible's add-on, not kubeadm's: the cluster's
+            // config disables kubeadm's, so it's never upgraded here. kubeadm
+            // still looks at the coredns Deployment before it starts, and
+            // refuses a version it doesn't know how to migrate.
+            Kubeadm::Apply => &[
+                "upgrade",
+                "apply",
+                &target,
+                "--yes",
+                "--ignore-preflight-errors=CoreDNSMigration,CoreDNSUnsupportedPlugins",
+            ],
             _ => &["upgrade", "node"],
         };
         let ran = kubeadm::run_with(&kubeadm, args);
