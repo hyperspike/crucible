@@ -116,7 +116,8 @@ The server ends the session, whatever comes of it, and then checks that:
 1. the signature is the AK's, `extraData` is right, the quote covers exactly
    those PCRs, and `pcrs` hash to its digest;
 2. PCR 14 says that the node runs this site's config, and hasn't had its
-   secrets yet;
+   secrets yet. A node that asks for `backup` and nothing else may have
+   closed it once, as one that runs has (see [Backups](#backups));
 3. the event log replays to PCRs 0 to 7, and leaves none of them unexplained;
 4. every program the firmware loaded, according to PCR 4, is a node kernel of
    the current release or, during an upgrade, of the one before. The log's
@@ -250,7 +251,11 @@ machine config as `backupServers`, a list like `secrets`, and nowhere else:
    `backupSize`, the SHA-256 of the sealed snapshot, 32 bytes in base64, and
    its size in bytes. `backup` in the answer is a token for that snapshot
    alone, for 30 minutes. A machine has one token at a time: attesting
-   again ends the one it had.
+   again ends the one it had. The node has long closed PCR 14, so for this,
+   and only when it asks for nothing else, the server takes the PCR closed
+   once as well as open. The token is no secret: it puts one snapshot under
+   this machine's name, and anything with root on a control-plane node has
+   etcd's data and the cluster's keys already.
 2. It sends the snapshot with `PUT /v1/backups/<token>`, once: the token is
    spent whether that works or not.
 3. The server checks that it has that digest and size, and that its
