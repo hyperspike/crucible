@@ -13,10 +13,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -337,6 +339,20 @@ func TestMachinesInACluster(t *testing.T) {
 	g.Expect(m.Status.CertificateIssuer).To(Equal("CN=a maker"))
 	g.Expect(m.Status.Serial).To(Equal("S1"))
 	refused("nobody accepted it")
+
+	// The boot server gives the machine its Machine's release, by its MAC.
+	mac, err := net.ParseMAC(testMAC)
+	g.Expect(err).NotTo(HaveOccurred())
+	machines := Cluster{Client: c, Namespace: namespace}
+	g.Expect(machines.Release(ctx, mac)).To(BeEmpty())
+	m.Spec.Release = strings.Repeat("2", 64)
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	g.Expect(machines.Release(ctx, mac)).To(Equal(m.Spec.Release))
+	g.Expect(machines.Release(ctx, net.HardwareAddr{2, 0, 0, 0, 0, 9})).To(BeEmpty(), "another machine")
+	m = get()
+	m.Spec.Release = ""
+	g.Expect(c.Update(ctx, m)).To(Succeed())
+	m = get()
 
 	orders := func() Orders {
 		code, orders := w.orders(g, Facts{Serial: "S1", MACs: []string{testMAC}}, nil)

@@ -35,7 +35,16 @@ type ProxyDHCP struct {
 	Address netip.Addr
 	// Installer is the URL of the signed installer kernel.
 	Installer *url.URL
-	Log       *slog.Logger
+	// InstallerFor picks a machine's own, if it isn't nil.
+	InstallerFor InstallerFor
+	Log          *slog.Logger
+}
+
+func (p *ProxyDHCP) installer(mac net.HardwareAddr) *url.URL {
+	if p.InstallerFor != nil {
+		return p.InstallerFor(mac)
+	}
+	return p.Installer
 }
 
 // Reply is the answer to a request, or nil when it isn't ours to answer.
@@ -57,7 +66,7 @@ func (p *ProxyDHCP) Reply(req *dhcpv4.DHCPv4) (*dhcpv4.DHCPv4, error) {
 		dhcpv4.WithBroadcast(true),
 		dhcpv4.WithOption(dhcpv4.OptServerIdentifier(p.Address.AsSlice())),
 		dhcpv4.WithOption(dhcpv4.OptClassIdentifier(httpClient)),
-		dhcpv4.WithOption(dhcpv4.OptBootFileName(p.Installer.String())),
+		dhcpv4.WithOption(dhcpv4.OptBootFileName(p.installer(req.ClientHWAddr).String())),
 	)
 }
 
@@ -100,5 +109,5 @@ func (p *ProxyDHCP) handle(conn net.PacketConn, _ net.Addr, req *dhcpv4.DHCPv4) 
 		log.Error("answer a boot request", "error", err)
 		return
 	}
-	log.Info("offered the installer", "url", p.Installer.String())
+	log.Info("offered the installer", "url", reply.BootFileNameOption())
 }

@@ -73,6 +73,8 @@ type DHCP struct {
 	LeaseTime time.Duration
 	// Installer is the URL of the signed installer kernel.
 	Installer *url.URL
+	// InstallerFor picks a machine's own, if it isn't nil.
+	InstallerFor InstallerFor
 	// Nodes returns the nodes' leases. It's called for every request, so a
 	// new machine config counts at once.
 	Nodes func() ([]site.Lease, error)
@@ -373,9 +375,16 @@ func (d *DHCP) answer(req *dhcpv4.DHCPv4, kind dhcpv4.MessageType, address netip
 	if wantsInstaller(req) {
 		mods = append(mods,
 			dhcpv4.WithOption(dhcpv4.OptClassIdentifier(httpClient)),
-			dhcpv4.WithOption(dhcpv4.OptBootFileName(d.Installer.String())))
+			dhcpv4.WithOption(dhcpv4.OptBootFileName(d.installer(req.ClientHWAddr).String())))
 	}
 	return dhcpv4.NewReplyFromRequest(req, mods...)
+}
+
+func (d *DHCP) installer(mac net.HardwareAddr) *url.URL {
+	if d.InstallerFor != nil {
+		return d.InstallerFor(mac)
+	}
+	return d.Installer
 }
 
 // nodes are the nodes' leases. A machine config that's wrong is logged when

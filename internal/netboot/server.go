@@ -22,8 +22,13 @@ type Server struct {
 	// Address is this server's on that interface, with the port to serve
 	// files on. Nil takes the interface's first IPv4 address and port 80.
 	Address *netip.AddrPort
-	// Images is the directory the node image was built into.
+	// Images is the directory the node image was built into, and the other
+	// releases' directories in it (see Releases).
 	Images string
+	// Release returns the kernel digest of the release that the Machine with
+	// a network card's address names, or "" for the default. Nil gives
+	// every machine the default.
+	Release func(mac net.HardwareAddr) (string, error)
 	// Machines is the directory with each machine's config.
 	Machines string
 	// Attest gives nodes their secrets, at the same address. Optional.
@@ -58,15 +63,24 @@ func (s *Server) Run(ctx context.Context) error {
 	// No limit on writing: a slow network may need minutes for a root.
 	files := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	installer := &url.URL{Scheme: "http", Host: address.String(), Path: InstallerPath}
+	releases, err := Releases(s.Images)
+	if err != nil {
+		return err
+	}
+	served := map[string]bool{}
+	for _, r := range releases {
+		served[r.Kernel] = true
+	}
+	installerFor := installers(installer, served, s.Release, s.Log.Warn)
 	var dhcp func(context.Context, string) error
 	switch s.DHCP {
 	case DHCPProxy, "":
-		dhcp = (&ProxyDHCP{Address: address.Addr(), Installer: installer, Log: s.Log}).Serve
+		dhcp = (&ProxyDHCP{Address: address.Addr(), Installer: installer, InstallerFor: installerFor, Log: s.Log}).Serve
 	case DHCPServe:
 		if s.Serve == nil {
 			return errors.New("DHCP serve needs its configuration")
 		}
-		s.Serve.Address, s.Serve.Installer = address.Addr(), installer
+		s.Serve.Address, s.Serve.Installer, s.Serve.InstallerFor = address.Addr(), installer, installerFor
 		if !s.Serve.Subnet.IsValid() {
 			if s.Serve.Subnet, err = s.subnet(address.Addr()); err != nil {
 				return err
