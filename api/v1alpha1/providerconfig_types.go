@@ -72,6 +72,16 @@ type AzureConfig struct {
 	ResourceGroup string `json:"resourceGroup"`
 }
 
+// DigitalOceanConfig holds DigitalOcean-specific settings.
+type DigitalOceanConfig struct {
+	// project is the DigitalOcean project, by name or ID, that crucible
+	// puts its DOKS clusters, NAT gateways and seed Droplets in. It must
+	// already exist. Unset, they land in the team's default project.
+	// +kubebuilder:validation:MinLength=1
+	// +optional
+	Project string `json:"project,omitempty"`
+}
+
 // ProviderConfigSpec defines a cloud account and how to reach it.
 // +kubebuilder:validation:XValidation:rule="self.provider != 'AWS' || has(self.aws)",message="aws is required for provider AWS"
 // +kubebuilder:validation:XValidation:rule="self.provider != 'GCP' || has(self.gcp)",message="gcp is required for provider GCP"
@@ -102,6 +112,10 @@ type ProviderConfigSpec struct {
 	// azure settings, required when provider is Azure.
 	// +optional
 	Azure *AzureConfig `json:"azure,omitempty"`
+
+	// digitalOcean settings, for provider DigitalOcean.
+	// +optional
+	DigitalOcean *DigitalOceanConfig `json:"digitalOcean,omitempty"`
 }
 
 // ProviderConfigStatus defines the observed state of ProviderConfig.

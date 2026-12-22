@@ -76,6 +76,13 @@ func (c *networks) ensure(ctx context.Context, n *v1alpha1.Network) error {
 		return err
 	}
 	region := c.p.regionOf(n)
+	// VPCs belong to no project, but the NAT gateway is made in the
+	// ProviderConfig's. Look it up first, so a project that can't be found
+	// stops the Network before anything is made.
+	projectID, err := c.p.project.ID(ctx)
+	if err != nil {
+		return err
+	}
 	if st.vpc == nil {
 		vpc, err := c.p.network.CreateVPC(ctx, &godo.VPCCreateRequest{
 			Name:        n.Name,
@@ -100,6 +107,8 @@ func (c *networks) ensure(ctx context.Context, n *v1alpha1.Network) error {
 			Region: region,
 			Size:   natSize,
 			VPCs:   []*godo.IngressVPC{{VpcUUID: st.vpc.ID, DefaultGateway: true}},
+			// "" is the team's default project.
+			ProjectID: projectID,
 		})
 		if err != nil {
 			return fmt.Errorf("create NAT gateway for VPC %s: %w", st.vpc.Name, err)

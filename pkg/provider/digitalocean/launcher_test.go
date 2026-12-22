@@ -171,6 +171,41 @@ func TestLaunchCreatesDropletWithUserData(t *testing.T) {
 	}
 }
 
+func TestLaunchPutsDropletInProject(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeDroplets()
+	projects := newFakeProjects()
+	l := newTestLauncher(f)
+	l.project = &project{api: projects, name: prodProject}
+	s, p := testSeed(), testPayload(t)
+
+	id, err := l.Launch(ctx, s, p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, _ := strconv.Atoi(id)
+	if got := projects.projectOf(dropletURN(n)); got != prodProjectID {
+		t.Errorf("Droplet in project %q, want %s", got, prodProjectID)
+	}
+	// Launching again finds the same Droplet, and leaves it there.
+	if again, err := l.Launch(ctx, s, p); err != nil || again != id || len(f.droplets) != 1 ||
+		projects.projectOf(dropletURN(n)) != prodProjectID {
+		t.Errorf("relaunch: %q, %v, %d Droplets", again, err, len(f.droplets))
+	}
+
+	// A project that doesn't exist stops the launch before a Droplet is
+	// made.
+	f = newFakeDroplets()
+	l = newTestLauncher(f)
+	l.project = &project{api: projects, name: "staging"}
+	if _, err := l.Launch(ctx, s, p); err == nil || !strings.Contains(err.Error(), "does not exist") {
+		t.Errorf("got %v, want a missing project error", err)
+	}
+	if len(f.droplets) != 0 {
+		t.Error("made a Droplet")
+	}
+}
+
 func TestLaunchRefuses(t *testing.T) {
 	l := newTestLauncher(newFakeDroplets())
 	p := testPayload(t)
@@ -292,6 +327,14 @@ func TestNewLauncherNeedsToken(t *testing.T) {
 	}
 	if _, err := NewLauncher(context.Background(), pc, provider.Credentials{Source: v1alpha1.CredentialsSecret, Token: "t"}); err != nil {
 		t.Error(err)
+	}
+	pc.Spec.DigitalOcean = &v1alpha1.DigitalOceanConfig{Project: prodProject}
+	l, err := NewLauncher(context.Background(), pc, provider.Credentials{Source: v1alpha1.CredentialsSecret, Token: "t"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := l.(*Launcher).project.name; got != prodProject {
+		t.Errorf("project %q, want %s", got, prodProject)
 	}
 }
 

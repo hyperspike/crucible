@@ -336,6 +336,90 @@ func TestClusterRefusesBadRanges(t *testing.T) {
 	}
 }
 
+func TestProject(t *testing.T) {
+	ctx := context.Background()
+	f := newFakeDO()
+	p := f.inProject(prodProject)
+	n := network()
+	ensureReady(t, p.Networks(), n)
+	for _, g := range f.nats {
+		if g.ProjectID != prodProjectID {
+			t.Errorf("NAT gateway in project %q, want %s", g.ProjectID, prodProjectID)
+		}
+	}
+	cl := cluster()
+	ensureReady(t, p.Clusters(), cl)
+	urn := clusterURN(cl.Status.ExternalID)
+	if got := f.projectOf(urn); got != prodProjectID {
+		t.Errorf("cluster in project %s, want %s", got, prodProjectID)
+	}
+
+	// Nothing to do on a second pass.
+	assigns := f.assigns
+	ensureReady(t, p.Clusters(), fresh(cl))
+	if f.assigns != assigns {
+		t.Errorf("a second pass assigned %d times", f.assigns-assigns)
+	}
+
+	// A cluster moved out of its project is moved back.
+	f.place(urn, defaultProjectID)
+	obs, err := p.Clusters().Observe(ctx, cl)
+	if err != nil || obs.UpToDate || !strings.Contains(obs.Message, "not in project prod") {
+		t.Errorf("observed %+v, %v; want the project as drift", obs, err)
+	}
+	ensureReady(t, p.Clusters(), cl)
+	if got := f.projectOf(urn); got != prodProjectID {
+		t.Errorf("cluster in project %s after Update, want %s", got, prodProjectID)
+	}
+
+	// A project can be named by its ID too.
+	byID := f.inProject(prodProjectID)
+	f.place(urn, defaultProjectID)
+	ensureReady(t, byID.Clusters(), cl)
+	if got := f.projectOf(urn); got != prodProjectID {
+		t.Errorf("cluster in project %s, want %s", got, prodProjectID)
+	}
+
+	// Without a project, nothing is moved.
+	f.place(urn, defaultProjectID)
+	assigns = f.assigns
+	ensureReady(t, f.provider().Clusters(), cl)
+	if f.assigns != assigns || f.projectOf(urn) != defaultProjectID {
+		t.Errorf("moved a cluster without a project: %d assigns, in %s", f.assigns-assigns, f.projectOf(urn))
+	}
+}
+
+func TestProjectMustExist(t *testing.T) {
+	const twin = "twin"
+	ctx := context.Background()
+	for _, tc := range []struct{ name, project, want string }{
+		{"by name", "staging", `project "staging" does not exist`},
+		{"by ID", "22222222-2222-4222-8222-222222222222", "does not exist"},
+		{"two of a name", twin, `are all called "twin"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeDO()
+			f.projects = append(f.projects, godo.Project{ID: "a-twin", Name: twin}, godo.Project{ID: "b-twin", Name: twin})
+			p := f.inProject(tc.project)
+			if _, err := provider.Ensure(ctx, p.Networks(), network()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("network: got %v, want %q", err, tc.want)
+			}
+			if len(f.vpcs) != 0 {
+				t.Error("made a VPC")
+			}
+			// A Network made before the project was named, and a Cluster
+			// in it, which isn't made either.
+			ensureReady(t, f.provider().Networks(), network())
+			if _, err := provider.Ensure(ctx, p.Clusters(), cluster()); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("cluster: got %v, want %q", err, tc.want)
+			}
+			if len(f.clusters) != 0 {
+				t.Error("made a cluster")
+			}
+		})
+	}
+}
+
 func TestClusterNeedsItsNetwork(t *testing.T) {
 	p := newFakeDO().provider()
 	if _, err := provider.Ensure(context.Background(), p.Clusters(), cluster()); err == nil || !strings.Contains(err.Error(), "does not exist") {

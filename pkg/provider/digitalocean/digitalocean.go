@@ -46,6 +46,9 @@ type Provider struct {
 	region  string
 	network networkAPI
 	doks    doksAPI
+	// project is the ProviderConfig's project, which the cluster and NAT
+	// gateway go in.
+	project *project
 }
 
 var _ provider.Provider = (*Provider)(nil)
@@ -79,7 +82,7 @@ func New(_ context.Context, pc *v1alpha1.ProviderConfig, creds provider.Credenti
 	c := godo.NewFromToken(token)
 	c.UserAgent = "crucible " + c.UserAgent
 	api := sdkAPI{c}
-	return &Provider{region: pc.Spec.Region, network: api, doks: api}, nil
+	return &Provider{region: pc.Spec.Region, network: api, doks: api, project: &project{api: api, name: projectOf(pc)}}, nil
 }
 
 // Networks implements provider.Provider.

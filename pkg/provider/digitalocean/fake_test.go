@@ -37,6 +37,8 @@ func apiErr(status int, msg string) error {
 func notFound() error { return apiErr(http.StatusNotFound, "not found") }
 
 type fakeDO struct {
+	*fakeProjects
+
 	mu sync.Mutex
 	n  int
 
@@ -58,15 +60,25 @@ type fakeDO struct {
 
 func newFakeDO() *fakeDO {
 	return &fakeDO{
-		vpcs:     map[string]*godo.VPC{},
-		nats:     map[string]*godo.VPCNATGateway{},
-		clusters: map[string]*godo.KubernetesCluster{},
-		busy:     map[string]godo.KubernetesClusterStatusState{},
-		versions: []string{"1.36.4-do.0", "1.37.1-do.0", newest137, "1.37.2-do.0", slug138},
+		fakeProjects: newFakeProjects(),
+		vpcs:         map[string]*godo.VPC{},
+		nats:         map[string]*godo.VPCNATGateway{},
+		clusters:     map[string]*godo.KubernetesCluster{},
+		busy:         map[string]godo.KubernetesClusterStatusState{},
+		versions:     []string{"1.36.4-do.0", "1.37.1-do.0", newest137, "1.37.2-do.0", slug138},
 	}
 }
 
-func (f *fakeDO) provider() *Provider { return &Provider{region: testRegion, network: f, doks: f} }
+func (f *fakeDO) provider() *Provider {
+	return &Provider{region: testRegion, network: f, doks: f, project: &project{api: f.fakeProjects}}
+}
+
+// inProject is the provider with its ProviderConfig naming project.
+func (f *fakeDO) inProject(project string) *Provider {
+	p := f.provider()
+	p.project.name = project
+	return p
+}
 
 func (f *fakeDO) id(prefix string) string {
 	f.n++
@@ -166,7 +178,7 @@ func (f *fakeDO) CreateNATGateway(_ context.Context, req *godo.VPCNATGatewayRequ
 	}
 	g := &godo.VPCNATGateway{
 		ID: f.id("nat"), Name: req.Name, Type: req.Type, Region: req.Region, Size: req.Size,
-		VPCs: req.VPCs, State: "STATE_NEW",
+		VPCs: req.VPCs, State: "STATE_NEW", ProjectID: req.ProjectID,
 	}
 	f.nats[g.ID] = g
 	return clone(g), nil
@@ -285,6 +297,7 @@ func (f *fakeDO) CreateCluster(_ context.Context, req *godo.KubernetesClusterCre
 		kc.NodePools = append(kc.NodePools, f.newPool(np))
 	}
 	f.clusters[kc.ID] = kc
+	f.place(clusterURN(kc.ID), "")
 	f.busy[kc.ID] = godo.KubernetesClusterStatusProvisioning
 	return clone(kc), nil
 }
@@ -501,4 +514,91 @@ func (f *fakeDO) poolNames(cluster string) []string {
 		out = append(out, np.Name)
 	}
 	return out
+}
+
+// --- projectAPI ---
+
+const (
+	defaultProjectID = "00000000-0000-4000-8000-000000000000"
+	prodProjectID    = "11111111-1111-4111-8111-111111111111"
+	prodProject      = "prod"
+)
+
+// fakeProjects is the Projects API over a map: every resource is in one
+// project, the default one unless it was assigned to another.
+type fakeProjects struct {
+	mu       sync.Mutex
+	projects []godo.Project
+	// in is the project each resource's URN is in.
+	in map[string]string
+	// assigns counts AssignResources calls.
+	assigns int
+}
+
+func newFakeProjects() *fakeProjects {
+	return &fakeProjects{
+		projects: []godo.Project{
+			{ID: defaultProjectID, Name: "first-project", IsDefault: true},
+			{ID: prodProjectID, Name: prodProject},
+		},
+		in: map[string]string{},
+	}
+}
+
+// place puts a new resource in a project, or the default one.
+func (f *fakeProjects) place(urn, project string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if project == "" {
+		project = defaultProjectID
+	}
+	f.in[urn] = project
+}
+
+func (f *fakeProjects) projectOf(urn string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.in[urn]
+}
+
+func (f *fakeProjects) ListProjects(context.Context) ([]godo.Project, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.projects), nil
+}
+
+func (f *fakeProjects) GetProject(_ context.Context, id string) (*godo.Project, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, p := range f.projects {
+		if p.ID == id {
+			return &p, nil
+		}
+	}
+	return nil, notFound()
+}
+
+func (f *fakeProjects) ListProjectResources(_ context.Context, id string) ([]godo.ProjectResource, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []godo.ProjectResource
+	for _, urn := range slices.Sorted(maps.Keys(f.in)) {
+		if f.in[urn] == id {
+			out = append(out, godo.ProjectResource{URN: urn})
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeProjects) AssignResources(_ context.Context, id string, urns ...string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.assigns++
+	if !slices.ContainsFunc(f.projects, func(p godo.Project) bool { return p.ID == id }) {
+		return notFound()
+	}
+	for _, u := range urns {
+		f.in[u] = id
+	}
+	return nil
 }

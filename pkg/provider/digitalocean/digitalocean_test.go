@@ -106,6 +106,14 @@ func TestNew(t *testing.T) {
 	if p.(*Provider).region != testRegion {
 		t.Error("region not set")
 	}
+	pc.Spec.DigitalOcean = &v1alpha1.DigitalOceanConfig{Project: prodProject}
+	p, err = New(ctx, pc, provider.Credentials{Source: v1alpha1.CredentialsSecret, Token: "from-secret"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.(*Provider).project.name; got != prodProject {
+		t.Errorf("project %q, want %s", got, prodProject)
+	}
 }
 
 func TestKubeconfig(t *testing.T) {

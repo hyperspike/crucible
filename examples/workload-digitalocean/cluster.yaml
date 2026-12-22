@@ -14,6 +14,10 @@ metadata:
 spec:
   provider: DigitalOcean
   region: nyc3
+  # Put the cluster and its NAT gateway in a project that exists, rather
+  # than the team's default one.
+  # digitalOcean:
+  #   project: prod
   credentials:
     # The seed ignores this and uses the token the hub launched it with.
     # It writes the cluster's own token, from the Seed's clusterToken,

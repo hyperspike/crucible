@@ -45,6 +45,35 @@ picked it. DOKS sets both when it creates the cluster, and can't change them.
 
 A VPC is regional, so a Network's `zones` has no effect.
 
+### Projects
+
+Unless told otherwise, resources land in the team's default project. A
+ProviderConfig can name a project, by name or ID, that it puts them in
+instead:
+
+```yaml
+spec:
+  provider: DigitalOcean
+  digitalOcean:
+    project: prod
+```
+
+The project must already exist: crucible never creates or deletes one. If
+crucible can't find the project, or two projects have its name, nothing new
+is made, and the error says why. With a project named:
+
+- the DOKS cluster is moved into it as soon as it's created, and moved back
+  if someone moves it out (this shows as drift until then);
+- a Network's NAT gateway is made in it. A NAT gateway that was made before
+  the project was named stays where it is;
+- a seed Droplet goes in the project of the Seed's ProviderConfig, on the
+  hub.
+
+crucible doesn't assign VPCs to the project, because the VPC API has no
+project to set, or the load balancers and volumes that a cluster's
+workloads make, which crucible doesn't own. Taking a project out of a
+ProviderConfig leaves everything where it is.
+
 The API server is public: DOKS has no private endpoint, so a Cluster's
 `endpointAccess` must be `Public`. Any other value is reported as
 unsupported.
@@ -132,7 +161,8 @@ crucible bootstrap -f examples/hub-digitalocean --cluster hub \
 
 DigitalOcean can't create tokens through its API, so you make each one
 yourself, as a custom-scoped token with Kubernetes and VPC access (the
-control panel adds the scopes those depend on). DigitalOcean's scopes cover
+control panel adds the scopes those depend on), and project read and update
+access if its ProviderConfig names a project. DigitalOcean's scopes cover
 every resource of a kind in the team, not one cluster's, so a cluster's
 token can reach other clusters in the same team. What a token of its own
 gives you is revocation: you can revoke one cluster's token without breaking
@@ -184,9 +214,10 @@ seed clusters in.
 The Seed's ProviderConfig is the workload's team, with a token in a Secret
 that can create, read and delete Droplets, read images and snapshots, create
 and read tags, and create what the seed creates: Kubernetes clusters, VPCs
-and NAT gateways. Its `region` is where the seed Droplet runs. The Seed
-names the seed image's ID (or a slug) as `image`, and the cluster's own
-token as `clusterToken`:
+and NAT gateways. If either ProviderConfig names a project, the token also
+needs to read and update projects. The ProviderConfig's `region` is where
+the seed Droplet runs. The Seed names the seed image's ID (or a slug) as
+`image`, and the cluster's own token as `clusterToken`:
 
 ```yaml
 spec:
@@ -263,7 +294,5 @@ With `deletionPolicy: Delete`:
 
 ## Not yet
 
-- Assigning resources to a DigitalOcean project: they land in the team's
-  default project.
 - Workload nodes: DOKS's cluster autoscaler scales node pools, and Karpenter
   has no DigitalOcean provider.
