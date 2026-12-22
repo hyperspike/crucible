@@ -261,7 +261,7 @@ need:
 | 1. Boot | The kernel options above, which are easiest to add while the kernel config is being written |
 | 2. Kubernetes with Cilium and Multus | Interfaces named by role, the CNI directories, and `config/addons/baremetal/` with Cilium, Multus, Whereabouts and CoreDNS |
 | 4. Network install | `storageDisks` on the `Machine`, and the storage checks in the site survey |
-| 6. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, and RBD and CephFS StorageClasses |
+| 6. Ceph's replication on its own network | lvm2 in the image, the cluster-side definition, the Rook add-on, RBD and CephFS StorageClasses, and TopoLVM for node-local volumes |
 | 7. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
 | 8. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
 

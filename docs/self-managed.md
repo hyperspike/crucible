@@ -1843,7 +1843,7 @@ The image carries what these stacks need on the host:
 | For | On the host |
 | --- | --- |
 | Every CSI driver | udevd and its database, `/dev/disk/by-*` |
-| LVM; Rook OSDs in some layouts | lvm2, with udev sync and udev rules; dmeventd for thin pools and RAID |
+| LVM, TopoLVM; Rook OSDs in some layouts | lvm2, with udev sync and udev rules; dmeventd for thin pools and RAID |
 | Multipath | multipathd, its udev rules, `/etc/multipath.conf` |
 | iSCSI CSI drivers (Longhorn, democratic-csi, Trident and others) | iscsid and `iscsiadm`, and a per-node initiator name |
 | NVMe over Fabrics | nvme-cli and a per-node host NQN |
@@ -2168,7 +2168,8 @@ network add to each milestone is in the
 6. **Rook, with Ceph's replication on its own network.** Done when a volume
    survives losing any one node, replication traffic stays on the storage
    interface, and a rolling reboot under load loses no writes. An iSCSI CSI
-   driver with multipath, and LVM thin volumes, are tested here too.
+   driver with multipath, and LVM thin volumes through TopoLVM, are tested
+   here too.
 7. **Rook, with Ceph's client traffic on that network as well.** Done when
    CSI mounts use the storage interface and survive a monitor failover.
 8. **An on-prem hub, and day 2.** The bare metal provider and the
