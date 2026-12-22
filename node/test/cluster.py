@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Makes a cluster of four blank VMs, and checks that it survives a reboot and
 the loss of any one of its three control-plane nodes, that broken nodes are
-repaired, and that it's restored from a snapshot after losing all three.
+repaired, that kubeadm's certificates are renewed, and that it's restored from
+a snapshot after losing all three.
 
-    cluster.py <image dir> <key dir> [servers | router] [outages] [repairs] [powers] [replacements] [restores]
+    cluster.py <image dir> <key dir> [servers | router] [outages] [repairs] [powers] [replacements] [renewals]
+        [restores]
 
 Without a part it runs them all, one after the other, on one cluster:
 restores last, as it leaves one control-plane node of three. The
@@ -33,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import urllib.request
 from collections import Counter
@@ -994,6 +997,114 @@ def replacements(program, cluster, checks, nodes, step):
         operator.stop()
 
 
+def renewals(program, cluster, checks, nodes, step):
+    """With renewBefore longer than a year, every control-plane node is due at
+    once. While one is off, none renews. Once it's back, each renews kubeadm's
+    certificates in turn, and the cluster takes writes throughout."""
+    expire, renew = "crucible.hyperspike.io/certificates-expire", "crucible.hyperspike.io/renew-certificates"
+    control_planes = nodes[:len(CONTROL_PLANES)]
+    first, *_, off = control_planes
+    rest = [n for n in nodes if n is not off]
+    cluster.ask(first.name)
+
+    def annotations(name):
+        return cluster.get(f"/api/v1/nodes/{name}")["metadata"].get("annotations", {})
+
+    def expiries():
+        found = {n.name: json.loads(annotations(n.name)[expire]) for n in nodes}
+        year = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 300 * 86400))
+        for name, e in found.items():
+            assert e["time"] > year, f"{name}'s earliest certificate, {e['file']}, runs out at {e['time']}"
+        return found
+    before = eventually("every node says when its certificates run out", expiries, nodes)
+    step("every node says when its certificates run out")
+
+    def ready(name, want):
+        conditions = cluster.get(f"/api/v1/nodes/{name}")["status"]["conditions"]
+        status = next(c["status"] for c in conditions if c["type"] == "Ready")
+        assert (status == "True") == want, f"{name} is Ready: {status}"
+
+    off.vm.stop()
+    eventually(f"{off.name} isn't Ready", lambda: ready(off.name, False), rest)
+    cluster.apply(json.dumps({
+        "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "Cluster",
+        "metadata": {"name": CLUSTER_NAME, "namespace": "default"},
+        "spec": {"role": "Hub", "version": KUBERNETES[1:].rsplit(".", 1)[0],
+                 "selfManaged": {"certificates": {"renewBefore": "9000h"}}}}))
+    operator = Operator(program, cluster, "Off")
+    try:
+        time.sleep(90)
+        for n in rest:
+            n.check()
+            assert renew not in annotations(n.name), f"{n.name} was ordered to renew with {off.name} off"
+        assert expiries() == before, "a node renewed with a control-plane node off"
+        step(f"no control-plane node renews while {off.name} is off")
+
+        # The cluster takes writes all the while, through whichever API
+        # server answers: one restarting turns its clients away.
+        cluster.apply(json.dumps({"apiVersion": "v1", "kind": "ConfigMap", "data": {"n": "0"},
+                                  "metadata": {"name": "renewing", "namespace": "default"}}))
+        stop, failed, written = threading.Event(), [], [0]
+
+        def write():
+            while not stop.is_set():
+                errors = []
+                for name in CONTROL_PLANES:
+                    request = urllib.request.Request(
+                        f"https://{NODES[name]}:6443/api/v1/namespaces/default/configmaps/renewing", method="PATCH",
+                        data=json.dumps({"data": {"n": str(written[0])}}).encode(),
+                        headers={"Content-Type": "application/merge-patch+json"})
+                    try:
+                        with urllib.request.urlopen(request, context=cluster.tls, timeout=5):
+                            written[0] += 1
+                            break
+                    except OSError as e:
+                        errors.append(f"{name}: {e}")
+                else:
+                    failed.append((time.strftime("%H:%M:%S"), errors))
+                time.sleep(1)
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+
+        off.start()
+        eventually(f"{off.name} is Ready again", lambda: ready(off.name, True), nodes)
+        renewed = set()
+
+        def one_more(count):
+            ordered = [n.name for n in control_planes if renew in annotations(n.name)]
+            assert len(ordered) <= 1, f"{ordered} were ordered to renew at once"
+            now = expiries()
+            renewed.update(n for n in CONTROL_PLANES if now[n]["time"] > before[n]["time"])
+            assert len(renewed) >= count, f"only {sorted(renewed)} renewed"
+        for count in range(1, len(control_planes) + 1):
+            eventually(f"{count} control-plane nodes renew", lambda c=count: one_more(c), nodes)
+        operator.stop()  # it would go on: they're all still within renewBefore
+        stop.set()
+        writer.join()
+    except AssertionError:
+        print("--- crucible-operator ---", operator.log.read_text()[-6000:], sep="\n")
+        raise
+    finally:
+        operator.stop()
+    for n in control_planes:
+        assert "renewed kubeadm's certificates" in n.vm.output(), f"{n.name} never said it renewed"
+    assert not failed, f"no API server took a write at {failed[:3]}"
+    assert written[0] > 60, f"only {written[0]} writes"
+    step("each control-plane node renewed in turn, and the cluster took writes throughout")
+
+    # Each API server serves its new certificate, so it was restarted.
+    for n in control_planes:
+        with socket.create_connection((n.address, 6443), timeout=5) as s:
+            served = cluster.tls.wrap_socket(s, server_hostname=n.address).getpeercert()
+        after = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.strptime(served["notAfter"], "%b %d %H:%M:%S %Y %Z"))
+        assert after > before[n.name]["time"], f"{n.name}'s API server serves a certificate until {after}"
+    status = cluster.get(f"/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters/{CLUSTER_NAME}")["status"]
+    valid = next(c for c in status["conditions"] if c["type"] == "CertificatesValid")
+    assert valid["status"] == "True", valid
+    eventually("kube-system is ready", checks.system, nodes)
+    step("each API server serves its renewed certificate, and the Cluster says they're valid")
+
+
 def restores(program, cluster, checks, nodes, step):
     """Snapshots of etcd go to a site server and to a bucket. Once every
     control-plane node is lost, a seed restores the cluster from one onto a new
@@ -1121,7 +1232,7 @@ def restores(program, cluster, checks, nodes, step):
 # What to do to the cluster once it's made. None needs another, and restores
 # leaves only one control-plane node.
 PARTS = {"outages": outages, "repairs": repairs, "powers": powers, "replacements": replacements,
-         "restores": restores}
+         "renewals": renewals, "restores": restores}
 
 
 class Checks:
