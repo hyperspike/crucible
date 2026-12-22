@@ -241,7 +241,7 @@ func (c *clusters) controlPlaneRole(cl *v1alpha1.Cluster) roleSpec {
 	return roleSpec{
 		name:        controlPlaneRoleName(cl.Name),
 		description: "EKS control plane of crucible Cluster " + cl.Name,
-		trust:       c.p.serviceTrust("eks", "sts:AssumeRole", "sts:TagSession"),
+		trust:       c.p.serviceTrust("eks", actAssumeRole, "sts:TagSession"),
 		managed:     []string{c.p.policyARN("AmazonEKSClusterPolicy")},
 		tags:        tags(cl, cl.Name, tagRole, "control-plane"),
 	}

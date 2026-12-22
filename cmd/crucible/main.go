@@ -39,6 +39,7 @@ import (
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/pkg/provider"
+	"hyperspike.io/crucible/pkg/provider/aws"
 	"hyperspike.io/crucible/pkg/provider/digitalocean"
 
 	"hyperspike.io/crucible/pkg/bootstrap"
@@ -247,6 +248,9 @@ func runSeed(ctx context.Context, args []string) error {
 	droplet := fs.Bool("droplet", false,
 		"run as a DigitalOcean seed Droplet: read the token and payload from the Droplet's user data, "+
 			"and tag the Droplet with the outcome")
+	ec2Seed := fs.Bool("ec2", false,
+		"run as an AWS seed instance: read the payload from the instance's user data and the seed key from SSM, "+
+			"and tag the instance with the outcome")
 	keepAccess := fs.Bool("keep-access", false,
 		"keep the seed's own access to the cluster's API server after the install; "+
 			"by default the seed removes it where the cloud lets it (EKS), and takes it back when it next needs it")
@@ -286,6 +290,9 @@ func runSeed(ctx context.Context, args []string) error {
 	}
 	if *droplet {
 		return (&digitalocean.SeedDroplet{}).Run(ctx, opts)
+	}
+	if *ec2Seed {
+		return (&aws.SeedInstance{}).Run(ctx, opts)
 	}
 	if onLambda() {
 		serveLambda(ctx, opts)

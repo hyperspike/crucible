@@ -137,7 +137,7 @@ func (a *accountInit) run(ctx context.Context, opts AccountOptions) (*AccountRes
 	roleARN, err := a.p.ensureRoleOf(ctx, roleSpec{
 		name:        limitName(opts.Function, 64),
 		description: "crucible seed function " + opts.Function + ": creates the account's clusters",
-		trust:       a.p.serviceTrust("lambda", "sts:AssumeRole"),
+		trust:       a.p.serviceTrust("lambda", actAssumeRole),
 		managed:     []string{a.p.policyARN("service-role/AWSLambdaBasicExecutionRole")},
 		inline:      map[string]string{seedPolicyName: a.p.seedPolicy()},
 		tags: map[string]string{
@@ -170,12 +170,20 @@ func (a *accountInit) run(ctx context.Context, opts AccountOptions) (*AccountRes
 	return &AccountResult{FunctionARN: fnARN, RoleARN: roleARN, PublicKey: key.PublicKey(), HubPolicy: string(b)}, nil
 }
 
-func (a *accountInit) check(opts AccountOptions) error {
-	if !arn.IsARN(opts.HubRole) {
-		return fmt.Errorf("the hub's role %q is not an ARN", opts.HubRole)
+// checkHubRole checks that the hub's role is an IAM role's ARN.
+func checkHubRole(role string) error {
+	if !arn.IsARN(role) {
+		return fmt.Errorf("the hub's role %q is not an ARN", role)
 	}
-	if r, _ := arn.Parse(opts.HubRole); r.Service != "iam" || !strings.HasPrefix(r.Resource, "role/") {
-		return fmt.Errorf("%s is not an IAM role", opts.HubRole)
+	if r, _ := arn.Parse(role); r.Service != "iam" || !strings.HasPrefix(r.Resource, "role/") {
+		return fmt.Errorf("%s is not an IAM role", role)
+	}
+	return nil
+}
+
+func (a *accountInit) check(opts AccountOptions) error {
+	if err := checkHubRole(opts.HubRole); err != nil {
+		return err
 	}
 	// <account>.dkr.ecr.<region>.amazonaws.com/<repo>[:tag|@digest]
 	host, _, _ := strings.Cut(opts.Image, "/")
@@ -385,7 +393,7 @@ func (p *Provider) seedPolicy() string {
 				"iam:UpdateAssumeRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy",
 				"iam:GetRolePolicy", "iam:PutRolePolicy", "iam:DeleteRolePolicy",
 				"iam:ListAttachedRolePolicies", "iam:ListRolePolicies", "iam:ListInstanceProfilesForRole",
-				"iam:RemoveRoleFromInstanceProfile", "iam:PassRole",
+				"iam:RemoveRoleFromInstanceProfile", actPassRole,
 			},
 			Resource: fmt.Sprintf("arn:%s:iam::%s:role/crucible-*", pa, acct),
 		},

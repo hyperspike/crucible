@@ -251,6 +251,14 @@ const (
 	stringEquals     = "StringEquals"
 	stringLike       = "StringLike"
 	servicePrincipal = "Service"
+
+	actAssumeRole             = "sts:AssumeRole"
+	actPassRole               = "iam:PassRole"
+	actRunInstances           = "ec2:RunInstances"
+	actTerminateInstances     = "ec2:TerminateInstances"
+	actDescribeInstances      = "ec2:DescribeInstances"
+	actDescribeSecurityGroups = "ec2:DescribeSecurityGroups"
+	keyCreateAction           = "ec2:CreateAction"
 )
 
 // policyDoc is an IAM policy document.
@@ -283,7 +291,7 @@ func policy(stmts ...statement) policyDoc {
 // serviceTrust lets an AWS service assume a role.
 func (p *Provider) serviceTrust(service string, actions ...string) string {
 	if len(actions) == 0 {
-		actions = []string{"sts:AssumeRole"}
+		actions = []string{actAssumeRole}
 	}
 	return policy(statement{
 		Effect:    allow,

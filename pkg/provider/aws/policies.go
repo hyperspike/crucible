@@ -62,8 +62,8 @@ func (p *Provider) ciliumENIPolicy(cluster, region, vpcID string) string {
 			Sid:    "CiliumDescribe",
 			Effect: allow,
 			Action: []string{
-				"ec2:DescribeInstances", "ec2:DescribeInstanceTypes", "ec2:DescribeNetworkInterfaces",
-				"ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups", "ec2:DescribeSubnets", "ec2:DescribeVpcs",
+				actDescribeInstances, "ec2:DescribeInstanceTypes", "ec2:DescribeNetworkInterfaces",
+				"ec2:DescribeRouteTables", actDescribeSecurityGroups, "ec2:DescribeSubnets", "ec2:DescribeVpcs",
 			},
 			Resource: "*",
 		},
@@ -83,7 +83,7 @@ func (p *Provider) ciliumENIPolicy(cluster, region, vpcID string) string {
 			Resource: eni,
 			Condition: map[string]any{
 				stringEquals: map[string]any{
-					"ec2:CreateAction":                      "CreateNetworkInterface",
+					keyCreateAction:                         "CreateNetworkInterface",
 					"aws:RequestTag/" + v1alpha1.TagCluster: cluster,
 				},
 			},
@@ -140,7 +140,7 @@ func (p *Provider) ciliumENIPolicy(cluster, region, vpcID string) string {
 func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 	pa, acct := p.partition, p.account
 	const clusterNameTag = "aws:RequestTag/eks:eks-cluster-name"
-	launch := []string{"ec2:RunInstances", "ec2:CreateFleet"}
+	launch := []string{actRunInstances, "ec2:CreateFleet"}
 	ownedTag := "kubernetes.io/cluster/" + cluster
 	ec2ARN := func(res string) string { return fmt.Sprintf("arn:%s:ec2:%s:*:%s", pa, region, res) }
 	instanceProfiles := fmt.Sprintf("arn:%s:iam::%s:instance-profile/*", pa, acct)
@@ -199,7 +199,7 @@ func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 			Condition: map[string]any{
 				// A list in a condition means any of its values.
 				stringEquals: mergeAny(requestTagsOwned, map[string]any{
-					"ec2:CreateAction": []string{"RunInstances", "CreateFleet", "CreateLaunchTemplate"},
+					keyCreateAction: []string{"RunInstances", "CreateFleet", "CreateLaunchTemplate"},
 				}),
 				stringLike: nodePoolRequested,
 			},
@@ -224,7 +224,7 @@ func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 			Sid:       "AllowScopedDeletion",
 			Effect:    allow,
 			Resource:  []string{ec2ARN("instance/*"), ec2ARN("launch-template/*")},
-			Action:    []string{"ec2:TerminateInstances", "ec2:DeleteLaunchTemplate"},
+			Action:    []string{actTerminateInstances, "ec2:DeleteLaunchTemplate"},
 			Condition: map[string]any{stringEquals: resourceOwned, stringLike: nodePoolTagged},
 		},
 		statement{
@@ -232,9 +232,9 @@ func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 			Effect:   allow,
 			Resource: "*",
 			Action: []string{
-				"ec2:DescribeCapacityReservations", "ec2:DescribeImages", "ec2:DescribeInstances",
+				"ec2:DescribeCapacityReservations", "ec2:DescribeImages", actDescribeInstances,
 				"ec2:DescribeInstanceTypeOfferings", "ec2:DescribeInstanceTypes", "ec2:DescribeLaunchTemplates",
-				"ec2:DescribeSecurityGroups", "ec2:DescribeSpotPriceHistory", "ec2:DescribeSubnets",
+				actDescribeSecurityGroups, "ec2:DescribeSpotPriceHistory", "ec2:DescribeSubnets",
 				"ec2:DescribeAvailabilityZones",
 			},
 			Condition: map[string]any{stringEquals: map[string]any{"aws:RequestedRegion": region}},
@@ -261,7 +261,7 @@ func (p *Provider) karpenterControllerPolicy(cluster, region string) string {
 			Sid:       "AllowPassingInstanceRole",
 			Effect:    allow,
 			Resource:  p.roleARN(karpenterNodeRoleName(cluster)),
-			Action:    "iam:PassRole",
+			Action:    actPassRole,
 			Condition: map[string]any{stringEquals: map[string]any{"iam:PassedToService": p.servicePrincipal("ec2")}},
 		},
 		statement{

@@ -14,8 +14,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/arn"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/credentials/stscreds"
+	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	"github.com/aws/aws-sdk-go-v2/service/lambda"
 	lambdatypes "github.com/aws/aws-sdk-go-v2/service/lambda/types"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -45,7 +48,8 @@ type lambdaAPI interface {
 }
 
 // Launcher runs seeds as a Lambda function installed in the workload
-// account. The hub's credentials need lambda:InvokeFunction on that
+// account (method Function), or as an EC2 instance from the seed AMI
+// (method Instance; see launchInstance). The hub's credentials need lambda:InvokeFunction on that
 // function and nothing else, granted by the function's resource policy;
 // the function's own role creates the cluster.
 //
@@ -61,9 +65,13 @@ type Launcher struct {
 	accountID string
 	region    string
 	newClient func(region string) lambdaAPI
-	runs      *lambdaRuns
-	deadline  time.Duration
-	wait      time.Duration
+	// newEC2 builds an EC2 client with the launcher role's credentials,
+	// for method Instance.
+	newEC2   func(region string) seedEC2API
+	runs     *lambdaRuns
+	deadline time.Duration
+	wait     time.Duration
+	now      func() time.Time
 }
 
 var _ seed.Launcher = (*Launcher)(nil)
@@ -102,6 +110,13 @@ func NewLauncher(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provide
 	if err != nil {
 		return nil, fmt.Errorf("aws config: %w", err)
 	}
+	// A seed instance is launched in the workload account, which takes a
+	// role there: EC2 has no resource policies to let another account's
+	// role launch instances. The role can launch only the seed.
+	launcherCfg := cfg.Copy()
+	launcherCfg.Credentials = aws.NewCredentialsCache(stscreds.NewAssumeRoleProvider(
+		sts.NewFromConfig(cfg), launcherRoleARN(pc.Spec.Region, pc.Spec.AWS.AccountID),
+		func(o *stscreds.AssumeRoleOptions) { o.RoleSessionName = "crucible-hub" }))
 	return &Launcher{
 		accountID: pc.Spec.AWS.AccountID,
 		region:    pc.Spec.Region,
@@ -110,16 +125,27 @@ func NewLauncher(ctx context.Context, pc *v1alpha1.ProviderConfig, creds provide
 			c.Region = region
 			return lambda.NewFromConfig(c)
 		},
+		newEC2: func(region string) seedEC2API {
+			c := launcherCfg.Copy()
+			c.Region = region
+			return ec2.NewFromConfig(c)
+		},
 		runs:     defaultRuns,
 		deadline: DefaultSeedDeadline,
 		wait:     defaultInvokeWait,
+		now:      time.Now,
 	}, nil
 }
 
-// Launch implements seed.Launcher. It returns the function's ARN.
+// Launch implements seed.Launcher. It returns the function's ARN, or the
+// seed instance's ID.
 func (l *Launcher) Launch(ctx context.Context, s *v1alpha1.Seed, p seed.Payload) (string, error) {
-	if s.Spec.Method != v1alpha1.SeedFunction {
-		return "", fmt.Errorf("seed method %s isn't supported on AWS yet; use Function", s.Spec.Method)
+	switch s.Spec.Method {
+	case v1alpha1.SeedFunction, "":
+	case v1alpha1.SeedInstance:
+		return l.launchInstance(ctx, s, p)
+	default:
+		return "", fmt.Errorf("seed method %s isn't supported on AWS; use Function or Instance", s.Spec.Method)
 	}
 	fn, err := l.functionARN(s.Spec.Function)
 	if err != nil {
@@ -225,7 +251,10 @@ func functionError(out *lambda.InvokeOutput) string {
 }
 
 // Poll implements seed.Launcher.
-func (l *Launcher) Poll(_ context.Context, s *v1alpha1.Seed) (seed.LaunchState, string, error) {
+func (l *Launcher) Poll(ctx context.Context, s *v1alpha1.Seed) (seed.LaunchState, string, error) {
+	if s.Spec.Method == v1alpha1.SeedInstance {
+		return l.pollInstance(ctx, s)
+	}
 	l.runs.mu.Lock()
 	run, ok := l.runs.m[seed.LaunchKey(s)]
 	l.runs.mu.Unlock()
@@ -241,8 +270,11 @@ func (l *Launcher) Poll(_ context.Context, s *v1alpha1.Seed) (seed.LaunchState, 
 }
 
 // Cleanup implements seed.Launcher. A function leaves nothing behind;
-// the launcher only forgets the seed.
-func (l *Launcher) Cleanup(_ context.Context, s *v1alpha1.Seed) error {
+// the launcher only forgets the seed. A seed instance is terminated.
+func (l *Launcher) Cleanup(ctx context.Context, s *v1alpha1.Seed) error {
+	if s.Spec.Method == v1alpha1.SeedInstance {
+		return l.cleanupInstance(ctx, s)
+	}
 	l.runs.mu.Lock()
 	defer l.runs.mu.Unlock()
 	if run, ok := l.runs.m[seed.LaunchKey(s)]; ok {

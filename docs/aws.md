@@ -118,7 +118,9 @@ does `crucible seed --keep-access`.
 ## The seed function
 
 On AWS a hub bootstraps a workload cluster by invoking a Lambda function
-installed in the workload account (`method: Function`). The function runs
+installed in the workload account (`method: Function`), or by launching an
+instance from a seed AMI (`method: Instance`; see
+[The seed instance](#the-seed-instance)). The function runs
 the seed image (`make seed-image`), which is `crucible seed` plus what it
 installs: the add-ons, crucible-operator, and argocd-agent. Its role holds the
 rights to create the cluster. The hub's role can only invoke it.
@@ -196,6 +198,148 @@ all (it doesn't exist, or the hub isn't allowed to), or when the seed hasn't
 finished two hours after it was launched. If the hub's crucible-operator
 restarts, it invokes the function again, and reserved concurrency keeps the
 two runs apart.
+
+## The seed instance
+
+A seed can also run on an EC2 instance from a seed AMI (`method:
+Instance`), for seeds that outgrow Lambda's limits: 15 minutes per
+invocation, 10 GB of memory, an image from ECR. The instance runs `crucible
+seed --ec2` once, reports its outcome on its own tags, and is terminated by
+the hub once it has succeeded.
+
+The hub still only launches the seed. EC2 can't let a role in another
+account launch instances, so `crucible account init` makes a launcher role
+in the workload account that only the hub's role can assume, and whose
+policy allows exactly one thing: launching one of the seed AMIs, as the
+seed instance's type and role (`iam:PassRole` on that role alone), in the
+seed subnet and security group, with no key pair, IMDSv2 only, and tagged
+as a seed. It can also terminate instances tagged as seeds, and describe
+instances and security groups. It can't read or change an instance's user
+data after launch, attach a key pair or a launch template, or tag anything
+it didn't just launch. The seed AMI only ever reads its user data as a
+payload, never runs it, so the most a compromised hub can do with the seed's
+role is ask for a cluster that matches a spec, as with the function.
+
+### Building the seed AMI
+
+The AMI is an image with systemd, `crucible`, what it installs (`make
+seed-manifests` writes it to `dist/seed`), and the unit
+[`hack/seed-instance/crucible-seed.service`](../hack/seed-instance/crucible-seed.service),
+enabled. It must not run user data: on an image with cloud-init, disable it
+(`touch /etc/cloud/cloud-init.disabled`), because cloud-init runs user data
+that starts with `#!` or `#cloud-config`, gzipped or not, as root, and anyone
+who can launch the AMI would run their own code with the seed's role. Give
+it no SSH keys and no SSM agent: nobody needs to log in to a seed. From an
+Amazon Linux 2023 instance in the region, as root:
+
+```sh
+# on your machine
+GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o crucible ./cmd/crucible
+make seed-manifests
+# copy crucible, dist/seed and the unit to the build instance, then as root:
+install -m 0755 crucible /usr/local/bin/crucible
+mkdir -p /etc/crucible && cp -r seed/. /etc/crucible/
+install -m 0644 crucible-seed.service /etc/systemd/system/
+systemctl enable crucible-seed
+touch /etc/cloud/cloud-init.disabled
+systemctl disable --now amazon-ssm-agent sshd
+rm -f /root/.ssh/authorized_keys /home/*/.ssh/authorized_keys
+# on your machine
+aws ec2 create-image --instance-id <build instance> --name crucible-seed-v0.1.1
+```
+
+The unit exits at once on an instance without user data, such as the one
+the AMI is built on. An AMI is regional: copy it to each region you seed
+clusters in, and run `account init` there.
+
+### Installing it in a workload account
+
+With the workload account's credentials:
+
+```sh
+crucible account init aws --method Instance --region us-east-1 \
+  --ami ami-0123456789abcdef0 --subnet subnet-0abc... \
+  --hub-role arn:aws:iam::111111111111:role/crucible-hub-id-crucible-operator
+```
+
+`--subnet` is where seed instances run. It must reach the internet, as a
+public subnet that gives instances public addresses or a private one with a
+NAT gateway: the seed calls AWS's APIs and the new cluster's endpoint. Give
+`--ami` once for each AMI the hub may launch, such as the old and the new
+one while you upgrade. `account init` creates, or brings in line:
+
+- the role and instance profile `crucible-seed-instance`, which EC2
+  assumes, with the same inline policy as the seed function's role, and
+  `ssm:GetParameter` on the seed key. EKS gives this role an admin access
+  entry on each cluster it creates, which the seed deletes once it has
+  handed over (see
+  [The seed's access to the cluster](#the-seeds-access-to-the-cluster));
+- the seed's private key, as the SSM SecureString parameter
+  `/crucible/seed-instance/key`, which only that role and the account's
+  administrators can read;
+- the security group `crucible-seed-instance` in the subnet's VPC, with no
+  inbound rules. Its tags record the subnet and instance type (`t3.small`,
+  or `--instance-type`) for the hub, which reads them;
+- the role `crucible-seed-launcher`, which only the hub's role can assume,
+  with the policy above.
+
+It prints the launcher role's ARN, the seed's public key for each Seed's
+`publicKey`, and the statement the hub's role needs in the hub's own
+account:
+
+```json
+{
+  "Effect": "Allow",
+  "Action": "sts:AssumeRole",
+  "Resource": "arn:aws:iam::222222222222:role/crucible-seed-launcher"
+}
+```
+
+Run it again to change the AMIs, the subnet, the instance type or the hub:
+it keeps the seed key. It won't adopt a role, instance profile or security
+group of those names that it didn't make.
+
+### On the hub
+
+The ProviderConfig is the same as for the function: the workload account's
+ID and the region, with the hub's own identity. The launcher assumes
+`crucible-seed-launcher` in `spec.aws.accountID`. The Seed names an AMI and
+the seed's public key, which is required, because the user data can be read
+back by the account's administrators:
+
+```yaml
+spec:
+  providerConfigRef:
+    name: prod-use1-seed
+  method: Instance
+  image: ami-0123456789abcdef0
+  publicKey: crucible-seed-public-1:...
+```
+
+### How a seed instance runs
+
+The hub launches the instance with the payload, gzipped, as its user data
+(EC2 takes 16 KiB of it, which is plenty for one cluster), tagged with the
+Seed's launch, and with the launch as the request's client token, so
+launching twice makes one instance. Before launching, it looks for an
+instance with that tag and adopts it. The Seed's `status.launchID` is the
+instance's ID.
+
+The seed reads its key from SSM, opens the payload, creates the cluster with
+the instance's role, installs, and tags its instance
+`crucible.hyperspike.io/seed-outcome: succeeded` or `failed`, with the error
+in `crucible.hyperspike.io/seed-error`. The hub polls for that tag. An
+instance that stops without an outcome, or has none two hours after it was
+launched, has failed. A terminated instance is lost, and the hub launches
+another. Rebooting a seed instance runs the seed again, which is safe,
+unless it has already succeeded.
+
+When the seed has failed, the hub marks the Seed `Failed` and leaves the
+instance for you to look at: its console output (`aws ec2
+get-console-output --instance-id <id>`) has the seed's log. Terminate it
+when you're done. To retry, delete the Seed and create it again. A renewal
+of the agent's certificate launches an instance of its own, and the hub
+terminates it whether the renewal succeeds or not.
 
 ## Installing what EKS would have
 
@@ -384,8 +528,3 @@ With `deletionPolicy: Delete`, resources are deleted in the order AWS needs:
 - a Network's NAT gateways, then their addresses, route tables, subnets,
   internet gateway and VPC. Load balancers or nodes left in the VPC block this, and
   the error says so.
-
-## Not yet
-
-- `method: Instance`: an EC2 instance from a seed AMI. Only `Function` is
-  supported.

@@ -223,8 +223,8 @@ func TestLauncherFunction(t *testing.T) {
 
 	s := testSeed(seedARN)
 	s.Spec.Method = v1alpha1.SeedInstance
-	if _, err := l.Launch(context.Background(), s, seed.Payload{}); err == nil || !strings.Contains(err.Error(), "use Function") {
-		t.Errorf("method Instance: got %v", err)
+	if _, err := l.Launch(context.Background(), s, seed.Payload{}); err == nil || !strings.Contains(err.Error(), "spec.image is required") {
+		t.Errorf("method Instance without an image: got %v", err)
 	}
 	if state, _, _ := l.Poll(context.Background(), testSeed("never")); state != seed.LaunchLost {
 		t.Errorf("unknown seed: %s, want %s", state, seed.LaunchLost)

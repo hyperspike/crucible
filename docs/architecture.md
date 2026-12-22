@@ -62,8 +62,12 @@ seed closes that gap:
   On Azure it is a **Container Apps job**. There the hub could also change
   the job's image, so the seed identity's scope is what bounds it.
 - The alternative is an **instance from the crucible seed AMI**, which runs
-  `crucible seed` and terminates. Launching an instance with a role needs
-  `iam:PassRole`, which gives the hub that role's power, so prefer the
+  `crucible seed` once and is terminated. Launching an instance with a role
+  needs `iam:PassRole`, which would give the hub that role's power. On AWS
+  the hub can only assume a launcher role in the workload account whose
+  policy pins the seed AMIs, instance profile, subnet and security group,
+  and the seed AMI never runs its user data, so the hub still can only ask
+  for a cluster; see [AWS](aws.md#the-seed-instance). Elsewhere, prefer the
   function wherever the cloud has one. DigitalOcean Functions can't hold
   a seed: a function runs for at most 15 minutes, which a DOKS cluster and
   its install often outlast, it can't run a container image, and its built
@@ -143,6 +147,9 @@ Done:
 - The Azure seed job: the seed image runs as a Container Apps job, which the
   hub starts once per seed with the payload in its environment. See
   [Azure](azure.md#the-seed-job).
+- The AWS seed instance: an EC2 instance from the seed AMI, launched
+  through a launcher role that can launch only the seed, for seeds that
+  outgrow Lambda. See [AWS](aws.md#the-seed-instance).
 - The DigitalOcean seed Droplet: the hub creates a Droplet from the seed
   image with the payload and the cluster's own token in its user data, and
   deletes it once the seed has succeeded. See
@@ -171,7 +178,6 @@ Done:
 
 Next:
 
-- [ ] The AWS seed AMI, for `method: Instance`.
 - [ ] A pivot component that installs crucible-operator on the hub, and
   sets up the principal for crucible's agents.
 

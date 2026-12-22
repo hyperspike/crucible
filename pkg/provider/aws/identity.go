@@ -211,7 +211,7 @@ func (p *Provider) podIdentityTrust() string {
 	return policy(statement{
 		Effect:    allow,
 		Principal: map[string]any{servicePrincipal: "pods.eks.amazonaws.com"},
-		Action:    []string{"sts:AssumeRole", "sts:TagSession"},
+		Action:    []string{actAssumeRole, "sts:TagSession"},
 		Condition: map[string]any{stringEquals: map[string]any{"aws:SourceAccount": p.account}},
 	}).String()
 }
