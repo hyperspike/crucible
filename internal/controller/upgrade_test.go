@@ -186,6 +186,26 @@ func TestFollow(t *testing.T) {
 	if got := follow(v1alpha1.NodeUpgradeOrder{ID: "u1", Before: later}, refused, &newRelease, now); !strings.Contains(got, "learner") {
 		t.Errorf("refused: %q", got)
 	}
+	// Reinstalled, its kubelet is new at once, but kubeadm hasn't run yet.
+	reinstall := v1alpha1.NodeUpgradeOrder{ID: "u1", Method: v1alpha1.UpgradeReinstall, Before: later}
+	back := upgradeNode("n", true, true, "v1.35.3", reportOf(newRelease, 1))
+	back.node.Annotations[v1alpha1.AnnotationUpgrade] = `{"id":"u1","method":"Reinstall","kubeadm":"node"}`
+	if got := follow(reinstall, back, &newRelease, now); got != "" {
+		t.Errorf("reinstalled, before kubeadm: %q", got)
+	}
+	reinstall.Before = past
+	if got := follow(reinstall, back, &newRelease, now); !strings.Contains(got, "kubeadm") {
+		t.Errorf("reinstalled, and kubeadm late: %q", got)
+	}
+	back.node.Annotations[v1alpha1.AnnotationUpgraded] = `{"id":"u1"}`
+	if got := follow(reinstall, back, &newRelease, now); got != outcomeDone {
+		t.Errorf("reinstalled, and kubeadm done: %q", got)
+	}
+	back.node.Annotations[v1alpha1.AnnotationUpgrade] = `{"id":"u1","method":"Reinstall","kubeadm":""}`
+	delete(back.node.Annotations, v1alpha1.AnnotationUpgraded)
+	if got := follow(reinstall, back, &newRelease, now); got != outcomeDone {
+		t.Errorf("reinstalled with the same version: %q", got)
+	}
 	notReady := upgradeNode("n", false, false, "v1.35.3", reportOf(newRelease, 2))
 	if got := follow(v1alpha1.NodeUpgradeOrder{ID: "u1", Before: past}, notReady, &newRelease, now); !strings.Contains(got, "isn't Ready") {
 		t.Errorf("not Ready: %q", got)
@@ -205,7 +225,6 @@ func TestPullFirst(t *testing.T) {
 	for _, s := range []nodeState{
 		upgradeNode("w1", false, true, "v1.35.2", old),
 		upgradeNode(cp1Name, true, true, "v1.35.3", old),
-		upgradeNode(cp1Name, true, true, "v1.35.2", reportOf(oldRelease, 1)),
 	} {
 		if why, err := r.pullFirst(ctx, c, s, now); why != "" || err != nil {
 			t.Errorf("%s (kubelet %s, %d slots, ready %t) was asked to pull: %q %v",
@@ -457,8 +476,11 @@ var _ = Describe("upgrades", func() {
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(w1Machine), w1Machine)).To(Succeed())
 		Expect(w1Machine.Spec.Release).To(Equal(rel.Kernel), "an A/B node's Machine names the release too")
 		Expect(w1Machine.Spec.Reinstall).To(BeEmpty())
-		Expect(nodes["w2"].Annotations).NotTo(HaveKey(v1alpha1.AnnotationUpgrade))
 		Expect(nodes["w2"].Annotations[v1alpha1.AnnotationReboot]).To(Equal("boot-w2"))
+		// Its order is for the agent once it's back: the installer runs no
+		// kubeadm.
+		Expect(order("w2").Method).To(Equal(v1alpha1.UpgradeReinstall))
+		Expect(order("w2").Kubeadm).To(Equal(kubeadmNode))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(m), m)).To(Succeed())
 		Expect(m.Spec.Release).To(Equal(rel.Kernel))
 		Expect(m.Spec.Reinstall).To(HavePrefix("upgrade-"))

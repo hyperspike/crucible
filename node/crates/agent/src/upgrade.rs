@@ -64,6 +64,9 @@ pub struct Order {
 pub enum Method {
     Kexec,
     Reboot,
+    /// The operator reboots the node into the installer, which writes the
+    /// release. The agent only runs kubeadm once it's back.
+    Reinstall,
 }
 
 /// What kubeadm is to do before the node switches.
@@ -357,11 +360,44 @@ pub fn follow(
         return;
     }
     if booted.runs(&order.release) {
-        if ready {
-            log(&format!("upgrade {}: runs the release from slot {}", order.id, booted.slot.letter()));
-            let _ = fs::remove_file(STATE);
-            answer(Answer { id: order.id, error: None });
+        if !ready {
+            return;
         }
+        if order.method == Method::Reinstall && order.kubeadm != Kubeadm::Nothing {
+            // Reinstalled: the new root runs, and its kubeadm hasn't. Ready
+            // means kubelet, new, runs the old static pods.
+            let mut taken = TAKEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if taken.as_deref() == Some(&order.id) {
+                return;
+            }
+            *taken = Some(order.id.clone());
+            drop(taken);
+            let spawned = std::thread::Builder::new().name("upgrade".into()).spawn(move || {
+                let error = match kubeadm_reinstalled(&order) {
+                    Ok(()) => {
+                        log(&format!("upgrade {}: kubeadm upgraded the reinstalled node", order.id));
+                        None
+                    }
+                    Err(e) => {
+                        log(&format!("upgrade {}: {e}", order.id));
+                        Some(e.to_string())
+                    }
+                };
+                answer(Answer { id: order.id, error });
+            });
+            if let Err(e) = spawned {
+                log(&format!("can't start an upgrade: {e}"));
+            }
+            return;
+        }
+        log(&format!("upgrade {}: runs the release from slot {}", order.id, booted.slot.letter()));
+        let _ = fs::remove_file(STATE);
+        answer(Answer { id: order.id, error: None });
+        return;
+    }
+    if order.method == Method::Reinstall {
+        // The operator has it start the installer; there's nothing to do
+        // on this release.
         return;
     }
     if booted.awaits_commit() {
@@ -458,6 +494,7 @@ fn upgrade(order: &Order, booted: &Booted, setup: &Setup) -> Result<()> {
     let switched = match order.method {
         Method::Reboot => crate::reboot(&format!("upgrade {}, into slot {}", order.id, target.letter())),
         Method::Kexec => kexec(target, &kernel),
+        Method::Reinstall => Err("a node that's reinstalled doesn't switch slots".into()),
     };
     // Nothing went down: the node stays on this slot.
     let _ = crucible_efi::remove("BootNext", GLOBAL);
@@ -575,28 +612,46 @@ fn run_kubeadm(booted: &Booted, slot: Slot, release: &Release, how: Kubeadm, ver
         mount(Some(&device), NEXT_ROOT, Some("erofs"), flags, None::<&str>)
             .map_err(|e| format!("mount slot {}: {e}", slot.letter()))?;
         let kubeadm = Path::new(NEXT_ROOT).join("usr/bin/kubeadm");
-        let target = format!("v{version}");
-        let args: &[&str] = match how {
-            // CoreDNS is crucible's add-on, not kubeadm's: the cluster's
-            // config disables kubeadm's, so it's never upgraded here. kubeadm
-            // still looks at the coredns Deployment before it starts, and
-            // refuses a version it doesn't know how to migrate.
-            Kubeadm::Apply => &[
-                "upgrade",
-                "apply",
-                &target,
-                "--yes",
-                "--ignore-preflight-errors=CoreDNSMigration,CoreDNSUnsupportedPlugins",
-            ],
-            _ => &["upgrade", "node"],
-        };
-        let ran = kubeadm::run_with(&kubeadm, args);
+        let args = upgrade_args(how, version);
+        let ran = kubeadm::run_with(&kubeadm, &args.iter().map(String::as_str).collect::<Vec<_>>());
         umount(NEXT_ROOT)?;
         ran
     })();
     let removed = crucible_dm::remove(NEXT_DEVICE);
     result?;
     removed.map_err(Into::into)
+}
+
+/// What kubeadm is told to do, to take a node to a Kubernetes version.
+fn upgrade_args(how: Kubeadm, version: &str) -> Vec<String> {
+    match how {
+        // CoreDNS is crucible's add-on, not kubeadm's: the cluster's config
+        // disables kubeadm's, so it's never upgraded here. kubeadm still looks
+        // at the coredns Deployment before it starts, and refuses a version it
+        // doesn't know how to migrate.
+        Kubeadm::Apply => vec![
+            "upgrade".into(),
+            "apply".into(),
+            format!("v{version}"),
+            "--yes".into(),
+            "--ignore-preflight-errors=CoreDNSMigration,CoreDNSUnsupportedPlugins".into(),
+        ],
+        Kubeadm::Node | Kubeadm::Nothing => vec!["upgrade".into(), "node".into()],
+    }
+}
+
+/// Runs this root's kubeadm on a node that was reinstalled with it: the
+/// installer writes the root and kernel, but the static pods and kubelet's
+/// config on /var are still the old version's. kubelet is restarted after, to
+/// read the config kubeadm wrote.
+fn kubeadm_reinstalled(order: &Order) -> Result<()> {
+    if !is_version(&order.kubernetes) {
+        return Err(format!("{:?} isn't a Kubernetes version", order.kubernetes).into());
+    }
+    let args = upgrade_args(order.kubeadm, &order.kubernetes);
+    kubeadm::run(&args.iter().map(String::as_str).collect::<Vec<_>>())?;
+    call(Path::new(SOCKET), &Request::Restart("kubelet".into())).map_err(|e| format!("restart kubelet: {e}"))?;
+    Ok(())
 }
 
 /// Has crucible-init load the slot's kernel and stop everything. Returns only
@@ -683,6 +738,12 @@ mod tests {
         let bad = Release { blocks: 1, root: "00".into(), kernel: HASH.into() };
         assert!(bad.hashes().is_err());
         assert!(serde_json::from_str::<Order>(r#"{"id":"x","before":1,"method":"Reinstall","release":{}}"#).is_err());
+        let reinstall: Order = serde_json::from_str(&format!(
+            r#"{{"id":"x","before":1,"method":"Reinstall","kubeadm":"node","kubernetes":"1.37.4",
+                "release":{{"blocks":1,"root":"{HASH}","kernel":"{HASH}"}}}}"#
+        ))
+        .unwrap();
+        assert_eq!((reinstall.method, reinstall.kubeadm), (Method::Reinstall, Kubeadm::Node));
     }
 
     #[test]
@@ -715,6 +776,21 @@ mod tests {
         let bare = firmware(&[7], &[(7, "UEFI QEMU HARDDISK")]);
         assert!(committed(Slot::A, 2, &bare) && !committed(Slot::B, 2, &bare));
         assert!(committed(Slot::A, 1, &bare), "one slot is always committed");
+    }
+
+    #[test]
+    fn kubeadm_is_told_what_to_do() {
+        assert_eq!(
+            upgrade_args(Kubeadm::Apply, "1.37.4"),
+            [
+                "upgrade",
+                "apply",
+                "v1.37.4",
+                "--yes",
+                "--ignore-preflight-errors=CoreDNSMigration,CoreDNSUnsupportedPlugins"
+            ]
+        );
+        assert_eq!(upgrade_args(Kubeadm::Node, "1.37.4"), ["upgrade", "node"]);
     }
 
     #[test]

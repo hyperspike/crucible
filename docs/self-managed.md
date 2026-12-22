@@ -1040,9 +1040,14 @@ and firmware), or where the Cluster says so. The firmware then takes
 **Reinstall over the network.** The operator orders the node into the
 installer, as [repair](node-trust.md#repair) does (`reboot-to: installer`),
 and the boot server serves it the new release's installer. That writes the
-new root and kernel and keeps `/var`, as every reinstall does. It's slower,
-needs the boot server for every upgrade, and the way back is another
-reinstall. It's used:
+new root and kernel and keeps `/var`, as every reinstall does. The node
+gets an order on its `Node` as well, with `method: Reinstall`, for kubeadm:
+the installer runs none, so a node back on a new Kubernetes version has
+the new kubelet but the old static pods and kubelet config. Once it's
+Ready, its agent runs the new root's kubeadm, now its own, restarts
+kubelet, and answers; the operator counts the node as upgraded only then.
+It's slower, needs the boot server for every upgrade, and the way back is
+another reinstall. It's used:
 
 - for nodes installed before slot B existed (below);
 - where the agent can't write the firmware's variables, or the firmware
@@ -1161,7 +1166,8 @@ member](node-trust.md#replacing-a-control-plane-node).
 mounts the new slot read-only through dm-verity and runs its kubeadm
 *before* the node switches. The control plane's static pods are then new
 while kubelet is still old, which Kubernetes' skew policy allows; the other
-way round isn't.
+way round isn't. A node that's reinstalled runs it after, once it's back
+(above): for a moment its kubelet is newer than its static pods.
 
 - `kubeadm upgrade apply` on the first control-plane node to take a version;
 - `kubeadm upgrade node` on every other node, control plane first, then
@@ -1191,9 +1197,10 @@ rollout: kubeadm pulls what's missing itself after the drain.
   Within a minor its images are the new version's; across one, it may not
   know the new etcd's, which the new kubeadm then pulls.
 - Workers aren't asked: their kubeadm runs no control plane. Nor are nodes
-  that are reinstalled, which run no kubeadm, or nodes that aren't Ready,
-  as one a bad release left: they run no pods for the pull to spare, and
-  their agent may not answer.
+  that aren't Ready, as one a bad release left: they run no pods for the
+  pull to spare, and their agent may not answer. A control-plane node that's
+  reinstalled is: the images stay on its `/var` for the kubeadm it runs
+  once it's back.
 
 ### When a release is bad
 
@@ -1246,16 +1253,18 @@ a [restore](#restoring).
   (`TEST_BROKEN_KUBELET`), and one whose kernel panics as it starts, as it
   looks for a PID 1 that isn't there (`TEST_BROKEN_KERNEL`). The last two
   are for this test only. A cluster of three
-  control-plane nodes and a worker is made on the first. The worker's disk
-  has the layout of a node installed before slot B, with one slot. Then it
-  checks:
+  control-plane nodes and a worker is made on the first. The disks of the
+  third control-plane node and of the worker have the layout of a node
+  installed before slot B, with one slot. Then it checks:
   - it rolls forward to the second with kexec, one node at a time, while
     the cluster takes a write every second through whichever API server
     answers;
   - every node with two slots runs the second release from slot B, and ran
     kubeadm from it;
-  - the worker was reinstalled with the second release, through the
-    installer the boot server gave its machine, and kept its `/var`;
+  - the nodes with one slot were reinstalled with the second release,
+    through the installer the boot server gave their machines, kept their
+    `/var`, and ran the new root's kubeadm once they were back: the
+    control-plane node's static pods are the new version's;
   - each control-plane node had pulled the second release's images before
     it was cordoned;
   - the bad release stops the rollout with `NodeFailed` at the first node,
