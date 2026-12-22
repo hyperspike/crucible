@@ -74,7 +74,12 @@ pub fn bootstrap(machine: &Machine, config: &str, keys: &Keys) -> Result<()> {
 /// Runs kubeadm with its output in the agent's own, which crucible-init
 /// keeps, and its last lines in the error.
 pub(crate) fn run(args: &[&str]) -> Result<()> {
-    let output = Command::new("/usr/bin/kubeadm").args(args).stdin(Stdio::null()).output()?;
+    run_with(Path::new("/usr/bin/kubeadm"), args)
+}
+
+/// Runs a kubeadm of another root, as an upgrade does with the new slot's.
+pub(crate) fn run_with(kubeadm: &Path, args: &[&str]) -> Result<()> {
+    let output = Command::new(kubeadm).args(args).stdin(Stdio::null()).output()?;
     let text = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     print!("{text}");
     if output.status.success() {

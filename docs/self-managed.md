@@ -917,9 +917,10 @@ changes the cluster's add-ons, not the design.
 
 ![Rolling out a new node image](img/self-managed-upgrade.png)
 
-Status: the operator's rollout and the boot server's releases are built
-(see [Upgrades](resources.md#upgrades) for how to use them); the node's
-side is under way. Item 7 of
+Status: built. The operator's rollout and the boot server's releases (see
+[Upgrades](resources.md#upgrades) for how to use them), and the node's side:
+slot B, `release.json`, the agent's report, its upgrade order and commit,
+and kexec through `crucible-init`. Item 7 of
 [#53](https://github.com/hyperspike/crucible/issues/53): *done when* a
 cluster upgrades itself under load, and a bad release stops the rollout.
 
@@ -992,7 +993,7 @@ checked by hash, so where it came from doesn't matter.
 
 1. The agent fetches the release into the inactive slot's partitions, checks
    the root's hash as it writes it, and sets the partitions' UUIDs from that
-   hash (see [The image](#the-image)). It writes the kernel to the EFI system
+   hash (see [The image](#the-image) and [The disk's layout](#the-disks-layout)). It writes the kernel to the EFI system
    partition as that slot's file, and makes or updates the slot's boot
    entry.
 2. If the Kubernetes version changes, it runs kubeadm from the new root
@@ -1002,6 +1003,23 @@ checked by hash, so where it came from doesn't matter.
 4. Once kubelet is Ready and the agent is healthy, it reports the release it
    runs. The slot isn't committed yet: see [Kexec](node-trust.md#kexec) and
    [Booting without a bootloader](#booting-without-a-bootloader).
+
+`crucible-init` loads the kernel when it's asked to kexec, before it stops
+anything, so a kernel the running one refuses is an error for the agent and
+the node keeps running. The agent then clears `BootNext` and answers with
+the error.
+
+**A node whose slot isn't committed** (it was kexec'd into and hasn't been
+through the firmware since) doesn't write over the other slot, which is its
+way back. Given an upgrade, it reboots first, through the firmware, with
+`BootNext` naming the slot it runs; that commits it, and the order goes on
+after the boot. It does that once an order: if the slot still isn't
+committed afterwards, the firmware ignores `BootNext`, and the agent answers
+with an error. An order's deadline has to leave time for the two boots.
+
+The agent remembers what it did of an order in
+`/var/lib/crucible/upgrade.json`, so a node that switched and came back on
+its old slot answers with an error rather than trying again.
 
 There's no soft-reboot, which the first sketch had for a change to the root
 alone. The running kernel's command line names its own root's hash, so it
@@ -1039,11 +1057,32 @@ Slot B is added after slot A, before `/var`:
 | `crucible-root-b`, `crucible-verity-b` | 1 GiB, 16 MiB |
 | `crucible-var` | the rest |
 
-The installer writes slot A and leaves slot B empty. The EFI system
-partition holds a kernel for each slot, `EFI/crucible/a.efi` and `b.efi`,
-and the committed one again at `EFI/BOOT/BOOTX64.EFI`, so a machine that lost
-its boot entries still boots. The agent writes it through the kernel's own
-FAT driver, mounted only while it does.
+The installer writes slot A and leaves slot B empty: B's partitions get
+random IDs, which no root's hash has, so nothing in them can be found. The
+EFI system partition holds a kernel for each slot, `EFI/crucible/a.efi` and
+`b.efi`, and the committed one again at `EFI/BOOT/BOOTX64.EFI`, so a machine
+that lost its boot entries still boots. The agent writes it through the
+kernel's own FAT driver, mounted only while it does, and writes a file whole
+or not at all (a new name, then a rename).
+
+The firmware has an entry for each slot, `crucible-a` and `crucible-b`, as
+well as `crucible`, for the kernel at the removable-media path, and the
+installer's. After an install `BootOrder` is `crucible-a`, `crucible`, the
+others, then the installer. Committing a slot puts its entry first and takes
+the other slot's out: going back is an order of its own, not a fallback.
+
+The agent writes a slot in this order, so a write that's cut off leaves a
+slot that holds nothing:
+
+1. The slot's partitions get random IDs.
+2. The kernel is fetched and checked against the order's digest.
+3. The root is written as it's fetched, and its hash tree computed. If the
+   root's hash isn't the order's, it stops here.
+4. The hash tree, then the kernel to `EFI/crucible/<slot>.efi`.
+5. The partitions get the IDs from the root's hash.
+
+A slot whose IDs and kernel are already the release's is used as it is, so
+going back fetches nothing.
 
 **Nodes installed before this have one slot**, and `/var` right after it.
 Moving `/var` to make room would mean wiping it, so the installer doesn't:
@@ -1119,8 +1158,9 @@ way round isn't.
   workers.
 
 A release with the same Kubernetes version runs no kubeadm. The
-control-plane images the new version needs are pulled before the node is
-drained, so a slow registry doesn't keep it cordoned.
+control-plane images the new version needs are to be pulled before the node
+is drained, so a slow registry doesn't keep it cordoned; that isn't built
+yet, and kubeadm pulls them itself after the drain.
 
 ### When a release is bad
 

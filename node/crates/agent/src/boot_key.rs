@@ -229,7 +229,11 @@ pub fn disk_key(tpm: &mut Tpm) -> Result<Secret> {
     }
 }
 
-fn on_esp<T>(how: MsFlags, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+/// Mounts the EFI system partition only while `action` runs, with the kernel's
+/// own FAT driver. One at a time: they share the mount point.
+pub(crate) fn on_esp<T>(how: MsFlags, action: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+    static MOUNTED: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _one = MOUNTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let at = Path::new("/run/crucible/esp");
     fs::create_dir_all(at)?;
     let device = esp()?;

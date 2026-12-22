@@ -13,7 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crucible_tpm::Tpm;
 use serde::Deserialize;
 
-use crate::{Result, api_proxy, backup, certs, etcd, log, reboot};
+use crate::{Result, api_proxy, backup, certs, etcd, log, reboot, upgrade};
 
 /// internal/controller/repair.go writes and reads them.
 const MACHINE: &str = "crucible.hyperspike.io/machine";
@@ -35,12 +35,32 @@ const RENEW: &str = "crucible.hyperspike.io/renew-certificates";
 const RENEWED: &str = "crucible.hyperspike.io/renewed-certificates";
 /// internal/controller/networkdevice.go reads it, for the node's DHCP lease.
 const MAC: &str = "crucible.hyperspike.io/mac";
+/// The upgrade controller reads the first and the last, and writes the other:
+/// the release the node runs, the release to move to, and how that went.
+const RELEASE: &str = "crucible.hyperspike.io/release";
+const UPGRADE: &str = "crucible.hyperspike.io/upgrade";
+const UPGRADED: &str = "crucible.hyperspike.io/upgraded";
 
 const LOOK_EVERY: Duration = Duration::from_secs(30);
 
 #[derive(Deserialize)]
 struct Node {
     metadata: Metadata,
+    #[serde(default)]
+    status: Status,
+}
+
+#[derive(Default, Deserialize)]
+struct Status {
+    #[serde(default)]
+    conditions: Vec<Condition>,
+}
+
+#[derive(Deserialize)]
+struct Condition {
+    #[serde(rename = "type")]
+    kind: String,
+    status: String,
 }
 
 #[derive(Deserialize)]
@@ -54,8 +74,16 @@ struct Metadata {
 /// looks in the config itself. Only a control-plane node removes etcd members
 /// and takes snapshots, which it seals to `recovery_key`, its config's.
 /// `mac` is the NIC with the node's address, which the operator can't tell
-/// from the Machine's list of them.
-pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, backup: backup::Setup) -> Result<()> {
+/// from the Machine's list of them. Upgrades fetch releases from the server in
+/// `upgrades`.
+pub fn start(
+    node: &str,
+    wipe: bool,
+    control_plane: bool,
+    mac: Option<String>,
+    backup: backup::Setup,
+    upgrades: upgrade::Setup,
+) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
     let node = node.to_string();
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
@@ -66,6 +94,15 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, b
         (MAY_WIPE, wipe.then(|| "true".into())),
         (MAC, mac),
     ];
+    // The disk and slot it booted from. A node that can't tell reports no
+    // release, and the operator leaves it alone.
+    let booted: Option<&'static upgrade::Booted> = match upgrade::Booted::find() {
+        Ok(booted) => Some(Box::leak(Box::new(booted))),
+        Err(e) => {
+            log(&format!("can't tell which release this node runs: {e}"));
+            None
+        }
+    };
     if control_plane && let Err(e) = certs::put_back(std::path::Path::new("/etc/kubernetes")) {
         log(&format!("can't put back what a renewal of the certificates took away: {e}"));
     }
@@ -79,6 +116,7 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, b
             }
             Err(_) => {}
         };
+        let mut ready = false;
         loop {
             // Read each time: kubelet rotates its own, and a renewal changes
             // the rest.
@@ -87,13 +125,39 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, b
                 report(Err(format!("{e}").into()), "can't read when the certificates run out");
             }
             let expiry = expiry.ok().flatten();
-            let mut all = facts.to_vec();
+            let mut facts = facts.to_vec();
             if let Some(e) = &expiry
                 && let Ok(json) = serde_json::to_string(e)
             {
-                all.push((CERTIFICATES_EXPIRE, Some(json)));
+                facts.push((CERTIFICATES_EXPIRE, Some(json)));
             }
-            let orders = look(&path, &all, &boot);
+            if let Some(booted) = booted {
+                let release = match booted.report().and_then(|r| Ok(serde_json::to_string(&r)?)) {
+                    Ok(release) => Some(release),
+                    Err(e) => {
+                        report(Err(e), "can't say which release this node runs");
+                        None
+                    }
+                };
+                // Taken off rather than left stale.
+                facts.push((RELEASE, release));
+                report(booted.commit(ready), "can't commit the slot this node runs");
+            }
+            let orders = look(&path, &facts, &boot);
+            if let Ok(o) = &orders {
+                ready = o.ready;
+            }
+            if let (Ok(Orders { upgrade: Some(order), .. }), Some(booted)) = (&orders, booted) {
+                let path = path.clone();
+                upgrade::follow(order.clone(), booted, upgrades.clone(), ready, move |done| {
+                    let answer = serde_json::to_string(&done).map(Some);
+                    if let Err(e) =
+                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(UPGRADED, a)])))
+                    {
+                        log(&format!("can't say how upgrade {} went: {e}", done.id));
+                    }
+                });
+            }
             if let Ok(Orders { remove_member: Some(name), .. }) = &orders
                 && control_plane
             {
@@ -158,6 +222,10 @@ struct Orders {
     remove_member: Option<String>,
     /// A snapshot to take.
     backup: Option<backup::Order>,
+    /// A release to move to.
+    upgrade: Option<upgrade::Order>,
+    /// Whether kubelet says the node is Ready.
+    ready: bool,
     /// The certificates to renew.
     renew: Option<certs::Order>,
 }
@@ -188,10 +256,13 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
     if facts.iter().any(|(name, value)| found.get(*name) != value.as_ref()) {
         annotate(path, facts.iter().cloned().collect())?;
     }
+    let ready = node.status.conditions.iter().any(|c| c.kind == "Ready" && c.status == "True");
     Ok(Orders {
         start: order(&found, boot, now),
         remove_member: removal(&found, now),
         backup: snapshot(&found, now),
+        upgrade: upgrading(&found, now),
+        ready,
         renew: renewal(&found, now),
     })
 }
@@ -231,6 +302,17 @@ fn snapshot(annotations: &BTreeMap<String, String>, now: u64) -> Option<backup::
         id: String,
     }
     let answered = annotations.get(BACKED_UP).and_then(|a| serde_json::from_str::<Answered>(a).ok());
+    (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
+}
+
+/// The release to move to, if the order hasn't been answered or run out.
+fn upgrading(annotations: &BTreeMap<String, String>, now: u64) -> Option<upgrade::Order> {
+    let order: upgrade::Order = serde_json::from_str(annotations.get(UPGRADE)?).ok()?;
+    #[derive(Deserialize)]
+    struct Answered {
+        id: String,
+    }
+    let answered = annotations.get(UPGRADED).and_then(|a| serde_json::from_str::<Answered>(a).ok());
     (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
 }
 
@@ -291,6 +373,39 @@ mod tests {
         assert_eq!(given(&[late]), None, "it ran out");
         assert_eq!(given(&[(BACKUP, "{")]), None);
         assert_eq!(given(&[]), None);
+    }
+
+    #[test]
+    fn an_upgrade_is_followed_until_it_is_answered_or_late() {
+        let given = |annotations: &[(&str, &str)]| {
+            let annotations = annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            upgrading(&annotations, 1000).map(|o| o.id)
+        };
+        let hash = "ab".repeat(32);
+        let order = format!(
+            r#"{{"id":"u1","before":1001,"method":"Kexec","kubeadm":"","kubernetes":"1.37.4",
+                "release":{{"blocks":1,"root":"{hash}","kernel":"{hash}"}}}}"#
+        );
+        let order = (UPGRADE, order.as_str());
+        assert_eq!(given(&[order]), Some("u1".into()));
+        assert_eq!(given(&[order, (UPGRADED, r#"{"id":"u1"}"#)]), None, "it's done");
+        assert_eq!(given(&[order, (UPGRADED, r#"{"id":"u1","error":"no"}"#)]), None, "it failed");
+        assert_eq!(given(&[order, (UPGRADED, r#"{"id":"u0"}"#)]), Some("u1".into()));
+        let late = order.1.replace("1001", "1000");
+        assert_eq!(given(&[(UPGRADE, &late)]), None, "it ran out");
+        assert_eq!(given(&[(UPGRADE, "{")]), None);
+    }
+
+    #[test]
+    fn reads_whether_the_node_is_ready() {
+        let node: Node = serde_json::from_str(
+            r#"{"metadata":{},"status":{"conditions":[{"type":"MemoryPressure","status":"False"},
+                {"type":"Ready","status":"True"}]}}"#,
+        )
+        .unwrap();
+        assert!(node.status.conditions.iter().any(|c| c.kind == "Ready" && c.status == "True"));
+        let bare: Node = serde_json::from_str(r#"{"metadata":{}}"#).unwrap();
+        assert!(bare.status.conditions.is_empty());
     }
 
     #[test]
