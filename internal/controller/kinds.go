@@ -140,6 +140,9 @@ type Options struct {
 	// Backup takes snapshots of etcd for self-managed Clusters that ask
 	// for them.
 	Backup bool
+	// Certificates has self-managed Clusters' control-plane nodes renew
+	// kubeadm's certificates before they run out.
+	Certificates bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -186,6 +189,11 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 	if opts.Backup {
 		if err := (&BackupReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.Certificates {
+		if err := (&CertificatesReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}
