@@ -1508,16 +1508,22 @@ server or etcd's quorum away. Only control-plane nodes have the CA keys
 kubeadm signs with. The operator doesn't get them.
 
 1. **Every node's agent says when its certificates run out,** on its own
-   `Node`, each time it looks for orders: the earliest `notAfter` of
-   everything in the table above that's on the node, and which file it is.
-   It reads the files itself, as `kubeadm certs check-expiration` would.
-   Workers report too, so a kubelet whose rotation is failing shows up.
+   `Node`, each time it looks for orders: the earliest `notAfter`, and which
+   file it is. It reads the files itself, as `kubeadm certs check-expiration`
+   would. A control-plane node reports the earliest of the certificates
+   this renews, and leaves out its kubelet's. Renewing doesn't move that
+   one, so with it in, the earliest might never move however often the
+   operator ordered a renewal. A worker reports its kubelet's, so a kubelet
+   whose rotation is failing shows up. On a control-plane node that shows
+   up anyway: the node goes NotReady.
 2. **The operator orders a renewal** when a control-plane node's earliest
    certificate expires within `renewBefore`, 30 days by default. It picks
    the one that expires first, of those that are Ready, and orders no
    other while that order is open.
 3. **The agent renews.** It checks that etcd is healthy and has quorum
    without its own member, as an upgrade does, and refuses the order if not.
+   A cluster of one control-plane node has no other member, so its node
+   renews anyway: etcd stops for a moment, but there's no other way.
    Then it runs `kubeadm certs renew all` and restarts the static pods one
    at a time: etcd, the API server, the controller manager, the scheduler.
    It moves each manifest out of `/etc/kubernetes/manifests`, waits for

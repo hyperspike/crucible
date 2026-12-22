@@ -13,7 +13,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use crucible_tpm::Tpm;
 use serde::Deserialize;
 
-use crate::{Result, api_proxy, backup, etcd, log, reboot};
+use crate::{Result, api_proxy, backup, certs, etcd, log, reboot};
 
 /// internal/controller/repair.go writes and reads them.
 const MACHINE: &str = "crucible.hyperspike.io/machine";
@@ -28,6 +28,11 @@ const REMOVED_MEMBER: &str = "crucible.hyperspike.io/removed-etcd-member";
 /// internal/controller/backup.go writes the one and reads the other.
 const BACKUP: &str = "crucible.hyperspike.io/backup";
 const BACKED_UP: &str = "crucible.hyperspike.io/backed-up";
+/// internal/controller/certificates.go reads the first and writes the order,
+/// the second, and reads the answer.
+const CERTIFICATES_EXPIRE: &str = "crucible.hyperspike.io/certificates-expire";
+const RENEW: &str = "crucible.hyperspike.io/renew-certificates";
+const RENEWED: &str = "crucible.hyperspike.io/renewed-certificates";
 /// internal/controller/networkdevice.go reads it, for the node's DHCP lease.
 const MAC: &str = "crucible.hyperspike.io/mac";
 
@@ -61,6 +66,9 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, b
         (MAY_WIPE, wipe.then(|| "true".into())),
         (MAC, mac),
     ];
+    if control_plane && let Err(e) = certs::put_back(std::path::Path::new("/etc/kubernetes")) {
+        log(&format!("can't put back what a renewal of the certificates took away: {e}"));
+    }
     thread::Builder::new().name("orders".into()).spawn(move || {
         let mut problem = String::new();
         let mut report = |result: Result<()>, what: &str| match result {
@@ -72,7 +80,20 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, b
             Err(_) => {}
         };
         loop {
-            let orders = look(&path, &facts, &boot);
+            // Read each time: kubelet rotates its own, and a renewal changes
+            // the rest.
+            let expiry = certs::earliest();
+            if let Err(e) = &expiry {
+                report(Err(format!("{e}").into()), "can't read when the certificates run out");
+            }
+            let expiry = expiry.ok().flatten();
+            let mut all = facts.to_vec();
+            if let Some(e) = &expiry
+                && let Ok(json) = serde_json::to_string(e)
+            {
+                all.push((CERTIFICATES_EXPIRE, Some(json)));
+            }
+            let orders = look(&path, &all, &boot);
             if let Ok(Orders { remove_member: Some(name), .. }) = &orders
                 && control_plane
             {
@@ -90,6 +111,25 @@ pub fn start(node: &str, wipe: bool, control_plane: bool, mac: Option<String>, b
                         log(&format!("can't say how snapshot {} went: {e}", done.id));
                     }
                 });
+            }
+            let ordered = orders.as_ref().ok().and_then(|o| o.renew.clone());
+            if control_plane {
+                let quorum = ordered.is_some();
+                // With no order, and so little time left that no API server
+                // may be left to give one.
+                let order =
+                    ordered.or_else(|| expiry.as_ref().and_then(|e| certs::own_order(e, std::time::SystemTime::now())));
+                if let Some(order) = order {
+                    let path = path.clone();
+                    certs::start(order, quorum, move |done| {
+                        let answer = serde_json::to_string(&done).map(Some);
+                        if let Err(e) =
+                            answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(RENEWED, a)])))
+                        {
+                            log(&format!("can't say how renewing the certificates went ({}): {e}", done.id));
+                        }
+                    });
+                }
             }
             match orders.map(|o| o.start) {
                 Ok(Some(Start::Node)) => reboot("the operator ordered it"),
@@ -118,6 +158,8 @@ struct Orders {
     remove_member: Option<String>,
     /// A snapshot to take.
     backup: Option<backup::Order>,
+    /// The certificates to renew.
+    renew: Option<certs::Order>,
 }
 
 /// What to start with a reboot.
@@ -146,7 +188,12 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
     if facts.iter().any(|(name, value)| found.get(*name) != value.as_ref()) {
         annotate(path, facts.iter().cloned().collect())?;
     }
-    Ok(Orders { start: order(&found, boot, now), remove_member: removal(&found, now), backup: snapshot(&found, now) })
+    Ok(Orders {
+        start: order(&found, boot, now),
+        remove_member: removal(&found, now),
+        backup: snapshot(&found, now),
+        renew: renewal(&found, now),
+    })
 }
 
 fn annotate(path: &str, annotations: BTreeMap<&str, Option<String>>) -> Result<()> {
@@ -184,6 +231,17 @@ fn snapshot(annotations: &BTreeMap<String, String>, now: u64) -> Option<backup::
         id: String,
     }
     let answered = annotations.get(BACKED_UP).and_then(|a| serde_json::from_str::<Answered>(a).ok());
+    (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
+}
+
+/// The renewal to carry out, if it hasn't been answered or run out.
+fn renewal(annotations: &BTreeMap<String, String>, now: u64) -> Option<certs::Order> {
+    let order: certs::Order = serde_json::from_str(annotations.get(RENEW)?).ok()?;
+    #[derive(Deserialize)]
+    struct Answered {
+        id: String,
+    }
+    let answered = annotations.get(RENEWED).and_then(|a| serde_json::from_str::<Answered>(a).ok());
     (answered.is_none_or(|a| a.id != order.id) && now < order.before).then_some(order)
 }
 
@@ -232,6 +290,21 @@ mod tests {
         let late = (BACKUP, r#"{"id":"b1","cluster":"hub","before":1000,"targets":[]}"#);
         assert_eq!(given(&[late]), None, "it ran out");
         assert_eq!(given(&[(BACKUP, "{")]), None);
+        assert_eq!(given(&[]), None);
+    }
+
+    #[test]
+    fn certificates_are_renewed_once_and_not_late() {
+        let given = |annotations: &[(&str, &str)]| {
+            let annotations = annotations.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            renewal(&annotations, 1000).map(|o| o.id)
+        };
+        let order = (RENEW, r#"{"id":"r1","before":1001}"#);
+        assert_eq!(given(&[order]), Some("r1".into()));
+        assert_eq!(given(&[order, (RENEWED, r#"{"id":"r1","expires":"2028-01-01T00:00:00Z"}"#)]), None, "it's done");
+        assert_eq!(given(&[order, (RENEWED, r#"{"id":"r0","error":"no"}"#)]), Some("r1".into()));
+        assert_eq!(given(&[(RENEW, r#"{"id":"r1","before":1000}"#)]), None, "it ran out");
+        assert_eq!(given(&[(RENEW, "{")]), None);
         assert_eq!(given(&[]), None);
     }
 
