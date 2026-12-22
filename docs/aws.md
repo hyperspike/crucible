@@ -17,7 +17,7 @@ to ServiceAccounts with EKS Pod Identity. Two choices shape it:
 
 | Kind | AWS resources |
 | --- | --- |
-| `Network` | A VPC with DNS hostnames on. In each zone, a private and a public subnet. An internet gateway, one NAT gateway (in the first zone) and its Elastic IP, and a route table per tier. |
+| `Network` | A VPC with DNS hostnames on. In each zone, a private and a public subnet, a NAT gateway with its Elastic IP in the public subnet, and a route table for the private subnet. An internet gateway, and one route table for the public subnets. |
 | `Cluster` | An EKS cluster in the Network's private subnets, using access entries only (no `aws-auth` ConfigMap), and its control-plane IAM role. With `spec.aws.karpenter`, also Karpenter's resources (see [Karpenter](#karpenter)). |
 | `NodePool` | An EKS managed node group on Amazon Linux 2023 (Arm for Graviton types), on-demand, in the cluster's subnets, with its own node role. |
 | `Identity` | An IAM role that only EKS Pod Identity can assume, from this account, and a Pod Identity association to the ServiceAccount. |
@@ -31,12 +31,23 @@ zones. Without `zones`, the Network uses the region's first three zones.
 Private subnets are tagged `kubernetes.io/role/internal-elb`, and public ones
 `kubernetes.io/role/elb`, so the AWS Load Balancer Controller finds them.
 
+Each private subnet routes to the internet through the NAT gateway in its
+own zone, so losing a zone cuts off only that zone's nodes. A NAT gateway
+that fails is replaced in its zone, and only that zone's route moves to the
+new one. A Network made when it had one NAT gateway keeps it, its address
+and its private route table for the first zone, and gains the others the
+next time it's reconciled; the other zones' private subnets move to their
+own route tables then.
+
 ### Names and tags
 
 Everything carries `crucible.hyperspike.io/managed-by: crucible` and
 `crucible.hyperspike.io/resource: <Kind>/<name>`. Everything that belongs to a
 cluster also carries `crucible.hyperspike.io/cluster`. VPC resources are
-found by these tags alone. Resources with fixed names are looked up by name,
+found by these tags alone, with `crucible.hyperspike.io/tier` (`public` or
+`private`) on subnets and route tables, and `crucible.hyperspike.io/zone`
+on what a Network has one of per zone: private route tables, NAT gateways
+and their addresses. Resources with fixed names are looked up by name,
 and crucible refuses to adopt one that lacks its tags:
 
 | Resource | Name |
@@ -307,8 +318,8 @@ With `deletionPolicy: Delete`, resources are deleted in the order AWS needs:
 - a Cluster's Karpenter resources, then the control plane, then its role. EKS
   refuses to delete a cluster that still has node groups, so delete the
   NodePools first;
-- a Network's NAT gateway, then its address, route tables, subnets, internet
-  gateway and VPC. Load balancers or nodes left in the VPC block this, and
+- a Network's NAT gateways, then their addresses, route tables, subnets,
+  internet gateway and VPC. Load balancers or nodes left in the VPC block this, and
   the error says so.
 
 ## Not yet
@@ -317,6 +328,4 @@ With `deletionPolicy: Delete`, resources are deleted in the order AWS needs:
   supported.
 - Scoping the `CiliumENI` policy to the cluster's own instances: Cilium
   doesn't tag what it makes in a way a condition could match.
-- One NAT gateway per zone. Today a Network has one, so losing its zone
-  cuts the private subnets off from the internet.
 - Removing the seed's admin access entry after handover.

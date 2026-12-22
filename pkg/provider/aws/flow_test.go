@@ -91,7 +91,9 @@ func checkNetworkCreated(t *testing.T, f *fakeAWS, seed provider.ExternalClient[
 	if obs.ExternalID == "" || obs.ExternalID == "vpc-theirs" {
 		t.Fatalf("external ID %q", obs.ExternalID)
 	}
-	if len(f.ec2.vpcs) != 2 || len(f.ec2.subnets) != 6 || len(f.ec2.nats) != 1 || len(f.ec2.rts) != 2 || len(f.ec2.eips) != 1 {
+	// A NAT gateway, its address and a private route table per zone, and
+	// one public route table.
+	if len(f.ec2.vpcs) != 2 || len(f.ec2.subnets) != 6 || len(f.ec2.nats) != 3 || len(f.ec2.rts) != 4 || len(f.ec2.eips) != 3 {
 		t.Fatalf("made %d VPCs, %d subnets, %d NAT gateways, %d route tables, %d addresses",
 			len(f.ec2.vpcs), len(f.ec2.subnets), len(f.ec2.nats), len(f.ec2.rts), len(f.ec2.eips))
 	}
@@ -108,6 +110,7 @@ func checkNetworkCreated(t *testing.T, f *fakeAWS, seed provider.ExternalClient[
 	if !zones[zoneA] || !zones[zoneB] || !zones[zoneC] || zones["us-east-1d"] {
 		t.Errorf("zones %v, want the first three", zones)
 	}
+	checkZonalRoutes(t, f)
 
 	calls := f.ec2.calls
 	if obs := ensureReady(t, seed, n); f.ec2.calls != calls || !obs.UpToDate {
@@ -128,32 +131,134 @@ func checkNetworkAdopted(t *testing.T, f *fakeAWS, n *v1alpha1.Network) {
 	}
 }
 
-// checkNATReplaced: the NAT gateway fails and AWS drops it. A new one is
-// made and the private route moved to it.
+// checkZonalRoutes: each private subnet routes through the NAT gateway in
+// its own zone, and only its subnet uses that route table.
+func checkZonalRoutes(t *testing.T, f *fakeAWS) {
+	t.Helper()
+	zoneOfSubnet := map[string]string{}
+	for id, s := range f.ec2.subnets {
+		zoneOfSubnet[id] = aws.ToString(s.AvailabilityZone)
+	}
+	natZone := map[string]string{}
+	for id, g := range f.ec2.nats {
+		if g.State == ec2types.NatGatewayStateAvailable {
+			natZone[id] = zoneOfSubnet[aws.ToString(g.SubnetId)]
+		}
+	}
+	private := 0
+	for id, rt := range f.ec2.rts {
+		if ec2TagMap(rt.Tags)[tagTier] != tierPrivate {
+			continue
+		}
+		private++
+		zone := natZone[aws.ToString(defaultRoute(*rt).NatGatewayId)]
+		if zone == "" || ec2TagMap(rt.Tags)[tagZone] != zone {
+			t.Errorf("route table %s (zone %q) routes through %s", id, ec2TagMap(rt.Tags)[tagZone], aws.ToString(defaultRoute(*rt).NatGatewayId))
+		}
+		if len(rt.Associations) != 1 || zoneOfSubnet[aws.ToString(rt.Associations[0].SubnetId)] != zone {
+			t.Errorf("route table %s in %s has associations %+v", id, zone, rt.Associations)
+		}
+	}
+	if private != 3 {
+		t.Errorf("%d private route tables, want one per zone", private)
+	}
+}
+
+// checkNATReplaced: one zone's NAT gateway fails and AWS drops it. A new
+// one is made in that zone and the zone's private route moved to it; the
+// other zones are left alone.
 func checkNATReplaced(t *testing.T, f *fakeAWS, seed provider.ExternalClient[*v1alpha1.Network], n *v1alpha1.Network) {
 	t.Helper()
-	for _, g := range f.ec2.nats {
-		g.State = ec2types.NatGatewayStateFailed
+	var failed string
+	for _, id := range sortedKeys(mapKeys(f.ec2.nats)) {
+		f.ec2.nats[id].State = ec2types.NatGatewayStateFailed
+		failed = id
+		break
 	}
 	if obs, _ := seed.Observe(context.Background(), n); obs.UpToDate {
 		t.Fatal("a failed NAT gateway went unnoticed")
 	}
 	ensureReady(t, seed, n)
-	var live string
-	for id, g := range f.ec2.nats {
-		if g.State == ec2types.NatGatewayStateAvailable {
-			live = id
-		}
+	if len(f.ec2.nats) != 4 || len(f.ec2.eips) != 3 {
+		t.Errorf("%d NAT gateways (one failed), %d addresses", len(f.ec2.nats), len(f.ec2.eips))
 	}
 	for _, rt := range f.ec2.rts {
-		if ec2TagMap(rt.Tags)[tagTier] == tierPrivate && aws.ToString(defaultRoute(*rt).NatGatewayId) != live {
+		if aws.ToString(defaultRoute(*rt).NatGatewayId) == failed {
 			t.Error("private route still points at the failed gateway")
 		}
 	}
+	delete(f.ec2.nats, failed)
+	checkZonalRoutes(t, f)
+}
+
+// TestNetworkMigratesToZonalNAT: a Network made when it had one NAT
+// gateway, in the first zone, with one private route table for all of its
+// private subnets. ensure keeps that gateway, its address and the table
+// for the first zone, and gives the other zones their own.
+func TestNetworkMigratesToZonalNAT(t *testing.T) {
+	f := newFakeAWS()
+	n := network()
+	c := f.provider().Networks()
+	ensureReady(t, c, n)
+
+	// Undo the per-zone parts but the first zone's.
+	var keepNAT, keepRT string
+	zoneOfSubnet := map[string]string{}
+	for id, s := range f.ec2.subnets {
+		zoneOfSubnet[id] = aws.ToString(s.AvailabilityZone)
+	}
 	for id, g := range f.ec2.nats {
-		if g.State == ec2types.NatGatewayStateFailed {
+		if zoneOfSubnet[aws.ToString(g.SubnetId)] == zoneA {
+			keepNAT = id
+		} else {
 			delete(f.ec2.nats, id)
 		}
+	}
+	for id, a := range f.ec2.eips {
+		tm := ec2TagMap(a.Tags)
+		if tm[tagZone] != zoneA {
+			delete(f.ec2.eips, id)
+			continue
+		}
+		delete(tm, tagZone)
+		a.Tags = ec2Tags(tm)
+	}
+	var moved []ec2types.RouteTableAssociation
+	for id, rt := range f.ec2.rts {
+		tm := ec2TagMap(rt.Tags)
+		if tm[tagTier] != tierPrivate {
+			continue
+		}
+		if tm[tagZone] == zoneA {
+			keepRT = id
+			delete(tm, tagZone)
+			rt.Tags = ec2Tags(tm)
+			continue
+		}
+		moved = append(moved, rt.Associations...)
+		delete(f.ec2.rts, id)
+	}
+	f.ec2.rts[keepRT].Associations = append(f.ec2.rts[keepRT].Associations, moved...)
+
+	if obs, err := c.Observe(context.Background(), network()); err != nil || obs.UpToDate {
+		t.Fatalf("a Network with one NAT gateway is up to date: %+v, %v", obs, err)
+	}
+	ensureReady(t, c, n)
+	if f.ec2.nats[keepNAT] == nil || f.ec2.rts[keepRT] == nil {
+		t.Error("the first zone's NAT gateway or route table was replaced")
+	}
+	if len(f.ec2.nats) != 3 || len(f.ec2.eips) != 3 || len(f.ec2.rts) != 4 {
+		t.Errorf("%d NAT gateways, %d addresses, %d route tables", len(f.ec2.nats), len(f.ec2.eips), len(f.ec2.rts))
+	}
+	checkZonalRoutes(t, f)
+	calls := f.ec2.calls
+	if obs := ensureReady(t, c, n); f.ec2.calls != calls || !obs.UpToDate {
+		t.Errorf("a second Ensure changed things (%d calls)", f.ec2.calls-calls)
+	}
+	deleteAll(t, c, n)
+	if len(f.ec2.vpcs)+len(f.ec2.eips)+len(f.ec2.nats)+len(f.ec2.rts) != 0 {
+		t.Errorf("left behind: %d VPCs, %d addresses, %d NAT gateways, %d route tables",
+			len(f.ec2.vpcs), len(f.ec2.eips), len(f.ec2.nats), len(f.ec2.rts))
 	}
 }
 

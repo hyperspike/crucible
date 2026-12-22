@@ -53,6 +53,9 @@ const (
 	// tagTier is "public" or "private" on a Network's subnets and route
 	// tables.
 	tagTier = "crucible.hyperspike.io/tier"
+	// tagZone is the availability zone of a Network's private route
+	// tables, NAT gateways and their addresses, one of each per zone.
+	tagZone = "crucible.hyperspike.io/zone"
 	// tagRole says which of a resource's several IAM roles or EventBridge
 	// rules this is, such as "control-plane" or "karpenter-node".
 	tagRole = "crucible.hyperspike.io/role"
