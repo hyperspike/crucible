@@ -24,9 +24,9 @@ it.
 
 | Kind | Azure resources |
 | --- | --- |
-| `Network` | A virtual network with one subnet, `nodes`, whose default outbound access is off; a Standard NAT gateway with a static public IP, attached to the subnet. |
+| `Network` | A virtual network with one subnet, `nodes`, whose default outbound access is off; a zone-redundant StandardV2 NAT gateway with a static StandardV2 public IP in every zone, attached to the subnet. |
 | `Cluster` | An AKS cluster (Standard tier) in the Network's subnet: Azure CNI Overlay with the Cilium dataplane and network policy, Entra ID with Azure RBAC and no local accounts, the OIDC issuer and workload identity, outbound through the NAT gateway, no upgrade channel. Also the user-assigned managed identity its control plane runs as, with Network Contributor on the virtual network. |
-| `NodePool` | An AKS system agent pool in the cluster's subnet, autoscaled by AKS between `minSize` and `maxSize`. |
+| `NodePool` | An AKS system agent pool in the cluster's subnet, spread across the region's availability zones, autoscaled by AKS between `minSize` and `maxSize`. |
 | `Identity` | A user-assigned managed identity, a federated credential for the ServiceAccount on the cluster's OIDC issuer, and `spec.azure.roleAssignments`. |
 
 The subnet is the lower half of the Network's `cidr`. With Azure CNI Overlay,
@@ -47,8 +47,39 @@ spec:
 Neither may overlap the Network's `cidr` or each other, and neither can
 change once the cluster exists.
 
-A virtual network's subnets span every zone in its region, so a Network's
-`zones` has no effect. Agent pools aren't pinned to zones yet.
+### Zones
+
+A cluster survives losing one availability zone:
+
+- A virtual network's subnets span every zone in its region, so a Network's
+  `zones` has no effect on Azure, and its one subnet serves every zone.
+- Its NAT gateway is StandardV2, which runs in every zone of the region,
+  with a StandardV2 public IP that is in every zone too, so egress keeps
+  working when a zone is lost. A Standard NAT gateway lives in one zone;
+  the other way to make egress survive a zone, a Standard gateway and a
+  subnet per zone, would need an agent pool per zone as well, and a
+  NodePool is one agent pool.
+- Each NodePool's agent pool is spread across every zone the region has,
+  as this subscription numbers them, and AKS's autoscaler balances nodes
+  across them. Give a pool a `minSize` of at least the number of zones
+  (three, where a region has them) to keep a node in each.
+- The AKS control plane (Standard tier) is zone-redundant on its own in a
+  region with zones.
+
+In a region without availability zones, the NAT gateway and public IP are
+Standard and agent pools are regional. A few regions with zones may not
+offer StandardV2 NAT gateways yet; there creating the Network fails with
+Azure's error.
+
+AKS can't move an agent pool to other zones, and Azure can't upgrade a
+Standard NAT gateway or public IP to StandardV2. A NodePool made before
+crucible spread pools across zones keeps its pool where it is: to spread
+it, create a new NodePool, wait for it to be Ready, then delete the old
+one. A Network made before crucible used StandardV2 keeps its Standard NAT
+gateway, since a new one would change the cluster's egress address. To
+replace it, detach the NAT gateway from the `nodes` subnet and delete it
+and its public IP: the Network's next reconcile makes StandardV2 ones and
+attaches them. Nodes have no way out between the two.
 
 ### Names, tags and ownership
 
@@ -190,6 +221,11 @@ crucible-operator needs these roles on its resource group:
 | Managed Identity Contributor | managed identities and federated credentials |
 | Managed Identity Operator | giving an AKS cluster its control plane identity |
 | Role Based Access Control Administrator | granting role assignments |
+
+crucible also reads the subscription's `Microsoft.Compute` resource
+provider (`Microsoft.Resources/subscriptions/providers/read`) to learn the
+region's availability zones, before it creates a Network's public IP or a
+NodePool's agent pool.
 
 Role Based Access Control Administrator can grant any role in the group, so
 whoever holds it effectively owns the group: give each cluster a resource
@@ -335,5 +371,3 @@ with its federated credential.
 ## Not yet
 
 - Node Auto Provisioning (AKS's Karpenter) for workload nodes.
-- Zones: agent pools aren't pinned to availability zones, and the NAT gateway
-  is regional rather than zone-redundant.

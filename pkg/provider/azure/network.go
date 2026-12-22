@@ -25,6 +25,14 @@ const natIdleTimeout = 4
 // part here. The subnet's default outbound access is off: nodes reach the
 // internet through the NAT gateway and nothing else.
 //
+// In a region with availability zones the NAT gateway is StandardV2,
+// which is zone-redundant, with a zone-redundant StandardV2 public IP, so
+// egress survives losing a zone. A Standard NAT gateway lives in one zone,
+// and the alternative, one per zone, would need a subnet per zone and so
+// an agent pool per zone, which a NodePool is not. In a region without
+// zones there is nothing to be redundant across, and the gateway is
+// Standard.
+//
 // The resource group is created here if it is missing, since a Network is
 // the first thing a cluster needs. It is never deleted: other things may
 // live in it.
@@ -126,11 +134,24 @@ func (c *networks) ensure(ctx context.Context, n *v1alpha1.Network) error {
 	t := tags(n, "")
 
 	ipName := publicIPName(n.Name)
+	v2 := st.ip != nil && publicIPv2(st.ip)
 	if st.ip == nil {
+		zones, err := c.p.regionZones(ctx, region)
+		if err != nil {
+			return err
+		}
+		// StandardV2 where there are zones to be redundant across. The
+		// public IP is in every zone, as the gateway is.
+		v2 = len(zones) > 0
+		sku := armnetwork.PublicIPAddressSKUNameStandard
+		if v2 {
+			sku = armnetwork.PublicIPAddressSKUNameStandardV2
+		}
 		if err := c.p.network.PutPublicIP(ctx, rg, ipName, armnetwork.PublicIPAddress{
 			Location: &region,
 			Tags:     t,
-			SKU:      &armnetwork.PublicIPAddressSKU{Name: new(armnetwork.PublicIPAddressSKUNameStandard)},
+			Zones:    zonePointers(zones),
+			SKU:      &armnetwork.PublicIPAddressSKU{Name: &sku},
 			Properties: &armnetwork.PublicIPAddressPropertiesFormat{
 				PublicIPAllocationMethod: new(armnetwork.IPAllocationMethodStatic),
 				PublicIPAddressVersion:   new(armnetwork.IPVersionIPv4),
@@ -142,10 +163,20 @@ func (c *networks) ensure(ctx context.Context, n *v1alpha1.Network) error {
 
 	natName := natGatewayName(n.Name)
 	if st.nat == nil || !natUses(st.nat, c.p.publicIPID(ipName)) {
+		// The gateway's SKU follows its public IP's: a StandardV2 gateway
+		// takes only StandardV2 addresses, and a Standard one only
+		// Standard. A Network made before crucible used StandardV2 keeps
+		// its Standard IP, and so its gateway: Azure can't upgrade either
+		// in place, and a new one would change the cluster's egress
+		// address.
+		sku := armnetwork.NatGatewaySKUNameStandard
+		if v2 {
+			sku = armnetwork.NatGatewaySKUNameStandardV2
+		}
 		g := armnetwork.NatGateway{
 			Location: &region,
 			Tags:     t,
-			SKU:      &armnetwork.NatGatewaySKU{Name: new(armnetwork.NatGatewaySKUNameStandard)},
+			SKU:      &armnetwork.NatGatewaySKU{Name: &sku},
 			Properties: &armnetwork.NatGatewayPropertiesFormat{
 				IdleTimeoutInMinutes: new(int32(natIdleTimeout)),
 			},
@@ -354,6 +385,12 @@ func subnetPrefix(s *armnetwork.Subnet) string {
 
 func subnetUses(s *armnetwork.Subnet, natID string) bool {
 	return s.Properties != nil && s.Properties.NatGateway != nil && strings.EqualFold(deref(s.Properties.NatGateway.ID), natID)
+}
+
+// publicIPv2 reports whether ip is a StandardV2 public IP, which only a
+// StandardV2 NAT gateway can use.
+func publicIPv2(ip *armnetwork.PublicIPAddress) bool {
+	return ip.SKU != nil && deref(ip.SKU.Name) == armnetwork.PublicIPAddressSKUNameStandardV2
 }
 
 func natUses(g *armnetwork.NatGateway, ipID string) bool {

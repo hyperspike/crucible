@@ -72,6 +72,9 @@ type fakeAzure struct {
 	mu sync.Mutex
 
 	groups map[string]*armresources.ResourceGroup
+	// zones is each region's availability zones; a region not in it has
+	// none.
+	zones map[string][]string
 
 	vnets map[string]*armnetwork.VirtualNetwork
 	nats  map[string]*armnetwork.NatGateway
@@ -105,6 +108,7 @@ type fakeAzure struct {
 func newFakeAzure() *fakeAzure {
 	return &fakeAzure{
 		groups: map[string]*armresources.ResourceGroup{},
+		zones:  map[string][]string{testRegion: {"1", "2", "3"}},
 		vnets:  map[string]*armnetwork.VirtualNetwork{}, nats: map[string]*armnetwork.NatGateway{},
 		ips:      map[string]*armnetwork.PublicIPAddress{},
 		clusters: map[string]*armcontainerservice.ManagedCluster{}, pools: map[string]map[string]*armcontainerservice.AgentPool{},
@@ -159,6 +163,12 @@ func (f *fakeAzure) CreateGroup(_ context.Context, name string, g armresources.R
 	g.Name = new(name)
 	f.groups[name] = &g
 	return nil
+}
+
+func (f *fakeAzure) RegionZones(_ context.Context, region string) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.zones[region]), nil
 }
 
 // --- networking ---
@@ -284,9 +294,20 @@ func (f *fakeAzure) PutNATGateway(_ context.Context, rg, name string, g armnetwo
 	if err := f.requireGroup(rg); err != nil {
 		return err
 	}
-	for _, ip := range g.Properties.PublicIPAddresses {
-		if _, ok := f.ips[lastSegment(deref(ip.ID))]; !ok {
+	v2 := g.SKU != nil && deref(g.SKU.Name) == armnetwork.NatGatewaySKUNameStandardV2
+	if v2 && len(g.Zones) > 0 {
+		return apiErr(400, "StandardV2NatGatewayIsZoneRedundant")
+	}
+	if cur, ok := f.nats[name]; ok && deref(cur.SKU.Name) != deref(g.SKU.Name) {
+		return apiErr(400, "NatGatewaySkuCannotBeChanged")
+	}
+	for _, ref := range g.Properties.PublicIPAddresses {
+		ip, ok := f.ips[lastSegment(deref(ref.ID))]
+		if !ok {
 			return apiErr(400, "InvalidResourceReference")
+		}
+		if publicIPv2(ip) != v2 {
+			return apiErr(400, "NatGatewayPublicIPSkuMismatch")
 		}
 	}
 	g.ID, g.Name = new(f.id("Microsoft.Network/natGateways", name)), new(name)
@@ -331,6 +352,14 @@ func (f *fakeAzure) PutPublicIP(_ context.Context, rg, name string, ip armnetwor
 	f.netCalls++
 	if err := f.requireGroup(rg); err != nil {
 		return err
+	}
+	if cur, ok := f.ips[name]; ok && deref(cur.SKU.Name) != deref(ip.SKU.Name) {
+		return apiErr(400, "PublicIPSkuCannotBeChanged")
+	}
+	for _, z := range ip.Zones {
+		if !slices.Contains(f.zones[deref(ip.Location)], deref(z)) {
+			return apiErr(400, "ZoneNotAvailableInRegion")
+		}
 	}
 	ip.ID, ip.Name = new(f.id("Microsoft.Network/publicIPAddresses", name)), new(name)
 	ip.Tags = cloneTags(ip.Tags)
@@ -399,7 +428,7 @@ func toProfile(ap *armcontainerservice.AgentPool) *armcontainerservice.ManagedCl
 		Count: p.Count, MinCount: p.MinCount, MaxCount: p.MaxCount, EnableAutoScaling: p.EnableAutoScaling,
 		OrchestratorVersion: p.OrchestratorVersion, CurrentOrchestratorVersion: p.CurrentOrchestratorVersion,
 		VnetSubnetID: p.VnetSubnetID, Tags: cloneTags(p.Tags), NodeLabels: p.NodeLabels, NodeTaints: p.NodeTaints,
-		ProvisioningState: p.ProvisioningState,
+		ProvisioningState: p.ProvisioningState, AvailabilityZones: p.AvailabilityZones,
 	}
 }
 
@@ -408,7 +437,7 @@ func fromProfile(p *armcontainerservice.ManagedClusterAgentPoolProfile) *armcont
 		Mode: p.Mode, Type: p.Type, OSType: p.OSType, VMSize: p.VMSize,
 		Count: p.Count, MinCount: p.MinCount, MaxCount: p.MaxCount, EnableAutoScaling: p.EnableAutoScaling,
 		OrchestratorVersion: p.OrchestratorVersion, VnetSubnetID: p.VnetSubnetID, Tags: cloneTags(p.Tags),
-		NodeLabels: p.NodeLabels, NodeTaints: p.NodeTaints,
+		NodeLabels: p.NodeLabels, NodeTaints: p.NodeTaints, AvailabilityZones: p.AvailabilityZones,
 	}}
 }
 
@@ -650,6 +679,11 @@ func (f *fakeAzure) PutAgentPool(_ context.Context, _, cluster, name string, ap 
 		if f.subnetByID(deref(props.VnetSubnetID)) == nil {
 			return apiErr(400, "InvalidSubnet")
 		}
+		for _, z := range props.AvailabilityZones {
+			if !slices.Contains(f.zones[deref(mc.Location)], deref(z)) {
+				return apiErr(400, "AvailabilityZoneNotSupported")
+			}
+		}
 		f.addPool(cluster, name, &ap)
 		return nil
 	}
@@ -659,6 +693,9 @@ func (f *fakeAzure) PutAgentPool(_ context.Context, _, cluster, name string, ap 
 	}
 	if deref(props.VMSize) != deref(cp.VMSize) {
 		return apiErr(400, "ChangingVMSizeNotAllowed")
+	}
+	if !slices.Equal(zoneStrings(props.AvailabilityZones), zoneStrings(cp.AvailabilityZones)) {
+		return apiErr(400, "ChangingAvailabilityZonesNotAllowed")
 	}
 	if v := deref(props.OrchestratorVersion); v != deref(cp.OrchestratorVersion) {
 		if deref(props.MinCount) != deref(cp.MinCount) || deref(props.MaxCount) != deref(cp.MaxCount) ||

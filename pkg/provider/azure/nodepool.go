@@ -13,7 +13,8 @@ import (
 )
 
 // nodePools manages a NodePool as an AKS system agent pool in the
-// cluster's subnet, autoscaled by AKS between minSize and maxSize.
+// cluster's subnet, autoscaled by AKS between minSize and maxSize, and
+// spread across every availability zone of the cluster's region.
 //
 // Pools are system pools so that the cluster's add-ons can run on them
 // once the bootstrap pool is gone. A pool follows its control plane when
@@ -147,7 +148,20 @@ func (c *nodePools) create(ctx context.Context, np *v1alpha1.NodePool, mc *armco
 	if subnet == "" {
 		return fmt.Errorf("AKS cluster %s has no agent pool in a subnet to put agent pool %s in", np.Spec.ClusterRef.Name, np.Name)
 	}
+	// Every zone of the region: the subnet spans them all, and the NAT
+	// gateway is zone-redundant, so a pool across zones keeps nodes when
+	// one zone is lost. AKS can't move a pool to other zones later, so
+	// this is fixed when the pool is made.
+	region := deref(mc.Location)
+	if region == "" {
+		region = c.p.regionOf(np)
+	}
+	zones, err := c.p.regionZones(ctx, region)
+	if err != nil {
+		return err
+	}
 	props := &armcontainerservice.ManagedClusterAgentPoolProfileProperties{
+		AvailabilityZones:   zonePointers(zones),
 		Mode:                new(armcontainerservice.AgentPoolModeSystem),
 		Type:                new(armcontainerservice.AgentPoolTypeVirtualMachineScaleSets),
 		OSType:              new(armcontainerservice.OSTypeLinux),
@@ -160,7 +174,7 @@ func (c *nodePools) create(ctx context.Context, np *v1alpha1.NodePool, mc *armco
 		UpgradeSettings: &armcontainerservice.AgentPoolUpgradeSettings{MaxSurge: new("1")},
 	}
 	setScaling(props, np)
-	err := c.p.aks.PutAgentPool(ctx, c.p.resourceGroup, np.Spec.ClusterRef.Name, np.Name, armcontainerservice.AgentPool{Properties: props})
+	err = c.p.aks.PutAgentPool(ctx, c.p.resourceGroup, np.Spec.ClusterRef.Name, np.Name, armcontainerservice.AgentPool{Properties: props})
 	if err != nil {
 		return fmt.Errorf("create agent pool %s: %w", np.Name, err)
 	}
