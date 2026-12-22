@@ -16,12 +16,15 @@ import (
 
 const accountUsage = `Usage:
   crucible account init aws --region <region> --image <ecr-image> --hub-role <arn> [flags]
+  crucible account init aws --method Instance --region <region> --ami <ami> --subnet <subnet> \
+      --hub-role <arn> [flags]
   crucible account init gcp --project <id> --region <region> --image <image> --hub-principal <principal> [flags]
   crucible account init azure --subscription <id> --region <region> --cluster-group <group> \
       --image <image> --hub-principal <object-id> [flags]
 
-Installs the seed (a Lambda function, a Cloud Run job or a Container Apps
-job) in the workload account, project or subscription your credentials are
+Installs the seed (a Lambda function, or on AWS with --method Instance what
+seed instances need; a Cloud Run job or a Container Apps job) in the
+workload account, project or subscription your credentials are
 for, and prints what the hub needs to launch seeds there. Run it again to
 update the seed's image or settings; the seed key is kept.
 `
@@ -45,7 +48,14 @@ func runAccount(ctx context.Context, args []string) error {
 }
 
 func accountInitAWS(ctx context.Context, args []string) error {
+	for i, a := range args {
+		if a == "--method=Instance" || a == "-method=Instance" ||
+			(a == "--method" || a == "-method") && i+1 < len(args) && args[i+1] == "Instance" {
+			return accountInitAWSInstance(ctx, args)
+		}
+	}
 	fs := flag.NewFlagSet("account init aws", flag.ExitOnError)
+	fs.String("method", "Function", "Function (a Lambda function) or Instance (EC2 instances from a seed AMI)")
 	var opts aws.AccountOptions
 	fs.StringVar(&opts.Region, "region", "", "the region the seed function runs in")
 	fs.StringVar(&opts.AccountID, "account-id", "", "refuse to run unless the credentials are for this account")
@@ -82,6 +92,46 @@ Its role:      %s
      function: %s
      publicKey: %s
 `, res.FunctionARN, res.RoleARN, opts.HubRole, indent(res.HubPolicy, "   "), res.FunctionARN, res.PublicKey)
+	return nil
+}
+
+func accountInitAWSInstance(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("account init aws --method Instance", flag.ExitOnError)
+	fs.String("method", "Instance", "Instance: EC2 instances from a seed AMI")
+	var opts aws.InstanceAccountOptions
+	var amis stringList
+	fs.StringVar(&opts.Region, "region", "", "the region seed instances run in")
+	fs.StringVar(&opts.AccountID, "account-id", "", "refuse to run unless the credentials are for this account")
+	fs.Var(&amis, "ami", "a seed AMI the hub may launch, in --region; give it again for more")
+	fs.StringVar(&opts.Subnet, "subnet", "",
+		"the subnet seed instances run in, which must reach the internet (public, or with a NAT gateway)")
+	fs.StringVar(&opts.InstanceType, "instance-type", aws.DefaultSeedInstanceType, "the seed instance's type")
+	fs.StringVar(&opts.HubRole, "hub-role", "",
+		"ARN of the hub's crucible-operator role, the one principal allowed to assume the launcher role")
+	_ = fs.Parse(args)
+	opts.AMIs = amis
+	if opts.Region == "" || len(opts.AMIs) == 0 || opts.Subnet == "" || opts.HubRole == "" {
+		return errors.New("--region, --ami, --subnet and --hub-role are required")
+	}
+	res, err := aws.InitInstanceAccount(ctx, opts)
+	if err != nil {
+		return err
+	}
+	fmt.Printf(`Launcher role:      %s
+Seed instance role: %s
+
+1. Let the hub's role assume the launcher role. In the hub's account, add
+   this to the policy of %s:
+
+%s
+
+2. Name a seed AMI and the seed's public key in each Seed for this account:
+
+   spec:
+     method: Instance
+     image: %s
+     publicKey: %s
+`, res.LauncherRoleARN, res.RoleARN, opts.HubRole, indent(res.HubPolicy, "   "), opts.AMIs[0], res.PublicKey)
 	return nil
 }
 

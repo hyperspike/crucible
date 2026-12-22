@@ -113,7 +113,7 @@ func TestCiliumENIPolicy(t *testing.T) {
 		{"create in the VPC's subnet", actCreate, arn + "subnet/subnet-1", vpc, true},
 		{"create in another VPC's subnet", actCreate, arn + "subnet/subnet-2", otherVPC, false},
 		{"create with another VPC's group", actCreate, arn + "security-group/sg-2", otherVPC, false},
-		{"tag on create", ec2CreateTags, eni, map[string]string{"ec2:CreateAction": "CreateNetworkInterface", keyRequestTag: cluster}, true},
+		{"tag on create", ec2CreateTags, eni, map[string]string{keyCreateAction: "CreateNetworkInterface", keyRequestTag: cluster}, true},
 		{"tag afterwards", ec2CreateTags, eni, map[string]string{keyRequestTag: cluster}, false},
 		{"tag an instance", ec2CreateTags, instance, nil, false},
 		{"delete ours", actDelete, eni, ours, true},
@@ -130,7 +130,7 @@ func TestCiliumENIPolicy(t *testing.T) {
 		{"assign on a primary interface in the VPC", actAssign, eni, vpc, true},
 		{"assign in another VPC", actAssign, eni, otherVPC, false},
 		{"unassign in another VPC", "ec2:UnassignPrivateIpAddresses", eni, otherVPC, false},
-		{"terminate", "ec2:TerminateInstances", instance, map[string]string{keyNodeGroup: cluster}, false},
+		{"terminate", actTerminateInstances, instance, map[string]string{keyNodeGroup: cluster}, false},
 	} {
 		if got := allows(t, doc, c.action, c.resource, c.keys); got != c.want {
 			t.Errorf("%s: allowed %v, want %v", c.name, got, c.want)

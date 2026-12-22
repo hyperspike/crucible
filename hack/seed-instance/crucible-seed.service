@@ -1,0 +1,26 @@
+# The AWS seed instance's one job: run the seed in the instance's user
+# data, then tag the instance with the outcome for the hub. Install it,
+# enabled, in the seed AMI; see docs/aws.md#the-seed-instance.
+#
+# An instance without user data, such as the one the AMI is built on, has
+# nothing to do, and the unit exits at once.
+[Unit]
+Description=crucible seed
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+# The manifests, add-ons and crucible-operator are where the flags'
+# defaults look: /etc/crucible.
+ExecStart=/usr/local/bin/crucible seed --ec2
+# The console output is the one log the account's administrators can read
+# without logging in, which a seed instance doesn't let anyone do.
+StandardOutput=journal+console
+StandardError=journal+console
+# A seed that fails tags its instance failed and stays down: the hub
+# reports it, and you delete the Seed to retry.
+Restart=no
+
+[Install]
+WantedBy=multi-user.target
