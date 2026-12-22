@@ -90,6 +90,13 @@ fn same_id(a: &Value, b: &Value) -> bool {
     text(a) == text(b)
 }
 
+/// Whether this node's own member takes connections. One that doesn't is out
+/// of etcd's majority already, as on a node whose kubelet doesn't start, so
+/// taking the node down costs etcd nothing.
+pub fn serving() -> bool {
+    std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 2379).into(), ALIVE).is_ok()
+}
+
 /// Whether a control-plane node may be taken down for an upgrade: every member
 /// answers, none reports an error, and none is a learner, which doesn't count
 /// towards a majority. The node going down is one of them, so with one that's

@@ -417,16 +417,20 @@ fn upgrade(order: &Order, booted: &Booted, setup: &Setup) -> Result<()> {
     if root == parse_hash(&booted.root).unwrap_or_default() {
         return Err("the release has this slot's root, but another kernel".into());
     }
-    if setup.control_plane {
+    if setup.control_plane && etcd::serving() {
         etcd::healthy().map_err(|e| format!("etcd isn't healthy: {e}"))?;
     }
-    if !committed(booted.slot, booted.slots, &firmware) {
+    let target = booted.slot.other();
+    let held = holds(booted, target, &root, &kernel)?;
+    // Going back, from a slot that never got committed to the one that is,
+    // which has the release: committing this one first would be the wrong
+    // way round.
+    if !committed(booted.slot, booted.slots, &firmware) && !held {
         commit_first(order, booted, &firmware)?;
     }
     let url = setup.url.as_deref().ok_or("the machine config names no boot server to fetch the release from")?;
     let base = format!("{}/images/{}", url.trim_end_matches('/'), order.release.kernel.to_ascii_lowercase());
-    let target = booted.slot.other();
-    if holds(booted, target, &root, &kernel)? {
+    if held {
         log(&format!("upgrade {}: slot {} has the release already", order.id, target.letter()));
     } else {
         write_slot(booted, target, &order.release, (&root, &kernel), &base)?;

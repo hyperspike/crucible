@@ -1016,6 +1016,14 @@ way back. Given an upgrade, it reboots first, through the firmware, with
 after the boot. It does that once an order: if the slot still isn't
 committed afterwards, the firmware ignores `BootNext`, and the agent answers
 with an error. An order's deadline has to leave time for the two boots.
+Going back is the exception: when the other slot is the committed one and
+holds the release ordered, the node switches to it straight away.
+
+**A control-plane node** takes an order only while every etcd member
+answers, none reports an error and none is a learner, since it takes its own
+member down with it. If its own member doesn't take connections at all, as
+on a node whose kubelet doesn't start, it's out of the majority already, and
+the node goes ahead: otherwise a bad release would leave it stuck.
 
 The agent remembers what it did of an order in
 `/var/lib/crucible/upgrade.json`, so a node that switched and came back on
