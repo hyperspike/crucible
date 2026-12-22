@@ -458,6 +458,9 @@ class Node:
         # Where its console's failures start to count: a bad release's are
         # expected.
         self.failures_from = 0
+        # Whether its agent may reboot it, as an upgrade does to commit a slot
+        # it only kexec'd into. QEMU exits instead.
+        self.reboots = False
 
     def blank(self):
         """An empty disk, a new TPM and the firmware's first variables: a new
@@ -533,7 +536,17 @@ class Node:
         self.vm.stop()
         self.start()
 
+    def revive(self):
+        """Starts its VM again if the node shut itself down to reboot. Its
+        console starts over, and so do the failures that count."""
+        if self.vm.process.poll() == 0 and "crucible-init: going down" in self.vm.output():
+            self.vm.stop()
+            self.failures_from = 0
+            self.start()
+
     def check(self):
+        if self.reboots:
+            self.revive()
         output = self.vm.output()
         assert not re.search(PANIC, output), f"{self.name} panicked"
         status = self.vm.process.poll()
@@ -1381,8 +1394,15 @@ def upgrades(program, cluster, checks, nodes, step):
         # The first node, by name, is the one it reaches. Its kubelet keeps
         # exiting, as it should.
         first, *rest = nodes
+        # A node reboots to commit slot B before it writes slot A.
+        for n in nodes:
+            n.reboots = True
         roll(releases["broken"], "8m")
-        failed = patiently("the rollout stops", lambda: upgraded("NodeFailed"), rest)
+
+        def stopped():
+            first.revive()
+            return upgraded("NodeFailed")
+        failed = patiently("the rollout stops", stopped, rest)
         stuck = [name for name in NODES if name in failed["message"]]
         assert stuck == [first.name], failed
         others = [name for name in NODES if name != stuck[0]]
@@ -1393,7 +1413,11 @@ def upgrades(program, cluster, checks, nodes, step):
         step(f"a release whose kubelet doesn't start stopped the rollout at {stuck[0]}, and no other node changed")
 
         roll(releases["next"], "25m")
-        eventually(f"{stuck[0]} runs the good release again", lambda: on(releases["next"], stuck), rest)
+
+        def back():
+            first.revive()
+            on(releases["next"], stuck)
+        eventually(f"{stuck[0]} runs the good release again", back, rest)
         first.failures_from = len(first.vm.output())
         eventually("the Cluster says it's up to date", lambda: upgraded("UpToDate"), nodes)
         on(releases["next"])
