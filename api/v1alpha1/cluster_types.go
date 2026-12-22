@@ -111,6 +111,12 @@ type SelfManagedCluster struct {
 	// +optional
 	Backup *EtcdBackup `json:"backup,omitempty"`
 
+	// certificates says when kubeadm's certificates on the control-plane
+	// nodes are renewed. They're renewed whether or not it's set: unset,
+	// the defaults apply.
+	// +optional
+	Certificates *SelfManagedCertificates `json:"certificates,omitempty"`
+
 	// release is the node image every node is to run. Changing it rolls the
 	// new release out, one node at a time, control-plane nodes first; setting
 	// the one before again rolls back. Unset, nodes keep what they run.
@@ -120,6 +126,102 @@ type SelfManagedCluster struct {
 	// upgrade says how a release is rolled out.
 	// +optional
 	Upgrade *NodeUpgrade `json:"upgrade,omitempty"`
+}
+
+// SelfManagedCertificates is when the operator orders a control-plane
+// node to renew kubeadm's certificates, one node at a time.
+type SelfManagedCertificates struct {
+	// renewBefore is how long before the earliest of a control-plane
+	// node's certificates runs out that the node renews them. The
+	// CertificatesValid condition turns False at half of it.
+	// +kubebuilder:default="720h"
+	// +optional
+	RenewBefore *metav1.Duration `json:"renewBefore,omitempty"`
+}
+
+// DefaultRenewCertificatesBefore is renewBefore when it isn't set.
+const DefaultRenewCertificatesBefore = 30 * 24 * time.Hour
+
+// RenewBeforeOrDefault is how long before they run out certificates are
+// renewed.
+func (c *SelfManagedCertificates) RenewBeforeOrDefault() time.Duration {
+	if c == nil || c.RenewBefore == nil {
+		return DefaultRenewCertificatesBefore
+	}
+	return c.RenewBefore.Duration
+}
+
+// CertificatesStatus is what the operator knows of the cluster's
+// certificates.
+type CertificatesStatus struct {
+	// expires is the earliest certificate of any node.
+	// +optional
+	Expires *CertificateExpiry `json:"expires,omitempty"`
+
+	// ordered is a renewal a control-plane node has been told to do, and
+	// hasn't answered yet.
+	// +optional
+	Ordered *CertificateRenewalOrdered `json:"ordered,omitempty"`
+
+	// lastRenewed is the latest renewal that worked.
+	// +optional
+	LastRenewed *CertificateRenewal `json:"lastRenewed,omitempty"`
+
+	// lastOrdered is when a renewal was last ordered. One that fails or
+	// runs out is ordered again an hour later, not at once.
+	// +optional
+	LastOrdered *metav1.Time `json:"lastOrdered,omitempty"`
+
+	// lastFailure says why the latest renewal that was ordered didn't
+	// work. It's cleared by one that does.
+	// +optional
+	LastFailure string `json:"lastFailure,omitempty"`
+}
+
+// CertificateExpiry is when a node's earliest certificate runs out.
+type CertificateExpiry struct {
+	// node it's on.
+	// +required
+	Node string `json:"node"`
+
+	// time it runs out.
+	// +required
+	Time metav1.Time `json:"time"`
+
+	// file it's in, such as pki/apiserver.crt, relative to
+	// /etc/kubernetes, or kubelet's, absolute.
+	// +optional
+	File string `json:"file,omitempty"`
+}
+
+// CertificateRenewalOrdered is an order to renew a node's certificates.
+type CertificateRenewalOrdered struct {
+	// id of the order.
+	// +required
+	ID string `json:"id"`
+
+	// node that's to renew them.
+	// +required
+	Node string `json:"node"`
+
+	// before is when the order runs out.
+	// +required
+	Before metav1.Time `json:"before"`
+}
+
+// CertificateRenewal is one renewal that worked.
+type CertificateRenewal struct {
+	// node whose certificates were renewed.
+	// +required
+	Node string `json:"node"`
+
+	// time the node answered.
+	// +required
+	Time metav1.Time `json:"time"`
+
+	// expires is when the earliest of them runs out now.
+	// +optional
+	Expires *metav1.Time `json:"expires,omitempty"`
 }
 
 // NodeRelease is a signed kernel and its root, as `make node-image` writes
@@ -578,6 +680,11 @@ type ClusterStatus struct {
 	// selfManaged cluster with a backup.
 	// +optional
 	Backup *EtcdBackupStatus `json:"backup,omitempty"`
+
+	// certificates is what the operator knows of a selfManaged cluster's
+	// certificates, and their renewal.
+	// +optional
+	Certificates *CertificatesStatus `json:"certificates,omitempty"`
 
 	// release is where the rollout of spec.selfManaged.release is, rebuilt
 	// from what each node says it runs.

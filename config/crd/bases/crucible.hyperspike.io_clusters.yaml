@@ -252,6 +252,20 @@ spec:
                     required:
                     - targets
                     type: object
+                  certificates:
+                    description: |-
+                      certificates says when kubeadm's certificates on the control-plane
+                      nodes are renewed. They're renewed whether or not it's set: unset,
+                      the defaults apply.
+                    properties:
+                      renewBefore:
+                        default: 720h
+                        description: |-
+                          renewBefore is how long before the earliest of a control-plane
+                          node's certificates runs out that the node renews them. The
+                          CertificatesValid condition turns False at half of it.
+                        type: string
+                    type: object
                   release:
                     description: |-
                       release is the node image every node is to run. Changing it rolls the
@@ -453,6 +467,81 @@ spec:
                     - id
                     - node
                     - time
+                    type: object
+                type: object
+              certificates:
+                description: |-
+                  certificates is what the operator knows of a selfManaged cluster's
+                  certificates, and their renewal.
+                properties:
+                  expires:
+                    description: expires is the earliest certificate of any node.
+                    properties:
+                      file:
+                        description: |-
+                          file it's in, such as pki/apiserver.crt, relative to
+                          /etc/kubernetes, or kubelet's, absolute.
+                        type: string
+                      node:
+                        description: node it's on.
+                        type: string
+                      time:
+                        description: time it runs out.
+                        format: date-time
+                        type: string
+                    required:
+                    - node
+                    - time
+                    type: object
+                  lastFailure:
+                    description: |-
+                      lastFailure says why the latest renewal that was ordered didn't
+                      work. It's cleared by one that does.
+                    type: string
+                  lastOrdered:
+                    description: |-
+                      lastOrdered is when a renewal was last ordered. One that fails or
+                      runs out is ordered again an hour later, not at once.
+                    format: date-time
+                    type: string
+                  lastRenewed:
+                    description: lastRenewed is the latest renewal that worked.
+                    properties:
+                      expires:
+                        description: expires is when the earliest of them runs out
+                          now.
+                        format: date-time
+                        type: string
+                      node:
+                        description: node whose certificates were renewed.
+                        type: string
+                      time:
+                        description: time the node answered.
+                        format: date-time
+                        type: string
+                    required:
+                    - node
+                    - time
+                    type: object
+                  ordered:
+                    description: |-
+                      ordered is a renewal a control-plane node has been told to do, and
+                      hasn't answered yet.
+                    properties:
+                      before:
+                        description: before is when the order runs out.
+                        format: date-time
+                        type: string
+                      id:
+                        description: id of the order.
+                        type: string
+                      node:
+                        description: node that's to renew them.
+                        type: string
+                    required:
+                    - before
+                    - id
+                    - node
                     type: object
                 type: object
               conditions:

@@ -49,9 +49,6 @@ const (
 	// so it's the one to uncordon it. A node a person cordoned stays so.
 	annotationCordoned = "crucible.hyperspike.io/cordoned-for-upgrade"
 	cordonedByUs       = "true"
-	// annotationRenewCertificates is the certificate renewal's order. A node
-	// with one open isn't upgraded until it's done.
-	annotationRenewCertificates = "crucible.hyperspike.io/renew-certificates"
 	// mirrorPod marks a static pod's mirror, which can't be evicted.
 	mirrorPod = "kubernetes.io/config.mirror"
 
@@ -238,7 +235,8 @@ func (r *UpgradeReconciler) roll(ctx context.Context, c *v1alpha1.Cluster, nodes
 		}
 	}
 	for _, s := range next {
-		if _, ok := s.node.Annotations[annotationRenewCertificates]; ok {
+		// A node renewing its certificates isn't upgraded until it's done.
+		if _, ok := s.node.Annotations[v1alpha1.AnnotationRenewCertificates]; ok {
 			return waiting(fmt.Sprintf("Waiting for node %s to renew its certificates.", s.node.Name))
 		}
 	}
