@@ -49,6 +49,10 @@ register a `seed.Launcher` with `seed.RegisterLauncher`.
   seed writes the cluster's own token there (`seed.Options.ClusterToken`),
   so the provider only has to accept `credentials.source: Secret` and refuse
   `WorkloadIdentity`.
+- **`Credentials.Kube` is for providers whose resources are the cluster's
+  own.** In the operator it's that cluster's API server; in the seed it's
+  nil. `BareMetal` reads its Machines and nodes through it, and refuses a
+  Cluster that isn't the one it's in. A cloud provider never reads it.
 - **Kubeconfig uses short-lived credentials**: an EKS token, a GKE access
   token. Nothing long-lived is written down.
 

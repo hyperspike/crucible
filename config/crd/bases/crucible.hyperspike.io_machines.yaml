@@ -153,6 +153,19 @@ spec:
                   at once, which only a person on each key server can undo: setting this
                   back to false doesn't.
                 type: boolean
+              storageDisks:
+                description: |-
+                  storageDisks are the machine's disks for Ceph, by a name that doesn't
+                  change from boot to boot. With spec.selfManaged.rook on the Cluster,
+                  each becomes an OSD once the machine's node has joined. Name only
+                  disks Ceph may wipe, never the one the OS is installed on.
+                items:
+                  maxLength: 255
+                  pattern: ^/dev/disk/by-(id|path)/[^/]+$
+                  type: string
+                maxItems: 64
+                type: array
+                x-kubernetes-list-type: set
               varKey:
                 description: |-
                   varKey gives the machine the key of a /var that another machine made,

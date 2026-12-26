@@ -15,7 +15,7 @@ import (
 // Providers builds a provider.Provider from a ProviderConfig name,
 // resolving its credentials.
 type Providers struct {
-	// Client reads ProviderConfigs.
+	// Client reads ProviderConfigs, and writes for the BareMetal provider.
 	Client client.Client
 	// Reader reads credential Secrets. It should be an uncached reader
 	// (the manager's APIReader), so the manager never caches Secrets.
@@ -45,7 +45,7 @@ func (p *Providers) Credentials(ctx context.Context, cfg *v1alpha1.ProviderConfi
 	if src == "" {
 		src = v1alpha1.CredentialsWorkloadIdentity
 	}
-	creds := provider.Credentials{Source: src}
+	creds := provider.Credentials{Source: src, Kube: uncached{Client: p.Client, reader: p.Reader}}
 	if src != v1alpha1.CredentialsSecret {
 		return creds, nil
 	}
@@ -72,4 +72,20 @@ func (p *Providers) SecretKey(ctx context.Context, namespace, name, key string) 
 		return "", fmt.Errorf("secret %s/%s has no key %q", namespace, name, key)
 	}
 	return string(v), nil
+}
+
+// uncached reads with reader and writes with Client. The BareMetal
+// provider reads a few ConfigMaps and Namespaces on every poll; through the
+// manager's cache that would watch every one in the cluster.
+type uncached struct {
+	client.Client
+	reader client.Reader
+}
+
+func (u uncached) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return u.reader.Get(ctx, key, obj, opts...)
+}
+
+func (u uncached) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	return u.reader.List(ctx, list, opts...)
 }

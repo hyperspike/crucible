@@ -16,7 +16,7 @@ reconciled by the cluster's own crucible-operator.
 | AWS, GCP, Azure, DigitalOcean | managed | done |
 | Linode | self-managed | once self-managed works; standard LKE can't join a VPC |
 | Scaleway, OVHcloud | managed | if users ask |
-| Bare metal, on-prem | self-managed | the first self-managed target; see the [on-prem plan](on-prem.md) |
+| Bare metal, on-prem | self-managed | the first self-managed target, being built: the `BareMetal` provider reports on a cluster's machines and nodes ([Resources](resources.md#bare-metal)); see the [on-prem plan](on-prem.md) |
 | Hetzner | self-managed | if users ask |
 
 Not planned: Oracle Cloud (OKE). Not used as dependencies: Talos, k3s and

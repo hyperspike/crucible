@@ -103,6 +103,9 @@ func main() {
 			"before they run out.")
 	nodeUpgrades := flag.Bool("node-upgrades", true,
 		"Roll the release in spec.selfManaged.release of self-managed Clusters out over their nodes.")
+	storage := flag.Bool("storage", true,
+		"Apply the storage network of self-managed Clusters with spec.selfManaged.storageNetwork, "+
+			"and with spec.selfManaged.rook their CephCluster.")
 	networkDevices := flag.Bool("network-devices", true,
 		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
 			"as its NetworkDevices say.")
@@ -227,6 +230,7 @@ func main() {
 		Backup:         *etcdBackup,
 		Certificates:   *certificateRenewal,
 		Upgrades:       *nodeUpgrades,
+		Storage:        *storage,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

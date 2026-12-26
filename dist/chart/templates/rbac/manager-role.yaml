@@ -26,6 +26,7 @@ rules:
   verbs:
   - create
   - get
+  - patch
 - apiGroups:
   - ""
   resources:
@@ -61,6 +62,16 @@ rules:
   resources:
   - serviceaccounts
   verbs:
+  - get
+  - patch
+- apiGroups:
+  - ceph.rook.io
+  resources:
+  - cephblockpools
+  - cephclusters
+  - cephfilesystems
+  verbs:
+  - create
   - get
   - patch
 - apiGroups:
@@ -120,3 +131,18 @@ rules:
   - get
   - list
   - watch
+- apiGroups:
+  - k8s.cni.cncf.io
+  resources:
+  - network-attachment-definitions
+  verbs:
+  - create
+  - get
+  - patch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - create
+  - get

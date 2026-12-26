@@ -156,6 +156,7 @@ spec:
                 - GCP
                 - Azure
                 - DigitalOcean
+                - BareMetal
                 - Fake
                 type: string
               region:

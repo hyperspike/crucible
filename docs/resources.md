@@ -8,7 +8,7 @@ All kinds are in `crucible.hyperspike.io/v1alpha1`.
 
 Cluster-scoped. A cloud account (`provider`, `region`, and `aws.accountID`,
 `gcp.project` or `azure.subscriptionID`/`tenantID`/`resourceGroup`; nothing
-more on DigitalOcean) and the
+more on DigitalOcean or `BareMetal`) and the
 credentials crucible uses there:
 
 | `credentials.source` | Used by |
@@ -19,6 +19,10 @@ credentials crucible uses there:
 
 Its Ready condition says whether the credentials resolve and the provider is
 built into the binary.
+
+`BareMetal` is the machines at a site. `region` names the site, and
+`credentials` is ignored: there's no cloud account, only the cluster the
+operator runs in. See [Bare metal](#bare-metal).
 
 ## Managed kinds
 
@@ -43,9 +47,34 @@ create.
 | Kind | Cloud resources | Notable fields |
 | --- | --- | --- |
 | `Network` | VPC (AWS, GCP, DigitalOcean), VNet (Azure), and subnets | `cidr`, `zones` |
-| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `gcp.nodeAutoprovisioning` (GKE: node pools made by GKE for pods no NodePool fits, within `maxCPU` and `maxMemoryGB`; see [Google Cloud](gcp.md#node-auto-provisioning)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `azure.nodeAutoProvisioning` (AKS: Node Auto Provisioning, AKS's Karpenter, for workload nodes; see [Azure](azure.md#node-auto-provisioning)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)), `selfManaged.certificates.renewBefore` (self-managed: when kubeadm's certificates are renewed; see [below](#certificate-renewal)) |
-| `NodePool` | a managed node group for system nodes | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS; on bare metal, the cluster the operator runs in | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `gcp.nodeAutoprovisioning` (GKE: node pools made by GKE for pods no NodePool fits, within `maxCPU` and `maxMemoryGB`; see [Google Cloud](gcp.md#node-auto-provisioning)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `azure.nodeAutoProvisioning` (AKS: Node Auto Provisioning, AKS's Karpenter, for workload nodes; see [Azure](azure.md#node-auto-provisioning)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)), `selfManaged.certificates.renewBefore` (self-managed: when kubeadm's certificates are renewed; see [below](#certificate-renewal)), `selfManaged.storageNetwork` and `selfManaged.rook` (self-managed: Ceph, with its replication on a network of its own; see [below](#storage)) |
+| `NodePool` | a managed node group for system nodes; on bare metal, the nodes labelled with it | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
 | `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies`: `Karpenter` or `CiliumENI`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal, or with `googleServiceAccount` to a Google service account the ServiceAccount impersonates; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure, and GCP with `googleServiceAccount`). DigitalOcean reports it as unsupported. |
+
+### Bare metal
+
+A Cluster or NodePool whose ProviderConfig is `BareMetal` creates nothing:
+machines join when they're [accepted](#machine), not when an object asks for
+them. The provider only reports on what's there, in the cluster whose
+operator runs it, and refuses a Cluster whose `status.externalID` (the UID of
+the cluster's `kube-system` namespace) is another cluster's.
+
+- **A Cluster** is Ready while one of its control-plane nodes is. Its
+  `status.endpoint`, `version` and `serviceCIDR` come from what kubeadm
+  wrote: `kube-public/cluster-info` and `kube-system/kubeadm-config`. A
+  self-managed Cluster may still leave `providerConfigRef` out, and then the
+  operator reports nothing for it.
+- **A NodePool** is the nodes labelled `crucible.hyperspike.io/node-pool:
+  <name>`, which their machine configs give them. It's Ready once `minSize`
+  of them are, and the operator adds `labels` to every one. `instanceType`
+  is required but isn't read: name the kind of machine.
+- **`deletionPolicy: Delete`** is refused: crucible doesn't wipe or power off
+  a machine because an object was deleted. Retire the Machines instead.
+- **Networks and Identities** are unsupported. A bare metal cluster has no
+  Network, so leave `networkRef` out, and no workload identity.
+
+The seed can't use the provider yet, so `crucible bootstrap` doesn't make
+bare metal clusters.
 
 ### Backups of etcd
 
@@ -322,6 +351,49 @@ off`, such as RouterOS's option 67) gives every machine the default
 installer, so reinstall upgrades there need the release at the top of
 `--images`.
 
+### Storage
+
+With `spec.selfManaged.storageNetwork`, the operator gives Rook's pods a
+second interface on the nodes' storage network, which carries Ceph's
+replication. See the [on-prem plan](on-prem.md) for the design.
+
+```yaml
+spec:
+  selfManaged:
+    storageNetwork:
+      interface: storage0      # the default; the machine config names it
+      mtu: 9000                # unset, the interface's own
+      cluster:
+        podCIDR: 192.168.200.0/24
+    rook: {}
+```
+
+It applies the NetworkAttachmentDefinition `rook-ceph/ceph-cluster`: a
+macvlan on `interface`, with addresses from `podCIDR` that Whereabouts hands
+out. Multus must be installed. With `rook`, which needs the Rook operator, it
+also creates a `CephCluster` with three monitors and one OSD for each disk in
+the Machines' `spec.storageDisks`, a three-way replicated block pool and a
+shared filesystem, and the StorageClasses `ceph-block` (the default) and
+`ceph-filesystem`.
+
+These are created when there's no CephCluster, as a starting point that git
+takes over. Once there is one, the operator keeps only its
+`spec.storage.nodes`, from the Machines, and doesn't put back what git
+removes: one that joins with `storageDisks` gets its OSDs without anyone
+editing the CephCluster. So leave that field out of git. Removing
+`storageNetwork` leaves everything as it is, because Ceph's data is on it.
+
+The `StorageReady` condition says how it went:
+
+| Reason | Means |
+| --- | --- |
+| `Applied` | The definition, and with `rook` the CephCluster, are applied. |
+| `WaitingForMultus` | NetworkAttachmentDefinitions aren't served: install Multus. |
+| `WaitingForRook` | CephClusters aren't served: install the Rook operator. |
+| `ApplyError` | Something else failed; the message says what. |
+
+`--storage=false` turns it off.
+
 ## Seed
 
 On a hub only. Asks the hub to bootstrap one workload cluster; see
@@ -363,6 +435,7 @@ kubectl patch machine <ID> --type merge -p '{"spec":{"accepted":true}}'
 | `spec.reinstall` | Writes the OS again the next time the machine boots the installer, and keeps `/var`. Any new value, such as the date, orders it once more. Without it, the installer only writes to a machine that has a node if that node's OS is damaged. |
 | `spec.paused` | Keeps the operator from [repairing](#repair) the node, for maintenance. It also forgets earlier repairs. |
 | `spec.retired` | Takes the machine out of the cluster for good, see [Retiring a machine](#retiring-a-machine). It gets nothing more from the boot server, nor from the [key servers](#withdrawing-from-the-key-servers). |
+| `spec.storageDisks` | Its disks for Ceph, by `/dev/disk/by-id/` or `/dev/disk/by-path/`. With `spec.selfManaged.rook` each becomes an OSD once the node has joined (see [Storage](#storage)). Ceph wipes them, so never name the disk the OS is on. |
 | `spec.bmc` | Its management controller, see [Power](#power) |
 | `status.certificate` | `Verified` if a maker in `--tpm-makers` vouches for the TPM, `Unverified` or `Missing` |
 | `status.manufacturer`, `model`, `serial`, `macs` | What the machine said of itself. Nothing proves it. |

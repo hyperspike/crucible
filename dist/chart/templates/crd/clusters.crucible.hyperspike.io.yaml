@@ -375,6 +375,59 @@ spec:
                     - kubernetes
                     - root
                     type: object
+                  rook:
+                    description: |-
+                      rook has the operator create a CephCluster on the machines'
+                      storageDisks, with a replicated block pool and a shared filesystem,
+                      and a StorageClass for each, the block one the default. The Rook
+                      operator must be installed. The CephCluster is a starting point: once
+                      it exists the operator changes only its spec.storage.nodes, from the
+                      Machines, so leave that field out of git.
+                    type: object
+                  storageNetwork:
+                    description: |-
+                      storageNetwork is the network the nodes' storage interface is on,
+                      kept apart from the nodes' own. The operator gives pods in rook-ceph
+                      a second interface on it, a macvlan on the storage interface with an
+                      address from podCIDR, for Ceph's replication.
+                    properties:
+                      cluster:
+                        description: cluster is the side of the network Ceph's daemons
+                          replicate on.
+                        properties:
+                          podCIDR:
+                            description: |-
+                              podCIDR is the range pods' addresses on the storage network come
+                              from. It must not overlap the nodes' own addresses there, nor
+                              anything else on that network.
+                            maxLength: 43
+                            type: string
+                            x-kubernetes-validations:
+                            - message: podCIDR must be a network address in CIDR notation,
+                                such as 192.168.200.0/24
+                              rule: isCIDR(self) && cidr(self) == cidr(self).masked()
+                        required:
+                        - podCIDR
+                        type: object
+                      interface:
+                        default: storage0
+                        description: |-
+                          interface is the storage interface's name on every node, as the
+                          machine config names it.
+                        pattern: ^[a-z][a-z0-9]{0,14}$
+                        type: string
+                      mtu:
+                        description: |-
+                          mtu of the pods' interfaces on the storage network. Unset, it's the
+                          storage interface's own. Jumbo frames (9000) need every switch port
+                          on the way to pass them.
+                        format: int32
+                        maximum: 9216
+                        minimum: 1280
+                        type: integer
+                    required:
+                    - cluster
+                    type: object
                   upgrade:
                     description: upgrade says how a release is rolled out.
                     properties:
@@ -402,6 +455,9 @@ spec:
                         type: string
                     type: object
                 type: object
+                x-kubernetes-validations:
+                - message: 'rook needs a storageNetwork: Ceph replicates over it'
+                  rule: '!has(self.rook) || has(self.storageNetwork)'
               version:
                 description: |-
                   version is the Kubernetes minor version, such as "1.37". The provider
