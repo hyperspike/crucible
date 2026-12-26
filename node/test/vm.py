@@ -34,7 +34,8 @@ class VM:
     """A VM with its serial console in a file. Its software TPM keeps its state
     in the directory tpm, or it has none if that's None."""
 
-    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=(), tpm="tpm", disk_order=None):
+    def __init__(self, work, disk, variables, cpus=2, memory=1024, nic=(), tpm="tpm", disk_order=None, disks=()):
+        """disks are more disks, as (file, serial number) pairs."""
         self.console = work / "console"
         self.console.write_bytes(b"")
         qmp = work / "qmp"
@@ -59,6 +60,9 @@ class VM:
             "-drive", f"if=pflash,format=raw,unit=1,file={variables}",
             "-drive", f"if=none,id=disk,format=raw,file={disk}",
             "-device", "virtio-blk-pci,drive=disk" + (f",bootindex={disk_order}" if disk_order else ""),
+            *[a for i, (file, serial) in enumerate(disks)
+              for a in ("-drive", f"if=none,id=disk{i},format=raw,file={file}",
+                        "-device", f"virtio-blk-pci,drive=disk{i},serial={serial}")],
             *device, *nic,
             "-serial", f"file:{self.console}", "-qmp", f"unix:{qmp},server,wait=off",
         ])

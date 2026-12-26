@@ -30,8 +30,8 @@ import (
 //
 //	# crucible.hyperspike.io/when: <condition>
 //
-// is applied only when the condition holds. The one condition is
-// "karpenter": the Cluster has spec.aws.karpenter.
+// is applied only when the condition holds: "karpenter" when the Cluster
+// has spec.aws.karpenter, and "rook" when it has spec.selfManaged.rook.
 type Addon struct {
 	// Name is the file the add-on came from, for messages.
 	Name string
@@ -44,6 +44,7 @@ const whenDirective = "# crucible.hyperspike.io/when:"
 // The conditions an add-on can name.
 const (
 	WhenKarpenter = "karpenter"
+	WhenRook      = "rook"
 )
 
 // The API server proxy on every bare metal node.
@@ -113,7 +114,7 @@ func ParseAddon(name string, data []byte) (Addon, error) {
 	first, _, _ := bytes.Cut(data, []byte("\n"))
 	if when, ok := strings.CutPrefix(strings.TrimSpace(string(first)), whenDirective); ok {
 		a.When = strings.TrimSpace(when)
-		if a.When != WhenKarpenter {
+		if a.When != WhenKarpenter && a.When != WhenRook {
 			return a, fmt.Errorf("add-on %s: unknown condition %q", name, a.When)
 		}
 	}
@@ -125,6 +126,8 @@ func (a Addon) applies(plan *Plan) bool {
 	switch a.When {
 	case WhenKarpenter:
 		return plan.Cluster.Spec.AWS != nil && plan.Cluster.Spec.AWS.Karpenter != nil
+	case WhenRook:
+		return plan.Cluster.Spec.SelfManaged != nil && plan.Cluster.Spec.SelfManaged.Rook != nil
 	}
 	return true
 }

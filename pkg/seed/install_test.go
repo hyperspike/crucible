@@ -377,3 +377,31 @@ func TestInstallWaits(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+func TestAddonConditions(t *testing.T) {
+	selfManaged := func(rook *v1alpha1.Rook) *Plan {
+		return &Plan{Cluster: &v1alpha1.Cluster{Spec: v1alpha1.ClusterSpec{
+			SelfManaged: &v1alpha1.SelfManagedCluster{Rook: rook}}}}
+	}
+	aws := &Plan{Cluster: &v1alpha1.Cluster{Spec: v1alpha1.ClusterSpec{
+		AWS: &v1alpha1.AWSCluster{Karpenter: &v1alpha1.AWSKarpenter{}}}}}
+	for _, c := range []struct {
+		when string
+		plan *Plan
+		want bool
+	}{
+		{"", selfManaged(nil), true},
+		{WhenRook, selfManaged(&v1alpha1.Rook{}), true},
+		{WhenRook, selfManaged(nil), false},
+		{WhenRook, aws, false},
+		{WhenKarpenter, aws, true},
+		{WhenKarpenter, selfManaged(&v1alpha1.Rook{}), false},
+	} {
+		if got := (Addon{When: c.when}).applies(c.plan); got != c.want {
+			t.Errorf("%q applies to %+v: %v", c.when, c.plan.Cluster.Spec, got)
+		}
+	}
+	if a, err := ParseAddon("r.yaml", []byte("# crucible.hyperspike.io/when: rook\nkind: X\n")); err != nil || a.When != WhenRook {
+		t.Errorf("addon %+v, err %v", a, err)
+	}
+}

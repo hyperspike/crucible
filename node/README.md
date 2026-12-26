@@ -9,10 +9,11 @@ pods a second interface on a storage network.
 make node-lint    # rustfmt, clippy, unit tests
 make node-image   # dist/node: the signed kernel, root and hash tree
 make node-test    # boot them in a UEFI VM with Secure Boot on
-make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts and CoreDNS
+make node-addons  # dist/node/addons: Cilium, Multus, Whereabouts, CoreDNS and Rook
 make node-test-install  # install a blank VM over the network
 make node-test-cluster  # make a cluster of four VMs, reboot it and break it
-make node-test-cluster CLUSTER_TESTS=repairs  # only a part: outages, repairs, powers or replacements
+make node-test-cluster CLUSTER_TESTS=repairs  # only a part: outages, repairs, powers, replacements,
+                                              # renewals, restores, or ceph (not by default: 3 GB a VM)
 make node-test-cluster CLUSTER_SITE=router     # with a RouterOS router's DHCP and DNS
 ```
 

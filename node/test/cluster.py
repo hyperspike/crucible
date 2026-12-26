@@ -24,6 +24,7 @@ accepts them and signs their configs. Cilium, Multus, Whereabouts and CoreDNS ar
 
 import base64
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -68,6 +69,14 @@ BOOT = f"{NETWORK}.2"  # crucible netboot's address, and the site server's
 MACHINES = "/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/machines"
 POD_SUBNET = "10.244.0.0/16"
 STORAGE = "192.168.200."  # the range in storage.yaml
+# Ceph's side of the storage network, apart from storage.yaml's.
+CEPH_CIDR = "192.168.210.0/24"
+# Whether the nodes have a disk for Ceph, and the memory to run it: only for
+# the ceph part.
+CEPH = False
+# A disk for the OS is bigger than one for Ceph, so the installer can tell
+# them apart. Ceph won't take a disk under 5 GB.
+DISK, CEPH_DISK = 8 << 30, 6 << 30
 # For people, who know nothing of 127.0.0.1:7443. Only BGP leads there.
 DOMAIN = "site.test"
 ADDRESS, ADDRESS_NAME = "10.20.0.1", f"k8s.{DOMAIN}"
@@ -479,7 +488,13 @@ class Node:
         (self.work / "tpm").mkdir()
         self.disk.unlink(missing_ok=True)
         with open(self.disk, "wb") as f:
-            f.truncate(8 << 30)
+            # Ceph's image needs room on /var.
+            f.truncate(2 * DISK if CEPH else DISK)
+        self.ceph = self.work / "ceph"
+        self.ceph.unlink(missing_ok=True)
+        if CEPH:
+            with open(self.ceph, "wb") as f:
+                f.truncate(CEPH_DISK)
         self.variables.unlink(missing_ok=True)
         firmware_variables(self.keys, self.variables)
 
@@ -518,8 +533,9 @@ class Node:
             "apiServers": [f"{NODES['cp1']}:6443"],
             "wipe": self.name not in CONTROL_PLANES,
             "secrets": {"url": f"http://{network.boot}:{server.port}", "key": server.public()},
-        } | ({"recoveryKey": backups.recovery, "backupServers": backups.servers(network.boot)}
-             if backups and self.name in CONTROL_PLANES else {})
+        } | ({"installDisk": {"minSize": 2 * DISK}} if CEPH else {}) | (
+            {"recoveryKey": backups.recovery, "backupServers": backups.servers(network.boot)}
+            if backups and self.name in CONTROL_PLANES else {})
 
     def start(self, network=False, installer=False):
         (self.work / "qmp").unlink(missing_ok=True)
@@ -530,7 +546,11 @@ class Node:
                     "-device", f"virtio-net-pci,netdev={bridge},mac={self.mac[bridge]}{first}"]
         # The installer keeps a whole release in memory.
         memory = 2304 if self.name in CONTROL_PLANES else 2048 if network or installer else 1536
-        self.vm = VM(self.work, self.disk, self.variables, cpus=4 if self.name == "cp1" else 2, memory=memory, nic=nic)
+        disks = [(self.ceph, f"ceph-{self.name}")] if CEPH else []
+        if CEPH:
+            memory = 3072
+        self.vm = VM(self.work, self.disk, self.variables, cpus=4 if self.name == "cp1" else 2, memory=memory, nic=nic,
+                     disks=disks)
 
     def announce(self):
         """Boots the installer, which has no config yet."""
@@ -1594,11 +1614,121 @@ def upgrades(program, cluster, checks, nodes, step):
 
 # What to do to the cluster once it's made. None needs another, and restores
 # leaves only one control-plane node.
+WHEN = "# crucible.hyperspike.io/when:"
+CEPH_VOLUMES = {"block": ("ceph-block", "ReadWriteOnce"), "shared": ("ceph-filesystem", "ReadWriteMany")}
+
+
+def ceph(program, cluster, checks, nodes, step):
+    """The operator makes a Ceph cluster on every node's storage disk, which
+    replicates over the storage network. A pod writes to a block volume and a
+    shared one, and both stay readable and writable when a node with a monitor
+    and an OSD is lost."""
+    worker = nodes[-1]
+    eventually("nodes are Ready", checks.nodes, nodes)
+    for n in nodes:
+        machine = checks.machine(n.name)["metadata"]["name"]
+        cluster.kubectl("patch", "machine", machine, "--type=merge", "-p",
+                        json.dumps({"spec": {"storageDisks": [f"/dev/disk/by-id/virtio-ceph-{n.name}"]}}))
+    cluster.apply(json.dumps({
+        "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "Cluster",
+        "metadata": {"name": CLUSTER_NAME, "namespace": "default"},
+        "spec": {"role": "Hub", "version": KUBERNETES[1:].rsplit(".", 1)[0],
+                 "selfManaged": {"storageNetwork": {"cluster": {"podCIDR": CEPH_CIDR}}, "rook": {}}}}))
+    rook = [a for a in sorted((program.parent / "addons").glob("*.yaml")) if a.read_text().startswith(f"{WHEN} rook")]
+    assert len(rook) == 1, f"the add-ons for rook are {rook}"
+    operator = Operator(program, cluster, "Off")
+    try:
+        eventually("apply Rook", lambda: cluster.apply(rook[0].read_text()), nodes)
+        eventually("the operator makes a CephCluster", lambda: cluster.kubectl(
+            "get", "-n", "rook-ceph", "cephcluster/rook-ceph", "cephfilesystem/shared"), nodes)
+        # Its resources are for real machines: these have a few GB each.
+        small = lambda request, limit: {"requests": {"cpu": "100m", "memory": request}, "limits": {"memory": limit}}
+        cluster.kubectl("patch", "-n", "rook-ceph", "cephcluster/rook-ceph", "--type=merge", "-p", json.dumps(
+            {"spec": {"resources": {"osd": small("512Mi", "1536Mi"), "mon": small("256Mi", "1Gi"),
+                                    "mgr": small("256Mi", "1Gi")}}}))
+        cluster.kubectl("patch", "-n", "rook-ceph", "cephfilesystem/shared", "--type=merge", "-p", json.dumps(
+            {"spec": {"metadataServer": {"resources": small("128Mi", "512Mi")}}}))
+        step("the operator made a CephCluster on the Machines' storage disks once Rook was installed")
+
+        def healthy():
+            c = json.loads(cluster.kubectl("get", "-n", "rook-ceph", "cephcluster/rook-ceph", "-o", "json"))
+            status = c.get("status", {})
+            assert status.get("phase") == "Ready", status.get("message", status)
+            assert status.get("ceph", {}).get("health") in ("HEALTH_OK", "HEALTH_WARN"), status.get("ceph")
+            for kind in ("cephblockpool/block", "cephfilesystem/shared"):
+                phase = cluster.kubectl("get", "-n", "rook-ceph", kind, "-o", "jsonpath={.status.phase}")
+                assert phase == "Ready", f"{kind} is {phase!r}"
+            osds = ceph_pods(cluster, "rook-ceph-osd")
+            assert {p["spec"]["nodeName"] for p in osds} == NODES.keys(), f"OSDs on {[p['spec']['nodeName'] for p in osds]}"
+            return osds
+
+        osds = eventually("Ceph is up, with an OSD on every node", healthy, nodes)
+        for p in osds + ceph_pods(cluster, "rook-ceph-mon"):
+            networks = json.loads(p["metadata"]["annotations"].get("k8s.v1.cni.cncf.io/network-status", "[]"))
+            if p["metadata"]["labels"]["app"] == "rook-ceph-mon":
+                # Monitors are on the pod network only: clients reach them there.
+                assert len(networks) <= 1, f"{p['metadata']['name']} is on {networks}"
+                continue
+            on = [n for n in networks if n.get("interface") == "net1"]
+            assert on and ipaddress.ip_address(on[0]["ips"][0]) in ipaddress.ip_network(CEPH_CIDR), \
+                f"{p['metadata']['name']} isn't on the storage network: {networks}"
+        step("Ceph is up, with an OSD on every node's storage disk, each OSD on the storage network")
+
+        cluster.apply(ceph_writer(worker.name))
+        eventually("the volumes are bound and mounted", lambda: ceph_write(cluster, "before"), nodes)
+        step("a pod writes to a block volume and a shared one")
+
+        mons = {p["spec"]["nodeName"] for p in ceph_pods(cluster, "rook-ceph-mon")}
+        lost = next(n for n in nodes if n.name in mons and n is not worker and n.name != "cp1")
+        rest = [n for n in nodes if n is not lost]
+        lost.vm.stop()
+        eventually("the volumes take writes", lambda: ceph_write(cluster, "after"), rest)
+        for volume in CEPH_VOLUMES:
+            read = cluster.kubectl("exec", "ceph-writer", "--", "cat", f"/{volume}/before", f"/{volume}/after")
+            assert read.split() == [f"{volume}-before", f"{volume}-after"], f"{volume} has {read!r}"
+        step(f"with {lost.name}, a monitor and an OSD lost, both volumes are readable and writable")
+
+        lost.start()
+        eventually("nodes are Ready", checks.nodes, nodes)
+        eventually("Ceph is whole again", healthy, nodes)
+        step(f"{lost.name} came back, and Ceph with it")
+    finally:
+        operator.stop()
+
+
+def ceph_pods(cluster, app):
+    return [p for p in cluster.get(f"/api/v1/namespaces/rook-ceph/pods?labelSelector=app%3D{app}")["items"]
+            if p["status"].get("phase") == "Running" and not p["metadata"].get("deletionTimestamp")]
+
+
+def ceph_writer(node):
+    """A pod with a block volume and a shared one, on node."""
+    claims = [{"apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": {"name": name, "namespace": "default"},
+               "spec": {"storageClassName": cls, "accessModes": [mode], "resources": {"requests": {"storage": "1Gi"}}}}
+              for name, (cls, mode) in CEPH_VOLUMES.items()]
+    pod = {"apiVersion": "v1", "kind": "Pod", "metadata": {"name": "ceph-writer", "namespace": "default"},
+           "spec": {"nodeName": node, "terminationGracePeriodSeconds": 1,
+                    "containers": [{"name": "writer", "image": "registry.k8s.io/e2e-test-images/agnhost:2.56",
+                                    "args": ["pause"],
+                                    "volumeMounts": [{"name": n, "mountPath": f"/{n}"} for n in CEPH_VOLUMES]}],
+                    "volumes": [{"name": n, "persistentVolumeClaim": {"claimName": n}} for n in CEPH_VOLUMES]}}
+    return "\n---\n".join(json.dumps(d) for d in [*claims, pod])
+
+
+def ceph_write(cluster, name):
+    """Writes name to both volumes, and has it on disk."""
+    for volume in CEPH_VOLUMES:
+        cluster.kubectl("exec", "ceph-writer", "--", "sh", "-c",
+                        f"echo {volume}-{name} > /{volume}/{name}.new && sync /{volume}/{name}.new"
+                        f" && mv /{volume}/{name}.new /{volume}/{name} && sync /{volume}")
+
+
 PARTS = {"outages": outages, "repairs": repairs, "powers": powers, "replacements": replacements,
-         "renewals": renewals, "upgrades": upgrades, "restores": restores}
+         "renewals": renewals, "upgrades": upgrades, "restores": restores, "ceph": ceph}
 # make node-test-upgrade builds the releases that upgrades needs, so it's run
 # only when it's asked for.
-BY_DEFAULT = [p for p in PARTS if p != "upgrades"]
+# Ceph needs more memory than most machines have.
+BY_DEFAULT = [p for p in PARTS if p not in ("upgrades", "ceph")]
 
 
 class Checks:
@@ -1768,6 +1898,8 @@ def main():
         sys.exit(f"no such part: {', '.join(sorted(unknown))}; there are {', '.join(PARTS)}")
     if len(sites) > 1:
         sys.exit(f"one site at a time: {' or '.join(SITES)}")
+    global CEPH
+    CEPH = "ceph" in parts
     with tempfile.TemporaryDirectory() as tmp:
         cluster = Cluster(Path(tmp))
         checks = Checks(cluster)
@@ -1843,6 +1975,10 @@ def main():
             step("they were installed, attested and joined, each with its own token")
 
             for addon in sorted((image / "addons").glob("*.yaml")):
+                # As the seed, which applies Rook's only for a Cluster with
+                # rook: the ceph part does.
+                if addon.read_text().startswith(WHEN):
+                    continue
                 manifest = re.sub(r"\$\{(CRUCIBLE_\w+)\}", lambda m: ADDONS[m[1]], addon.read_text())
                 eventually(f"apply {addon.name}", lambda m=manifest: cluster.apply(m), nodes)
             eventually("nodes are Ready", checks.nodes, nodes)

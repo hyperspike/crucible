@@ -155,4 +155,6 @@ jobs:
             target: node-test-cluster CLUSTER_TESTS=restores
           - name: Cluster, upgrades
             target: node-test-upgrade
+          - name: Cluster, Ceph
+            target: node-test-cluster CLUSTER_TESTS=ceph
     steps: *steps
