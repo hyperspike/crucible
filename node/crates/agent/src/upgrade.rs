@@ -239,6 +239,27 @@ impl Booted {
             && self.kernel().is_ok_and(|k| k == release.kernel.to_ascii_lowercase())
     }
 
+    /// Has the firmware start this slot at the next boot, once, through
+    /// BootNext, for a reboot that someone asked for. The other slot has an
+    /// entry only once an upgrade has written and checked it.
+    pub fn boot_next(&self, letter: &str) -> Result<Slot> {
+        let slot = match letter {
+            "a" => Slot::A,
+            "b" => Slot::B,
+            other => return Err(format!("there's no slot {other:?}: it's a or b").into()),
+        };
+        let firmware = Firmware::read();
+        if self.slots != 2 {
+            return Err("the disk has one slot".into());
+        }
+        if !firmware.writable {
+            return Err("the firmware's variables can't be written".into());
+        }
+        let entry = firmware.number(slot.entry()).ok_or_else(|| format!("slot {letter} has no boot entry"))?;
+        boot_next(entry)?;
+        Ok(slot)
+    }
+
     /// Commits this slot if the firmware started it and the node is Ready:
     /// its kernel goes where the firmware looks without entries, and then its
     /// entry goes first. The order is what commits it, so a copy that's cut

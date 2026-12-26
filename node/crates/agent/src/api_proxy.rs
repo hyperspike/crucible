@@ -131,9 +131,15 @@ pub fn url(path: &str) -> String {
 /// A client of the API server, with kubelet's certificate. It's made anew each
 /// time, because kubelet renews that.
 pub fn client() -> Result<ureq::Agent> {
+    let kubelet = fs::read(KUBELET).map_err(|e| format!("{KUBELET}: {e}"))?;
+    client_as(&kubelet, &kubelet)
+}
+
+/// A client of the API server, through the proxy, with a certificate and key
+/// in PEM.
+pub fn client_as(certificate: &[u8], key: &[u8]) -> Result<ureq::Agent> {
     let read = |path: &str| fs::read(path).map_err(|e| format!("{path}: {e}"));
-    let kubelet = read(KUBELET)?;
-    let client = ClientCert::new_with_certs(&[Certificate::from_pem(&kubelet)?], PrivateKey::from_pem(&kubelet)?);
+    let client = ClientCert::new_with_certs(&[Certificate::from_pem(certificate)?], PrivateKey::from_pem(key)?);
     let tls = TlsConfig::builder()
         .root_certs(RootCerts::new_with_certs(&[Certificate::from_pem(&read(CLUSTER_CA)?)?]))
         .client_cert(Some(client))

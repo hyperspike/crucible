@@ -466,8 +466,9 @@ address. It gets the cluster's keys from a control-plane node as the others did.
 watchdog still resets one that hangs, and the operator sets aside one that stays
 away. So a BMC is worth having, but isn't required.
 
-The agent's gRPC API was meant for this. Repair doesn't need it, which saves a
-port, a server and a certificate authority for now.
+The agent's gRPC API was meant for this. Repair doesn't need it: the API is
+for a person, when Kubernetes doesn't work ([The node agent's
+API](self-managed.md#the-node-agents-api)).
 
 ### What keeps repair from doing harm
 

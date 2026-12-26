@@ -14,7 +14,8 @@ ARG DEBIAN=mirror.gcr.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d
 ARG SEAWEEDFS=mirror.gcr.io/chrislusf/seaweedfs:4.53@sha256:ccad23e18639c8b98cee17e7100b95830a06077b56d8e5b006d6dcf8ec5e94a0
 
 FROM --platform=$BUILDPLATFORM ${RUST} AS rust
-RUN apk add --no-cache musl-dev && rustup target add x86_64-unknown-linux-musl && rustup component add clippy rustfmt
+# protoc, for the agent's API.
+RUN apk add --no-cache musl-dev protobuf-dev && rustup target add x86_64-unknown-linux-musl && rustup component add clippy rustfmt
 WORKDIR /src
 COPY Cargo.toml Cargo.lock rustfmt.toml ./
 COPY crates crates

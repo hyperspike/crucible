@@ -1312,7 +1312,8 @@ operator must, or the cluster fails in a way nothing above prevents.
 - **Break-glass access.** crucible-operator runs inside the cluster, so when
   the whole cluster is down nothing drives recovery. A `crucible node`
   CLI talks to the agents' gRPC APIs directly, with a machine-CA client
-  certificate that is kept offline and used only for recovery.
+  certificate that is kept offline and used only for recovery. Built: see
+  [The node agent's API](#the-node-agents-api).
 - **Debugging without SSH.** Through the agent: service and kernel logs,
   read-only file access, a support bundle, and packet capture. Talos's
   `talosctl` is the model. `kubectl debug node` covers the cases where
@@ -1790,8 +1791,8 @@ seconds of its API, never the node. It:
 - brings up networking and time sync, then fetches the machine config from
   user-data, or from the boot server on bare metal;
 - applies the machine config at first boot and runs kubeadm;
-- serves a **gRPC API over mTLS** (with tonic) to the cluster's
-  crucible-operator;
+- serves a **gRPC API over mTLS** (with tonic), for `crucible node`: see
+  [The node agent's API](#the-node-agents-api);
 - writes new releases to the inactive slot, and asks `crucible-init` to
   kexec or reboot;
 - marks a boot good once kubelet is Ready;
@@ -1807,8 +1808,67 @@ server do.
 
 The agent's server certificate is signed by a **machine CA**, separate
 from the Kubernetes CA, so a leaked kubelet credential can't call the
-agent, and the reverse. The agent gets its certificate at join time. Only
-the cluster's crucible-operator holds a client certificate.
+agent, and the reverse. The agent gets its certificate at join time.
+
+### The node agent's API
+
+Status: built, for break-glass access. Every node's agent serves it on port
+7445, over TLS, whether or not kubelet and the API server work. The protocol is
+[`node/crates/agent/proto`](../node/crates/agent/proto/crucible/node/v1/agent.proto):
+
+| Call | What it does |
+|---|---|
+| `Status` | The node's name, its machine, release and boot slot, uptime, and the state of `crucible-init`'s services. |
+| `Logs` | A service's log from `crucible-init`'s ring buffer, or the kernel's, and with `follow` what's added. |
+| `Reboot` | Reboots through the firmware, and with a slot boots that one once, through `BootNext`. It doesn't drain the node or check etcd first. |
+| `EtcdMembers` | Control-plane nodes only: etcd's members, as the node's own member lists them. |
+| `EtcdSnapshot` | Control-plane nodes only: a snapshot of etcd, streamed, with etcd's hash checked as it goes. It holds every Secret in the cluster in the clear. |
+
+A call is added, never changed, so a newer `crucible node` works with older
+agents for the calls they have.
+
+**The machine CA** is made by the node that makes the cluster, with the
+cluster's CA, and kept with the cluster's other keys in `/etc/kubernetes/pki`.
+So it goes to the other control-plane nodes when they join, as the rest of the
+keys do, and into every [snapshot](#backup-and-restore). A cluster made before
+there was one has none, and its nodes serve no API.
+
+**Agents' certificates.** A control-plane node signs its own, for its name and
+the addresses in its machine config. Any other node asks for one with a
+CertificateSigningRequest, for the signer `crucible.hyperspike.io/agent`, as
+its kubelet. A control-plane node's agent signs it if it comes from that node's
+kubelet and names only that node, for the node's name and the addresses its
+kubelet reports. The answer comes through the API server, which the node
+already trusts, and brings the machine CA with it, so a node never takes that
+CA from anyone else. Both are kept on `/var`, so once a node has a certificate
+its API works without Kubernetes. They're good for a year, and renewed with
+four months left.
+
+**Who may call it.** Only a client certificate from the machine CA in the group
+(O) `crucible:node-admins`. Agents' own certificates are for serving only, so a
+node can't call another's. The node that makes the cluster sends back one for
+the admin's key with the cluster's CA, and the [site
+seed](hub-bootstrap.md#on-bare-metal) writes it next to the kubeconfig. It's
+good for as long as the machine CA, ten years, because it's for when nothing
+else works: keep it offline, with the admin's key. Calls that change something
+(a reboot) or take a snapshot are written to the node's kernel log with who
+asked.
+
+```sh
+crucible node --ca hub.node-ca.crt --cert hub.node-admin.crt --key admin.key \
+  --nodes 10.10.0.11,10.10.0.12,10.10.0.21 status
+crucible node ... --nodes 10.10.0.21 logs kubelet -f
+crucible node ... --nodes 10.10.0.11 etcd members
+crucible node ... --nodes 10.10.0.11 etcd snapshot -o etcd.db
+crucible node ... --nodes 10.10.0.21 reboot --slot a
+```
+
+Not yet: crucible-operator doesn't call the agents, which still take its
+orders as annotations on their Nodes; there's no read-only role, and no way to
+revoke a certificate short of a new machine CA. A node could ask for a
+certificate for another node's address through its Node's addresses, which its
+kubelet reports: a call to that address would then reach it, but not with the
+caller's client certificate, which TLS never sends on.
 
 ## Devices and storage
 
@@ -2095,13 +2155,10 @@ leaked token from reaching any other cluster.
 - **Image distribution.** Where to publish images, how to sign them, and
   how each provider takes them: cloud images (Hetzner snapshots). On bare
   metal the site servers serve them ([Upgrades](#what-a-release-is)).
-- **Issuing agent certificates.** Who signs the agent's certificate at
-  join time: crucible-operator, through a CSR the agent presents with its
-  bootstrap token, or a small signer on the control-plane nodes, like
-  Talos's trustd. The machine CA's key has to live somewhere the operator
-  can reach.
-- **The agent API's schema.** Which calls the agent offers, which roles
-  can call which of them, and how the API is versioned across images.
+- **The agent API's roles.** Whether crucible-operator gets a client
+  certificate of its own, with only the calls it needs, and whether there's
+  a read-only role. Today there's one: the node admin's
+  ([The node agent's API](#the-node-agents-api)).
 - **GPU pools.** How the glibc runtime for NVIDIA's libraries is shipped
   (an image variant, or a signed extension mounted next to the root) and
   kept apart from the musl root.

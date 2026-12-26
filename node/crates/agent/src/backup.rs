@@ -27,7 +27,7 @@ use ureq::tls::{Certificate, RootCerts, TlsConfig};
 use x509_cert::Certificate as X509;
 use x509_cert::der::{DecodePem, Encode};
 
-use crate::handover::{FILES, PKI, hex};
+use crate::handover::hex;
 use crate::{Result, etcd, log};
 
 /// Where a snapshot is kept while it's sent. /var is encrypted, and it's
@@ -187,13 +187,7 @@ fn number(v: &Value) -> Option<i64> {
 }
 
 fn keys() -> Result<BTreeMap<String, String>> {
-    FILES
-        .iter()
-        .map(|name| {
-            let path = Path::new(PKI).join(name);
-            Ok((name.to_string(), fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?))
-        })
-        .collect()
+    crate::handover::read_keys()
 }
 
 /// As in kubeadm's caCertHashes.
@@ -221,7 +215,7 @@ fn write(file: &Path, recovery_key: &str, header: &[u8], keys: &BTreeMap<String,
 /// Copies the gateway's stream of snapshot messages, one JSON object to a
 /// line, and checks the SHA-256 that etcd sends last against what came
 /// before it.
-fn snapshot(stream: impl BufRead, out: &mut impl Write) -> Result<u64> {
+pub(crate) fn snapshot(stream: impl BufRead, out: &mut impl Write) -> Result<u64> {
     let mut hash = Sha256::new();
     // The last 32 bytes so far, which may be the hash.
     let mut tail: Vec<u8> = Vec::with_capacity(2 * SHA256);
@@ -447,7 +441,7 @@ mod tests {
         let ca = crate::ca::Ca::make(std::time::SystemTime::now()).unwrap();
         let hash = ca_hash(&ca.certificate).unwrap();
         let mut keys = crate::handover::Keys::new();
-        for name in FILES {
+        for name in crate::handover::FILES {
             keys.insert(name.to_string(), String::new());
         }
         keys.insert("ca.crt".into(), ca.certificate.clone());

@@ -114,13 +114,19 @@ struct Finish {
     backup_size: Option<u64>,
 }
 
-/// What the node that makes a cluster tells the site about it. Both are
-/// certificates in PEM.
+/// What the node that makes a cluster tells the site about it. Each is a
+/// certificate in PEM.
 #[derive(Serialize)]
 pub struct NewCluster {
     pub ca: String,
     /// For the admin's key, from that CA.
     pub admin: String,
+    /// The CA of the agents' API, which the node makes with the cluster's.
+    #[serde(rename = "machineCA", skip_serializing_if = "Option::is_none")]
+    pub machine_ca: Option<String>,
+    /// For the admin's key as well, from the machine CA.
+    #[serde(rename = "nodeAdmin", skip_serializing_if = "Option::is_none")]
+    pub node_admin: Option<String>,
 }
 
 #[derive(Deserialize)]

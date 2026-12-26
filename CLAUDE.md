@@ -71,6 +71,9 @@ another cluster's cloud resources.
   keyserver` (`KeyStore`: boot keys, on a machine apart from the nodes) and
   `crucible backup serve` (`BackupStore`: snapshots of etcd, on the same
   machines).
+- `internal/nodeapi/` — the Go side of the node agent's gRPC API, generated
+  from `node/crates/agent/proto` by `make proto`; commit both. `crucible node`
+  (`cmd/crucible/node.go`) is its client.
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them, `crates/var` what opens
@@ -117,6 +120,7 @@ make node-test-install  # install a blank VM over the network (needs Docker)
 make node-addons     # dist/node/addons: the add-ons of self-managed nodes (needs helm, network)
 make node-test-cluster   # make a cluster of four node VMs and break it; CLUSTER_TESTS picks parts, CLUSTER_SITE servers or router (slow without KVM)
 make manifests generate   # regenerate CRDs, RBAC and deepcopy
+make proto           # regenerate internal/nodeapi from the agent's .proto (needs protoc)
 make docs-diagrams   # regenerate docs/img (needs the draw.io desktop app)
 ```
 

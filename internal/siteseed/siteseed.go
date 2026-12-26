@@ -145,11 +145,19 @@ type Options struct {
 	Poll time.Duration
 }
 
+// Result is what the seed made, and what the first machine sent back.
+type Result struct {
+	*seed.Result
+	// Made has the cluster's CAs, the admin's certificate, and the node
+	// admin's, for `crucible node`, if the machine made a machine CA.
+	Made attest.NewCluster
+}
+
 // Run waits for the first machine to make the cluster called name, then
 // seeds it from bundle, records that machine, and hands the boot server
 // over. It's idempotent, as the seed is: run again, it finds the cluster
 // made, and adopts what it finds.
-func Run(ctx context.Context, bundle *seed.Bundle, name string, opts Options) (*seed.Result, error) {
+func Run(ctx context.Context, bundle *seed.Bundle, name string, opts Options) (*Result, error) {
 	plan, err := bundle.Plan(name)
 	if err != nil {
 		return nil, err
@@ -184,7 +192,8 @@ func Run(ctx context.Context, bundle *seed.Bundle, name string, opts Options) (*
 	seedOpts.Provider = func(context.Context, *v1alpha1.ProviderConfig) (provider.Provider, error) {
 		return &site{Provider: baremetal.New(c), kubeconfig: kubeconfig}, nil
 	}
-	res, err := seed.Run(ctx, bundle, name, seedOpts)
+	seeded, err := seed.Run(ctx, bundle, name, seedOpts)
+	res := &Result{Result: seeded, Made: made}
 	if err != nil {
 		return res, err
 	}

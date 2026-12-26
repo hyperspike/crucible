@@ -123,8 +123,13 @@ func runSiteSeed(ctx context.Context, args []string) error {
 		return errors.Join(fmt.Errorf("the boot server stopped: %w", serr), err)
 	default:
 	}
+	if res != nil && res.Result != nil {
+		if werr := writeHub(*cluster, res.Result, *out, *manifestsOut, log); werr != nil {
+			err = errors.Join(err, werr)
+		}
+	}
 	if res != nil {
-		if werr := writeHub(*cluster, res, *out, *manifestsOut, log); werr != nil {
+		if werr := writeNodeAdmin(*cluster, res.Made, log); werr != nil {
 			err = errors.Join(err, werr)
 		}
 	}
@@ -139,6 +144,8 @@ Next:
      kubectl --kubeconfig %[2]s get machines -n %[3]s
   2. KUBECONFIG=%[2]s pivot run ...
   3. commit %[4]s to the infra repo, so Argo CD owns the hub's resources from now on.
+  4. keep %[1]s.node-ca.crt and %[1]s.node-admin.crt offline with the admin's key:
+     crucible node --ca %[1]s.node-ca.crt --cert %[1]s.node-admin.crt --key <admin key> -n <node> status
 `, *cluster, orDefault(*out, *cluster+".kubeconfig"), *namespace, orDefault(*manifestsOut, *cluster+".crucible.yaml"))
 	if *exit {
 		return nil
@@ -147,6 +154,26 @@ Next:
 	if serr := <-served; serr != nil && !errors.Is(serr, context.Canceled) {
 		return serr
 	}
+	return nil
+}
+
+// writeNodeAdmin writes what `crucible node` calls the cluster's agents
+// with, if the first machine made a machine CA: the CA, and the node admin's
+// certificate, for the admin's key. Keep them offline with that key: they're
+// for when nothing else works, and they're good for as long as the CA.
+func writeNodeAdmin(cluster string, made attest.NewCluster, log logr.Logger) error {
+	if made.MachineCA == "" {
+		return nil
+	}
+	for path, content := range map[string]string{
+		cluster + ".node-ca.crt": made.MachineCA, cluster + ".node-admin.crt": made.NodeAdmin,
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			return err
+		}
+	}
+	log.Info("wrote the node admin's certificate, for crucible node", "ca", cluster+".node-ca.crt",
+		"certificate", cluster+".node-admin.crt")
 	return nil
 }
 
