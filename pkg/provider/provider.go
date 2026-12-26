@@ -16,6 +16,8 @@ import (
 	"slices"
 	"sync"
 
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"hyperspike.io/crucible/api/v1alpha1"
 )
 
@@ -68,6 +70,10 @@ type Provider interface {
 type Credentials struct {
 	Source v1alpha1.CredentialSource
 	Token  string
+	// Kube is the API server of the cluster the caller runs in, when the
+	// caller is that cluster's operator. Only BareMetal uses it: its
+	// "cloud" is that cluster's Machines and nodes.
+	Kube client.Client
 }
 
 // Factory builds a Provider for a ProviderConfig.

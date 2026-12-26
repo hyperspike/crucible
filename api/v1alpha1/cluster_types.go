@@ -113,6 +113,7 @@ type ClusterSpec struct {
 
 // SelfManagedCluster holds what a self-managed cluster's operator does
 // that a managed cloud would otherwise do for it.
+// +kubebuilder:validation:XValidation:rule="!has(self.rook) || has(self.storageNetwork)",message="rook needs a storageNetwork: Ceph replicates over it"
 type SelfManagedCluster struct {
 	// backup takes snapshots of etcd and keeps them off the cluster.
 	// Unset, none are taken.
@@ -134,7 +135,59 @@ type SelfManagedCluster struct {
 	// upgrade says how a release is rolled out.
 	// +optional
 	Upgrade *NodeUpgrade `json:"upgrade,omitempty"`
+
+	// storageNetwork is the network the nodes' storage interface is on,
+	// kept apart from the nodes' own. The operator gives pods in rook-ceph
+	// a second interface on it, a macvlan on the storage interface with an
+	// address from podCIDR, for Ceph's replication.
+	// +optional
+	StorageNetwork *StorageNetwork `json:"storageNetwork,omitempty"`
+
+	// rook has the operator create a CephCluster on the machines'
+	// storageDisks, with a replicated block pool and a shared filesystem,
+	// and a StorageClass for each, the block one the default. The Rook
+	// operator must be installed. The CephCluster is a starting point: once
+	// it exists the operator changes only its spec.storage.nodes, from the
+	// Machines, so leave that field out of git.
+	// +optional
+	Rook *Rook `json:"rook,omitempty"`
 }
+
+// StorageNetwork is the network Ceph replicates over.
+type StorageNetwork struct {
+	// interface is the storage interface's name on every node, as the
+	// machine config names it.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9]{0,14}$`
+	// +kubebuilder:default="storage0"
+	// +optional
+	Interface string `json:"interface,omitempty"`
+
+	// mtu of the pods' interfaces on the storage network. Unset, it's the
+	// storage interface's own. Jumbo frames (9000) need every switch port
+	// on the way to pass them.
+	// +kubebuilder:validation:Minimum=1280
+	// +kubebuilder:validation:Maximum=9216
+	// +optional
+	MTU int32 `json:"mtu,omitempty"`
+
+	// cluster is the side of the network Ceph's daemons replicate on.
+	// +required
+	Cluster StorageNetworkRange `json:"cluster"`
+}
+
+// StorageNetworkRange is one side of the storage network.
+type StorageNetworkRange struct {
+	// podCIDR is the range pods' addresses on the storage network come
+	// from. It must not overlap the nodes' own addresses there, nor
+	// anything else on that network.
+	// +kubebuilder:validation:XValidation:rule="isCIDR(self) && cidr(self) == cidr(self).masked()",message="podCIDR must be a network address in CIDR notation, such as 192.168.200.0/24"
+	// +kubebuilder:validation:MaxLength=43
+	// +required
+	PodCIDR string `json:"podCIDR"`
+}
+
+// Rook is a Ceph cluster on the cluster's own nodes. It has no settings yet.
+type Rook struct{}
 
 // SelfManagedCertificates is when the operator orders a control-plane
 // node to renew kubeadm's certificates, one node at a time.

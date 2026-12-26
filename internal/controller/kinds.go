@@ -45,6 +45,11 @@ func ClusterReconciler(c client.Client, p *Providers) *ManagedReconciler[*v1alph
 		New:      func() *v1alpha1.Cluster { return &v1alpha1.Cluster{} },
 		External: func(p provider.Provider) provider.ExternalClient[*v1alpha1.Cluster] { return p.Clusters() },
 		Dependencies: func(ctx context.Context, c client.Client, obj *v1alpha1.Cluster) error {
+			if obj.Spec.NetworkRef.Name == "" {
+				// A bare metal cluster has no Network; validation
+				// requires one of every other Cluster.
+				return nil
+			}
 			return requireReady(ctx, c, &v1alpha1.Network{}, obj.Namespace, obj.Spec.NetworkRef.Name)
 		},
 	}
@@ -145,6 +150,9 @@ type Options struct {
 	Certificates bool
 	// Upgrades rolls self-managed Clusters' releases out over their nodes.
 	Upgrades bool
+	// Storage applies the storage network, and with rook the CephCluster,
+	// of self-managed Clusters that have a storageNetwork.
+	Storage bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -201,6 +209,11 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 	if opts.Upgrades {
 		if err := (&UpgradeReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.Storage {
+		if err := (&StorageReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}

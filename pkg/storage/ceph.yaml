@@ -1,20 +1,14 @@
 # A Ceph cluster on the nodes' own disks, with its replication on the
-# storage network. A starting point: git takes it over after the handoff.
+# storage network. A starting point: git takes it over once it exists,
+# apart from spec.storage.nodes, which the operator keeps to the Machines'
+# storageDisks.
 #
 # CRUCIBLE_STORAGE_CIDR is the storage network's range for pods, and
 # CRUCIBLE_STORAGE_NODES a JSON list of the nodes with disks for Ceph:
 #
 #   [{"name": "n1", "devices": [{"name": "/dev/disk/by-id/nvme-..."}]}]
-apiVersion: k8s.cni.cncf.io/v1
-kind: NetworkAttachmentDefinition
-metadata:
-  name: ceph-cluster
-  namespace: rook-ceph
-spec:
-  config: |
-    {"cniVersion": "0.3.1", "type": "macvlan", "master": "storage0", "mode": "bridge",
-     "ipam": {"type": "whereabouts", "range": "${CRUCIBLE_STORAGE_CIDR}"}}
----
+#
+# The NetworkAttachmentDefinition it selects is NetworkDefinition's.
 apiVersion: ceph.rook.io/v1
 kind: CephCluster
 metadata:

@@ -71,6 +71,17 @@ type MachineSpec struct {
 	// +optional
 	Retired bool `json:"retired,omitempty"`
 
+	// storageDisks are the machine's disks for Ceph, by a name that doesn't
+	// change from boot to boot. With spec.selfManaged.rook on the Cluster,
+	// each becomes an OSD once the machine's node has joined. Name only
+	// disks Ceph may wipe, never the one the OS is installed on.
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:Pattern=`^/dev/disk/by-(id|path)/[^/]+$`
+	// +kubebuilder:validation:items:MaxLength=255
+	// +listType=set
+	// +optional
+	StorageDisks []string `json:"storageDisks,omitempty"`
+
 	// bmc is the machine's management controller. With it the operator can
 	// repair a node that's off, or that doesn't follow orders.
 	// +optional

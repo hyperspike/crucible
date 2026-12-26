@@ -29,23 +29,24 @@ import (
 	"hyperspike.io/crucible/pkg/seed"
 )
 
-func runNetboot(ctx context.Context, args []string) error {
-	s := &netboot.Server{Log: slog.New(slog.NewTextHandler(os.Stderr, nil))}
-	fs := flag.NewFlagSet("netboot", flag.ExitOnError)
+// bootFlags are the boot server's, which netboot and seed site share.
+type bootFlags struct {
+	server  *netboot.Server
+	address string
+	attest  attestFlags
+	dhcp    dhcpFlags
+}
+
+// register adds the boot server's flags to fs. --secrets, --namespace,
+// --restore and --seed-key are each command's own.
+func (b *bootFlags) register(fs *flag.FlagSet) {
+	s, a, d := b.server, &b.attest, &b.dhcp
 	fs.StringVar(&s.Interface, "interface", "", "network interface the machines are on (required)")
 	fs.StringVar(&s.Images, "images", "dist/node", "directory with the node image and its signed installer")
 	fs.StringVar(&s.Machines, "machines", "",
 		"directory with each machine's signed config, <machine ID>.json (required). They are served unencrypted to "+
 			"anyone who asks, so keep secrets out of them unless you trust everything on the network")
-	address := fs.String("address", "", "address and port to serve on (default the interface's IPv4 address, port 80)")
-	var a attestFlags
-	fs.StringVar(&a.secrets, "secrets", "",
-		"directory with <machine ID>.json, {\"joinToken\": \"...\"}, for each accepted machine. Nodes get them only after "+
-			"their TPM proves which machine they are and what they booted. Needs --secrets-key, --site-key and "+
-			"--kernel-certificate")
-	fs.StringVar(&a.namespace, "namespace", "",
-		"instead of --secrets: the namespace of the cluster's Machines. Machines are recorded there when they boot the "+
-			"installer, and each accepted one gets a join token of its own. Uses KUBECONFIG, or the pod's ServiceAccount")
+	fs.StringVar(&b.address, "address", "", "address and port to serve on (default the interface's IPv4 address, port 80)")
 	fs.StringVar(&a.makers, "tpm-makers", "",
 		"root and intermediate certificates of the TPM makers you trust, in PEM. Optional; without them no machine's "+
 			"TPM is Verified")
@@ -55,12 +56,6 @@ func runNetboot(ctx context.Context, args []string) error {
 	fs.StringVar(&a.certificate, "kernel-certificate", "", "the certificate that the node image is signed with, in PEM")
 	fs.StringVar(&a.previous, "previous-kernel", "",
 		"the signed kernel of the release before, which nodes may still run during an upgrade")
-	restore := fs.String("restore", "",
-		"a snapshot of etcd to restore the cluster from, sealed to this seed by `crucible backup open`. It goes only to "+
-			"the machine whose config says \"action\": \"Restore\", with the snapshot's CA. Needs --seed-key and "+
-			"--secrets")
-	seedKey := fs.String("seed-key", "", "with --restore: the seed's private key, from `crucible keygen`")
-	var d dhcpFlags
 	fs.StringVar(&d.mode, "dhcp", string(netboot.DHCPProxy),
 		"which DHCP to do: proxy answers only the boot part, beside the site's DHCP server; serve is a whole DHCP "+
 			"server, for site servers; off is for a site whose DHCP server sends the boot options itself")
@@ -76,11 +71,14 @@ func runNetboot(ctx context.Context, args []string) error {
 		"with --dhcp=serve: how long an address from the range is given for")
 	fs.StringVar(&d.leases, "dhcp-leases", "/var/lib/crucible/dhcp-leases.json",
 		"with --dhcp=serve: the file that keeps the leases given from the range")
-	if err := fs.Parse(args); err != nil {
-		return err
-	}
+}
+
+// build finishes the server once the flags are parsed. machines, if not
+// nil, answers attestation in place of --secrets or --namespace.
+func (b *bootFlags) build(machines attest.Machines) error {
+	s, a, d := b.server, b.attest, b.dhcp
 	if s.Interface == "" || s.Machines == "" {
-		return errors.New("netboot needs --interface and --machines")
+		return errors.New("the boot server needs --interface and --machines")
 	}
 	s.DHCP = netboot.DHCPMode(d.mode)
 	if s.DHCP == netboot.DHCPServe {
@@ -90,20 +88,46 @@ func runNetboot(ctx context.Context, args []string) error {
 		}
 		s.Serve = serve
 	}
-	if *address != "" {
-		parsed, err := netip.ParseAddrPort(*address)
+	if b.address != "" {
+		parsed, err := netip.ParseAddrPort(b.address)
 		if err != nil {
 			return fmt.Errorf("--address: %w", err)
 		}
 		s.Address = &parsed
 	}
 	// --site-key alone is for DHCP.
-	if alone := (attestFlags{site: a.site}); a != alone {
-		server, err := a.server(s.Images, s.Log)
+	if alone := (attestFlags{site: a.site}); a != alone || machines != nil {
+		server, err := a.server(s.Images, s.Log, machines)
 		if err != nil {
 			return err
 		}
 		s.Attest = server
+	}
+	return nil
+}
+
+func runNetboot(ctx context.Context, args []string) error {
+	b := &bootFlags{server: &netboot.Server{Log: slog.New(slog.NewTextHandler(os.Stderr, nil))}}
+	s, a := b.server, &b.attest
+	fs := flag.NewFlagSet("netboot", flag.ExitOnError)
+	b.register(fs)
+	fs.StringVar(&a.secrets, "secrets", "",
+		"directory with <machine ID>.json, {\"joinToken\": \"...\"}, for each accepted machine. Nodes get them only after "+
+			"their TPM proves which machine they are and what they booted. Needs --secrets-key, --site-key and "+
+			"--kernel-certificate")
+	fs.StringVar(&a.namespace, "namespace", "",
+		"instead of --secrets: the namespace of the cluster's Machines. Machines are recorded there when they boot the "+
+			"installer, and each accepted one gets a join token of its own. Uses KUBECONFIG, or the pod's ServiceAccount")
+	restore := fs.String("restore", "",
+		"a snapshot of etcd to restore the cluster from, sealed to this seed by `crucible backup open`. It goes only to "+
+			"the machine whose config says \"action\": \"Restore\", with the snapshot's CA. Needs --seed-key and "+
+			"--secrets")
+	seedKey := fs.String("seed-key", "", "with --restore: the seed's private key, from `crucible keygen`")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := b.build(nil); err != nil {
+		return err
 	}
 	if a.namespace != "" {
 		c, err := clusterClient()
@@ -204,8 +228,10 @@ func readSiteKey(path string) (*ecdsa.PublicKey, error) {
 
 type attestFlags struct{ secrets, namespace, makers, key, site, certificate, previous string }
 
-func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, error) {
-	if (a.secrets == "") == (a.namespace == "") || a.key == "" || a.site == "" || a.certificate == "" {
+// server is the attestation server the flags describe. machines, if not
+// nil, are its machines instead of --secrets' or --namespace's.
+func (a attestFlags) server(images string, log *slog.Logger, machines attest.Machines) (*attest.Server, error) {
+	if machines == nil && (a.secrets == "") == (a.namespace == "") || a.key == "" || a.site == "" || a.certificate == "" {
 		return nil, errors.New("--secrets-key, --site-key and --kernel-certificate go together, " +
 			"with either --secrets or --namespace")
 	}
@@ -270,7 +296,9 @@ func (a attestFlags) server(images string, log *slog.Logger) (*attest.Server, er
 			return nil, fmt.Errorf("%s: %w", a.makers, err)
 		}
 	}
-	var machines attest.Machines = attest.Dir(a.secrets)
+	if machines == nil {
+		machines = attest.Dir(a.secrets)
+	}
 	if a.namespace != "" {
 		c, err := clusterClient()
 		if err != nil {

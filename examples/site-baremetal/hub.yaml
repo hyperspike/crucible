@@ -1,0 +1,58 @@
+# A hub on bare metal, at a site of four or five machines (docs/on-prem.md).
+# There's no cloud: the machines boot from the seed, which runs on a host at
+# the site, and the first one makes the cluster.
+#
+#   crucible seed site -f examples/site-baremetal --cluster hub \
+#     --api-server https://10.10.0.11:6443 --admin-key admin.key \
+#     --interface eth0 --images dist/node --machines machines --secrets secrets \
+#     --secrets-key boot.key --site-key site.pub --kernel-certificate kernel.crt \
+#     --operator dist/install.yaml --addons dist/seed/addons
+#
+# then commit this file to the hub's infra repo, so Argo CD owns it and the
+# hub's crucible-operator reconciles it from then on.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: ProviderConfig
+metadata:
+  name: site
+spec:
+  provider: BareMetal
+  # The site's name. There's no cloud account, so no credentials: the
+  # operator reads the cluster it runs in.
+  region: site-a
+---
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: Cluster
+metadata:
+  name: hub
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: site
+  role: Hub
+  version: "1.37"
+  # No networkRef: a bare metal cluster has no Network.
+  selfManaged:
+    certificates: {}
+    storageNetwork:
+      interface: storage0
+      mtu: 9000
+      cluster:
+        podCIDR: 192.168.200.0/24
+    rook: {}
+---
+# The nodes with crucible.hyperspike.io/node-pool: system, which their
+# machine configs give them.
+apiVersion: crucible.hyperspike.io/v1alpha1
+kind: NodePool
+metadata:
+  name: system
+  namespace: crucible-system
+spec:
+  providerConfigRef:
+    name: site
+  clusterRef:
+    name: hub
+  # Not read on bare metal: it names the kind of machine, for people.
+  instanceType: r650
+  minSize: 3
+  maxSize: 5

@@ -14,8 +14,9 @@
 # condition holds.
 #
 # With BAREMETAL=1 it renders only the add-ons of self-managed nodes, straight
-# into OUT. They aren't in the seed image yet, because there's no bare metal
-# provider to apply them; `make node-test-cluster` does.
+# into OUT, with the API address a site with a BGP router announces, for
+# `make node-test-cluster`. The seed image has them in addons/baremetal,
+# without that one: its values are the site's, not the cluster's.
 #
 # Chart and release versions are pinned here; bump them in a PR of their own.
 set -euo pipefail
@@ -66,34 +67,39 @@ coredns() { # <values directory>
 		--namespace kube-system -f "$1/coredns.values.yaml"
 }
 
-if [ -n "${BAREMETAL:-}" ]; then
-	values="$root/config/addons/baremetal"
-	upstream=https://raw.githubusercontent.com/k8snetworkplumbingwg
-	mkdir -p "$OUT"
+# baremetal <out>: Cilium, Multus, Whereabouts and CoreDNS for self-managed
+# nodes.
+baremetal() {
+	local out=$1 values="$root/config/addons/baremetal" upstream=https://raw.githubusercontent.com/k8snetworkplumbingwg
+	mkdir -p "$out"
 	cp -r "$values/multus" "$values/whereabouts" "$work"
 	sed -i.bak "s/\${MULTUS_VERSION}/$MULTUS_VERSION/" "$work/multus/kustomization.yaml"
 	sed -i.bak "s/\${WHEREABOUTS_VERSION}/$WHEREABOUTS_VERSION/" "$work/whereabouts/kustomization.yaml"
 
 	echo "baremetal: Cilium $CILIUM_VERSION"
-	cilium "$values" >"$OUT/10-cilium.yaml"
+	cilium "$values" >"$out/10-cilium.yaml"
 
 	echo "baremetal: Multus $MULTUS_VERSION"
 	curl -sSfL -o "$work/multus/upstream.yaml" \
 		"$upstream/multus-cni/$MULTUS_VERSION/deployments/multus-daemonset-thick.yml"
-	"$KUSTOMIZE" build "$work/multus" >"$OUT/20-multus.yaml"
+	"$KUSTOMIZE" build "$work/multus" >"$out/20-multus.yaml"
 
 	echo "baremetal: Whereabouts $WHEREABOUTS_VERSION"
-	crds="$upstream/whereabouts/$WHEREABOUTS_VERSION/doc/crds"
+	local crds="$upstream/whereabouts/$WHEREABOUTS_VERSION/doc/crds" kind
 	curl -sSfL -o "$work/whereabouts/upstream.yaml" "$crds/daemonset-install.yaml"
 	for kind in ippools overlappingrangeipreservations nodeslicepools; do
 		curl -sSfL -o "$work/whereabouts/$kind.yaml" "$crds/whereabouts.cni.cncf.io_$kind.yaml"
 	done
-	"$KUSTOMIZE" build "$work/whereabouts" >"$OUT/30-whereabouts.yaml"
+	"$KUSTOMIZE" build "$work/whereabouts" >"$out/30-whereabouts.yaml"
 
 	echo "baremetal: CoreDNS chart $COREDNS_CHART_VERSION"
-	coredns "$values" >"$OUT/40-coredns.yaml"
+	coredns "$values" >"$out/40-coredns.yaml"
+}
+
+if [ -n "${BAREMETAL:-}" ]; then
+	baremetal "$OUT"
 	# Only for a site with a BGP router.
-	cp "$values/api-address.yaml" "$OUT/50-api-address.yaml"
+	cp "$root/config/addons/baremetal/api-address.yaml" "$OUT/50-api-address.yaml"
 	check_no_private_keys
 	echo "wrote $OUT"
 	exit
@@ -155,6 +161,8 @@ echo "addons/aws: Karpenter $KARPENTER_VERSION"
 		--namespace kube-system --include-crds -f "$values/karpenter.values.yaml"
 } >"$aws/40-karpenter.yaml"
 cp "$values/karpenter-nodes.yaml" "$aws/41-karpenter-nodes.yaml"
+
+baremetal "$OUT/addons/baremetal"
 
 check_no_private_keys
 echo "wrote $OUT"

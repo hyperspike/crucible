@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 )
@@ -133,6 +134,57 @@ func (d Dir) Made(_ context.Context, machine Identity, cluster NewCluster) error
 		return fmt.Errorf("the machine already made a cluster with another CA; delete %s if it's to start over", ca)
 	}
 	return replace(filepath.Join(string(d), machine.ID+adminSuffix), cluster.Admin)
+}
+
+// Clusters are the clusters that the directory's machines have made, by
+// machine ID: the CA and the admin's certificate that each sent back. A
+// machine whose admin's certificate isn't kept yet isn't in it.
+func (d Dir) Clusters() (map[string]NewCluster, error) {
+	cas, err := filepath.Glob(filepath.Join(string(d), "*"+caSuffix))
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]NewCluster{}
+	for _, path := range cas {
+		id := strings.TrimSuffix(filepath.Base(path), caSuffix)
+		if !machineID.MatchString(id) {
+			continue
+		}
+		ca, err := os.ReadFile(path) //nolint:gosec // the ID is only hex digits
+		if err != nil {
+			return nil, err
+		}
+		admin, err := os.ReadFile(filepath.Join(string(d), id+adminSuffix)) //nolint:gosec // as above
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[id] = NewCluster{CA: string(ca), Admin: string(admin)}
+	}
+	return out, nil
+}
+
+// Announced is the Machine that the machine's announcements recorded, as a
+// cluster would have made it, or nil if it never announced itself.
+func (d Dir) Announced(id string) (*v1alpha1.Machine, error) {
+	if !machineID.MatchString(id) {
+		return nil, errors.New("the machine's ID is malformed")
+	}
+	path := filepath.Join(string(d), id+announcedSuffix)
+	raw, err := os.ReadFile(path) //nolint:gosec // the ID is only hex digits
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	m := &v1alpha1.Machine{}
+	if err := json.Unmarshal(raw, m); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return m, nil
 }
 
 // replace writes a file whole or not at all.

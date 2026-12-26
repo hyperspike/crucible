@@ -5,7 +5,7 @@ import (
 )
 
 // ProviderName names a cloud that crucible can provision on.
-// +kubebuilder:validation:Enum=AWS;GCP;Azure;DigitalOcean;Fake
+// +kubebuilder:validation:Enum=AWS;GCP;Azure;DigitalOcean;BareMetal;Fake
 type ProviderName string
 
 const (
@@ -13,6 +13,10 @@ const (
 	ProviderGCP          ProviderName = "GCP"
 	ProviderAzure        ProviderName = "Azure"
 	ProviderDigitalOcean ProviderName = "DigitalOcean"
+	// ProviderBareMetal is the machines at a site, which the boot server
+	// lists as Machines. It has no cloud to create anything in: it reads
+	// the cluster its operator runs on, and only that one.
+	ProviderBareMetal ProviderName = "BareMetal"
 	// ProviderFake is an in-memory provider for tests and dry runs. It
 	// never calls a cloud.
 	ProviderFake ProviderName = "Fake"
@@ -58,6 +62,11 @@ const (
 	// once every node runs it, False while it's rolled out, or when the
 	// rollout is refused or stopped, with the reason.
 	ConditionUpgraded = "Upgraded"
+	// ConditionStorageReady is on a self-managed Cluster with a
+	// storageNetwork: True once its NetworkAttachmentDefinition, and with
+	// rook its CephCluster, are applied; False, with the reason, when
+	// they can't be, such as before Rook's CRDs are installed.
+	ConditionStorageReady = "StorageReady"
 )
 
 // Labels and tags crucible puts on what it creates.
@@ -71,6 +80,10 @@ const (
 	// TagResource is the kind and name of the object that owns a cloud
 	// resource, such as "Network/main".
 	TagResource = "crucible.hyperspike.io/resource"
+	// LabelNodePool is on a bare metal node: the NodePool it belongs to.
+	// On a cloud the pool is the cloud's; on bare metal it's the nodes
+	// with this label, which their machine configs give them.
+	LabelNodePool = "crucible.hyperspike.io/node-pool"
 )
 
 // Finalizer holds a managed object until its DeletionPolicy is carried out.

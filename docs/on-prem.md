@@ -117,8 +117,9 @@ Cilium takes each node's pod range from kubeadm's `podSubnet`
 (`ipam.mode: kubernetes`). Its own default is all of 10.0.0.0/8, which would
 clash with many sites' networks.
 
-`make node-addons` renders the four add-ons. They aren't in the seed image
-until there's a bare metal provider whose seed can apply them.
+`make node-addons` renders the four add-ons, for the VM tests. `make
+seed-manifests` puts them in the seed image, as `addons/baremetal`, which
+`crucible seed site` applies.
 
 `devices` needs the same interface name on every node, and so does
 macvlan's `master`. The agent therefore names interfaces by role (`node0`,
@@ -168,8 +169,10 @@ rbd-nbd, which crucible doesn't use.
 ### The Rook add-on
 
 `config/addons/baremetal/rook/` holds the values for Rook's operator chart
-and ceph-csi's drivers chart, and a `CephCluster` with a block and a shared
-filesystem StorageClass. Two things in it aren't Rook's defaults:
+and ceph-csi's drivers chart. The `CephCluster`, with a block and a shared
+filesystem StorageClass, is in `pkg/storage/ceph.yaml`, which the operator
+renders from the Cluster and its Machines (see [Resources](resources.md#storage)).
+Two things in them aren't Rook's defaults:
 
 - **ceph-csi's keys are `aes`.** Ceph's newer key type needs Linux 7.0 on
   the nodes, and theirs is older.
@@ -178,7 +181,9 @@ filesystem StorageClass. Two things in it aren't Rook's defaults:
 
 ## API sketch
 
-The names aren't final.
+`storageNetwork` with its cluster side, `rook` and the Machine's
+`storageDisks` are built ([Resources](resources.md#storage)). The public side
+and `installDisk` are still a sketch, and their names aren't final.
 
 ```yaml
 kind: Cluster
@@ -201,9 +206,10 @@ spec:
     - /dev/disk/by-id/nvme-SAMSUNG_MZQL23T8_S64HNE0R
 ```
 
-From these, the cluster's seed and then its own operator render the machine
-config (interface names, VLAN, MTU, shim) and the
-NetworkAttachmentDefinitions. The definition for the cluster side:
+From these, the cluster's operator renders the NetworkAttachmentDefinitions,
+as soon as the seed has installed it. Rendering the machine
+config (interface names, VLAN, MTU, shim) from them is still to come. The
+definition for the cluster side:
 
 ```yaml
 apiVersion: k8s.cni.cncf.io/v1
@@ -218,13 +224,18 @@ spec:
 
 ### Who owns what
 
-The seed installs the add-ons, in this order: Cilium, Multus and
+The seed is to install the add-ons, in this order: Cilium, Multus and
 Whereabouts, CoreDNS, the Rook operator, then a `CephCluster` and a default
 StorageClass. Rook has to come from the seed rather than from git, because
-on a hub, Gitea needs a volume before there is any git to sync from. Rook's
-files carry a new `when: rook` condition, next to `karpenter`. As with
-Karpenter's default NodePool, the `CephCluster` is a starting point that git
-takes over after the handoff.
+on a hub, Gitea needs a volume before there is any git to sync from. The
+Rook operator's files are to carry a new `when: rook` condition, next to
+`karpenter`. The `CephCluster` and the rest come from `pkg/storage`, which
+the seed and the operator share, so the two render the same.
+
+As with Karpenter's default NodePool, the `CephCluster` is a starting point
+that git takes over after the handoff, with one exception: the operator
+keeps its `spec.storage.nodes` to the Machines' `storageDisks`, so that a
+machine accepted later gets its OSDs. Git leaves that field out.
 
 ## Upgrades with Ceph running
 
@@ -265,8 +276,8 @@ need:
 | 7. Ceph's client traffic on it too | The shim, its route and the public-side definition. The kernel client reaches monitors by Service address through Cilium, so a monitor failover is the case to test |
 | 8. An on-prem hub, and day 2 | `storageNetwork` and `rook` in the API, with the operator rendering the definitions, and the Ceph gate on upgrades |
 
-Until milestone 8 adds the API, the definitions and the `CephCluster` are
-written by hand for the test VMs.
+The API, and the operator rendering the cluster side's definition and the
+`CephCluster`, are built. The test VMs still write theirs by hand.
 
 ### The test site
 
