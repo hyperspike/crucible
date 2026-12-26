@@ -16,8 +16,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	clientfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	"hyperspike.io/crucible/api/v1alpha1"
 )
@@ -550,3 +552,32 @@ var _ = Describe("upgrades", func() {
 		Expect(n.Annotations).NotTo(HaveKey(v1alpha1.AnnotationUpgrade))
 	})
 })
+
+// A reconcile that doesn't see the last one's status yet orders the node
+// again. It has to be the same order, or the Cluster's status would name one
+// and the node the other, and the node's answer would never count.
+func TestOrderingTwiceIsOneOrder(t *testing.T) {
+	g := NewWithT(t)
+	s := upgradeNode("w1", false, true, "v"+oldRelease.Kubernetes, reportOf(oldRelease, 2))
+	cl := clientfake.NewClientBuilder().WithScheme(scheme.Scheme).WithObjects(s.node).Build()
+	r := &UpgradeReconciler{Client: cl, Reader: cl}
+	rel := newRelease
+	c := &v1alpha1.Cluster{}
+	c.Spec.SelfManaged = &v1alpha1.SelfManagedCluster{Release: &rel, Upgrade: &v1alpha1.NodeUpgrade{}}
+	now := time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+	before := now.Add(30 * time.Minute)
+
+	first, err := r.order(t.Context(), c, s, []nodeState{s}, before, now)
+	g.Expect(err).NotTo(HaveOccurred())
+	again, err := r.order(t.Context(), c, s, []nodeState{s}, before, now.Add(time.Second))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(again).To(Equal(first))
+	var o v1alpha1.UpgradeOrder
+	g.Expect(json.Unmarshal([]byte(s.node.Annotations[v1alpha1.AnnotationUpgrade]), &o)).To(Succeed())
+	g.Expect(o.ID).To(Equal(first))
+
+	// Another attempt, with a deadline of its own, is another order.
+	other, err := r.order(t.Context(), c, s, []nodeState{s}, before.Add(time.Hour), now.Add(time.Minute))
+	g.Expect(err).NotTo(HaveOccurred())
+	g.Expect(other).NotTo(Equal(first))
+}
