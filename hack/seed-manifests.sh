@@ -34,6 +34,10 @@ POD_IDENTITY_AGENT_VERSION=v0.3.0
 KARPENTER_VERSION=1.15.4
 MULTUS_VERSION=v4.3.2
 WHEREABOUTS_VERSION=v0.9.4
+# ceph-csi's drivers chart goes with the ceph-csi-operator Rook's chart
+# carries.
+ROOK_VERSION=1.21.4
+CEPH_CSI_OPERATOR_VERSION=1.1.0
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 case "$KUSTOMIZE" in /*) ;; *) KUSTOMIZE="$KUSTOMIZE" ;; esac
@@ -67,7 +71,7 @@ coredns() { # <values directory>
 		--namespace kube-system -f "$1/coredns.values.yaml"
 }
 
-# baremetal <out>: Cilium, Multus, Whereabouts and CoreDNS for self-managed
+# baremetal <out>: Cilium, Multus, Whereabouts, CoreDNS and Rook for self-managed
 # nodes.
 baremetal() {
 	local out=$1 values="$root/config/addons/baremetal" upstream=https://raw.githubusercontent.com/k8snetworkplumbingwg
@@ -94,6 +98,20 @@ baremetal() {
 
 	echo "baremetal: CoreDNS chart $COREDNS_CHART_VERSION"
 	coredns "$values" >"$out/40-coredns.yaml"
+
+	# Only for a Cluster with spec.selfManaged.rook. The operator makes the
+	# CephCluster once Rook's CRDs are there (pkg/storage).
+	echo "baremetal: Rook $ROOK_VERSION, ceph-csi drivers $CEPH_CSI_OPERATOR_VERSION"
+	{
+		echo "# crucible.hyperspike.io/when: rook"
+		cat "$values/rook/namespace.yaml"
+		echo "---"
+		"$HELM" template rook-ceph rook-ceph --repo https://charts.rook.io/release --version "$ROOK_VERSION" \
+			--namespace rook-ceph --include-crds -f "$values/rook/operator.values.yaml"
+		echo "---"
+		"$HELM" template ceph-csi-drivers ceph-csi-drivers --repo https://ceph.github.io/ceph-csi-operator \
+			--version "$CEPH_CSI_OPERATOR_VERSION" --namespace rook-ceph -f "$values/rook/csi-drivers.values.yaml"
+	} >"$out/45-rook.yaml"
 }
 
 if [ -n "${BAREMETAL:-}" ]; then

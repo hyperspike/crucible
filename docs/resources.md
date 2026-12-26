@@ -370,8 +370,8 @@ spec:
 
 It applies the NetworkAttachmentDefinition `rook-ceph/ceph-cluster`: a
 macvlan on `interface`, with addresses from `podCIDR` that Whereabouts hands
-out. Multus must be installed. With `rook`, which needs the Rook operator, it
-also creates a `CephCluster` with three monitors and one OSD for each disk in
+out. Multus must be installed. With `rook`, which needs the Rook operator
+(the seed installs it for a Cluster with `rook`), it also creates a `CephCluster` with three monitors and one OSD for each disk in
 the Machines' `spec.storageDisks`, a three-way replicated block pool and a
 shared filesystem, and the StorageClasses `ceph-block` (the default) and
 `ceph-filesystem`.
@@ -391,7 +391,7 @@ The `StorageReady` condition says how it went:
 | --- | --- |
 | `Applied` | The definition, and with `rook` the CephCluster, are applied. |
 | `WaitingForMultus` | NetworkAttachmentDefinitions aren't served: install Multus. |
-| `WaitingForRook` | CephClusters aren't served: install the Rook operator. The seed doesn't install it yet. |
+| `WaitingForRook` | CephClusters aren't served yet: the Rook operator isn't installed, or its CRDs are still being applied. |
 | `ApplyError` | Something else failed; the message says what. |
 
 `--storage=false` turns it off.

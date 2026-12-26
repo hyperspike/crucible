@@ -1,7 +1,9 @@
 # On-prem plan: bare metal with Rook, Cilium and Multus (design)
 
 Status: being built. Cilium, Multus, Whereabouts and CoreDNS run on the node
-image, in a cluster of VMs (`make node-test-cluster`). Rook isn't there yet.
+image, in a cluster of VMs (`make node-test-cluster`). Rook runs there too,
+with OSDs on each VM's storage disk (`make node-test-cluster
+CLUSTER_TESTS=ceph`); the rest of milestone 6 isn't tested yet.
 
 This is the plan for the first self-managed target: a cluster on bare metal
 that provides its own storage with Rook/Ceph. It builds on
@@ -169,7 +171,10 @@ rbd-nbd, which crucible doesn't use.
 ### The Rook add-on
 
 `config/addons/baremetal/rook/` holds the values for Rook's operator chart
-and ceph-csi's drivers chart. The `CephCluster`, with a block and a shared
+and ceph-csi's drivers chart, which `hack/seed-manifests.sh` renders into
+`addons/baremetal/45-rook.yaml`, with Rook's CRDs. Its first line is
+`# crucible.hyperspike.io/when: rook`, so the seed applies it only to a
+Cluster with `spec.selfManaged.rook`. The `CephCluster`, with a block and a shared
 filesystem StorageClass, is in `pkg/storage/ceph.yaml`, which the operator
 renders from the Cluster and its Machines (see [Resources](resources.md#storage)).
 Two things in them aren't Rook's defaults:
@@ -224,13 +229,12 @@ spec:
 
 ### Who owns what
 
-The seed is to install the add-ons, in this order: Cilium, Multus and
-Whereabouts, CoreDNS, the Rook operator, then a `CephCluster` and a default
-StorageClass. Rook has to come from the seed rather than from git, because
-on a hub, Gitea needs a volume before there is any git to sync from. The
-Rook operator's files are to carry a new `when: rook` condition, next to
-`karpenter`. The `CephCluster` and the rest come from `pkg/storage`, which
-the seed and the operator share, so the two render the same.
+The seed installs the add-ons, in this order: Cilium, Multus and
+Whereabouts, CoreDNS, and the Rook operator. The cluster's operator, which
+the seed installs next, then makes the `CephCluster` and a default
+StorageClass from `pkg/storage`. Rook has to come from the seed rather than
+from git, because on a hub, Gitea needs a volume before there is any git to
+sync from.
 
 As with Karpenter's default NodePool, the `CephCluster` is a starting point
 that git takes over after the handoff, with one exception: the operator
