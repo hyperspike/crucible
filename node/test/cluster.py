@@ -1641,15 +1641,32 @@ def ceph(program, cluster, checks, nodes, step):
         lost = next(n for n in disks if n.name in mons and n is not worker)
         rest = [n for n in nodes if n is not lost]
         lost.vm.stop()
+
+        def ready(want):
+            conditions = cluster.get(f"/api/v1/nodes/{lost.name}")["status"]["conditions"]
+            status = next(c["status"] for c in conditions if c["type"] == "Ready")
+            assert (status == "True") == want, f"{lost.name} is Ready: {status}"
+
+        eventually(f"{lost.name} isn't Ready", lambda: ready(False), rest)
         eventually("the volumes take writes", lambda: ceph_write(cluster, "after"), rest)
         for volume in CEPH_VOLUMES:
             read = cluster.kubectl("exec", "ceph-writer", "--", "cat", f"/{volume}/before", f"/{volume}/after")
             assert read.split() == [f"{volume}-before", f"{volume}-after"], f"{volume} has {read!r}"
         step(f"with {lost.name}, a monitor and an OSD lost, both volumes are readable and writable")
 
+        restarted = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         lost.start()
-        eventually("nodes are Ready", checks.nodes, nodes)
-        eventually("Ceph is whole again", healthy, nodes)
+        eventually(f"{lost.name} is Ready", lambda: ready(True), nodes)
+
+        def back():
+            osd, = [p for p in healthy() if p["spec"]["nodeName"] == lost.name]
+            container = osd["status"]["containerStatuses"][0]
+            started = container["state"].get("running", {}).get("startedAt", "")
+            # Timestamps of one format compare as strings.
+            assert container["ready"] and started >= restarted, \
+                f"{lost.name}'s OSD started at {started!r}, ready: {container['ready']}"
+
+        eventually("Ceph is whole again", back, nodes)
         step(f"{lost.name} came back, and Ceph with it")
     finally:
         operator.stop()
