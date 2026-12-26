@@ -608,9 +608,10 @@ class Node:
             assert count < 8, f"{''.join(names)} failed {count} times on {self.name}"
 
 
-def eventually(what, check, nodes):
-    """Retries a check until it passes, for as long as every node runs."""
-    deadline = time.monotonic() + MINUTES
+def eventually(what, check, nodes, minutes=1):
+    """Retries a check until it passes, for as long as every node runs, for
+    up to minutes times MINUTES."""
+    deadline = time.monotonic() + minutes * MINUTES
     while True:
         for n in nodes:
             n.check()
@@ -1666,7 +1667,8 @@ def ceph(program, cluster, checks, nodes, step):
             assert on == {n.name for n in disks}, f"OSDs on {sorted(on)}"
             return osds
 
-        osds = eventually("Ceph is up, with an OSD on each storage disk", healthy, nodes)
+        # Every node pulls Rook's image and Ceph's, of 1.6 GB each.
+        osds = eventually("Ceph is up, with an OSD on each storage disk", healthy, nodes, minutes=3)
         for p in osds + ceph_pods(cluster, "rook-ceph-mon"):
             networks = json.loads(p["metadata"]["annotations"].get("k8s.v1.cni.cncf.io/network-status", "[]"))
             if p["metadata"]["labels"]["app"] == "rook-ceph-mon":
