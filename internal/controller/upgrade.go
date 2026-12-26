@@ -629,8 +629,16 @@ func evictable(p *corev1.Pod) bool {
 func (r *UpgradeReconciler) order(ctx context.Context, c *v1alpha1.Cluster, s nodeState, nodes []nodeState,
 	before, now time.Time) (string, error) {
 	rel, up := c.Spec.SelfManaged.Release, c.Spec.SelfManaged.Upgrade
-	id := now.UTC().Format(orderIDFormat)
 	n := s.node
+	// Ordered already, by a reconcile whose status this one doesn't see yet.
+	// Another ID would leave the Cluster's status with one and the node with
+	// the other, and the answer to the node's would never count.
+	var given v1alpha1.UpgradeOrder
+	if json.Unmarshal([]byte(n.Annotations[v1alpha1.AnnotationUpgrade]), &given) == nil && given.ID != "" &&
+		given.Before == before.Unix() && given.Release.Kernel == rel.Kernel {
+		return given.ID, nil
+	}
+	id := now.UTC().Format(orderIDFormat)
 	patch := client.MergeFrom(n.DeepCopy())
 	if n.Annotations == nil {
 		n.Annotations = map[string]string{}
