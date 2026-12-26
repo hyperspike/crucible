@@ -160,3 +160,48 @@ func TestShippedAddonPlaceholders(t *testing.T) {
 		}
 	}
 }
+
+// baremetalPlan is examples/site-baremetal's plan, with the status the
+// BareMetal provider reads from kubeadm's ConfigMaps.
+func baremetalPlan(t *testing.T) *seed.Plan {
+	t.Helper()
+	data, err := os.ReadFile("../../examples/site-baremetal/hub.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := seed.Parse(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := b.Plan("hub")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan.Cluster.Status.Endpoint = "https://10.10.0.11:6443"
+	plan.Cluster.Status.ServiceCIDR = "10.96.0.0/12"
+	return plan
+}
+
+func TestBareMetalPlan(t *testing.T) {
+	plan := baremetalPlan(t)
+	if plan.Network != nil {
+		t.Fatalf("a bare metal plan has Network %s", plan.Network.Name)
+	}
+	for _, o := range plan.Objects() {
+		if _, ok := o.(*v1alpha1.Network); ok || o == nil {
+			t.Fatalf("objects include %#v", o)
+		}
+	}
+	v, err := seed.AddonValues(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Cilium reaches the API server through each node's own proxy.
+	for k, want := range map[string]string{
+		apiHost: "127.0.0.1", "CRUCIBLE_API_PORT": "7443", "CRUCIBLE_DNS_SERVICE_IP": "10.96.0.10",
+	} {
+		if v[k] != want {
+			t.Errorf("%s = %q, want %q", k, v[k], want)
+		}
+	}
+}

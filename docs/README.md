@@ -3,7 +3,8 @@
 - [Architecture](architecture.md): hub and workload clusters, the seed, and
   the handoff that makes each cluster manage itself. Also the status and
   open questions.
-- [Bootstrapping a hub](hub-bootstrap.md): `crucible bootstrap`, then pivot,
+- [Bootstrapping a hub](hub-bootstrap.md): `crucible bootstrap` (or `crucible
+  seed site` on bare metal), then pivot,
   then the hub owns itself.
 - [Bootstrapping a workload cluster](workload-bootstrap.md): a `Seed` on the
   hub, a seed in the workload account, argocd-agent from then on.

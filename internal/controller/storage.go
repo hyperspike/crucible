@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -25,6 +26,7 @@ import (
 // +kubebuilder:rbac:groups=ceph.rook.io,resources=cephclusters;cephblockpools;cephfilesystems,verbs=get;create;patch
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get;create
 // +kubebuilder:rbac:groups=crucible.hyperspike.io,resources=machines,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 const (
 	// StorageFieldOwner is the field manager the operator applies the
@@ -99,6 +101,9 @@ func (r *StorageReconciler) apply(ctx context.Context, c *v1alpha1.Cluster) meta
 	ns.SetAPIVersion("v1")
 	ns.SetKind("Namespace")
 	ns.SetName(storage.Namespace)
+	// OSDs open the host's disks and the CSI node plugins mount volumes for
+	// kubelet, as the Rook add-on's namespace says too.
+	ns.SetLabels(map[string]string{"pod-security.kubernetes.io/enforce": "privileged"})
 	if err := r.applyObject(ctx, ns); err != nil {
 		return failed(reasonStorageApplyError, fmt.Errorf("namespace %s: %w", storage.Namespace, err))
 	}
@@ -121,7 +126,11 @@ func (r *StorageReconciler) apply(ctx context.Context, c *v1alpha1.Cluster) meta
 	if err := r.Client.List(ctx, machines); err != nil {
 		return failed(reasonStorageApplyError, fmt.Errorf("machines: %w", err))
 	}
-	nodes := storage.Nodes(machines.Items)
+	kubeNodes := &corev1.NodeList{}
+	if err := r.Client.List(ctx, kubeNodes); err != nil {
+		return failed(reasonStorageApplyError, fmt.Errorf("nodes: %w", err))
+	}
+	nodes := storage.Nodes(machines.Items, kubeNodes.Items)
 	if err := r.applyCeph(ctx, sm.StorageNetwork, nodes); err != nil {
 		if meta.IsNoMatchError(err) {
 			return failed(reasonWaitingForRook, errors.New("no CephCluster kind is served yet: install the Rook operator"))
@@ -173,11 +182,14 @@ func (r *StorageReconciler) applyObject(ctx context.Context, u *unstructured.Uns
 		client.FieldOwner(StorageFieldOwner), client.ForceOwnership)
 }
 
-// SetupWithManager registers the reconciler. A Machine's change, such as
-// its node joining, wakes every Cluster with a storageNetwork: a site's
-// Machines are all its one cluster's.
+// SetupWithManager registers the reconciler. A Machine's change, and a node
+// that says which machine it runs on, such as one that just joined, wake
+// every Cluster with rook: a site's Machines are all its one cluster's.
 func (r *StorageReconciler) SetupWithManager(mgr ctrl.Manager) error {
-	machines := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, _ client.Object) []reconcile.Request {
+	wake := func(ctx context.Context, o client.Object) []reconcile.Request {
+		if _, isNode := o.(*corev1.Node); isNode && o.GetAnnotations()[v1alpha1.AnnotationMachine] == "" {
+			return nil
+		}
 		clusters := &v1alpha1.ClusterList{}
 		if err := r.Client.List(ctx, clusters); err != nil {
 			return nil
@@ -189,10 +201,11 @@ func (r *StorageReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 		}
 		return reqs
-	})
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		Named("storage").
 		For(&v1alpha1.Cluster{}).
-		Watches(&v1alpha1.Machine{}, machines).
+		Watches(&v1alpha1.Machine{}, handler.EnqueueRequestsFromMapFunc(wake)).
+		Watches(&corev1.Node{}, handler.EnqueueRequestsFromMapFunc(wake)).
 		Complete(r)
 }

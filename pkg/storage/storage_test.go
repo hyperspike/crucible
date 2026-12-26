@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
 	"hyperspike.io/crucible/api/v1alpha1"
@@ -14,22 +15,29 @@ func network() *v1alpha1.StorageNetwork {
 		Cluster: v1alpha1.StorageNetworkRange{PodCIDR: "192.168.200.0/24"}}
 }
 
-func machine(name, node string, retired bool, disks ...string) v1alpha1.Machine {
+func machine(name string, retired bool, disks ...string) v1alpha1.Machine {
 	return v1alpha1.Machine{
-		Name:   name,
-		Spec:   v1alpha1.MachineSpec{Retired: retired, StorageDisks: disks},
-		Status: v1alpha1.MachineStatus{NodeName: node},
+		Name: name,
+		Spec: v1alpha1.MachineSpec{Retired: retired, StorageDisks: disks},
 	}
+}
+
+func node(name, machine string) corev1.Node {
+	return corev1.Node{Name: name, Annotations: map[string]string{v1alpha1.AnnotationMachine: machine}}
 }
 
 func TestNodes(t *testing.T) {
 	got := Nodes([]v1alpha1.Machine{
-		machine("c", "n3", false, "/dev/disk/by-id/c"),
-		machine("a", "n1", false, "/dev/disk/by-id/a1", "/dev/disk/by-id/a2"),
-		machine("b", "", false, "/dev/disk/by-id/b"),    // no node yet
-		machine("d", "n4", true, "/dev/disk/by-id/d"),   // retired
-		machine("e", "n5", false),                       // no disks for Ceph
-		machine("f", "n1", false, "/dev/disk/by-id/a1"), // the same node again
+		machine("c", false, "/dev/disk/by-id/c"),
+		machine("a", false, "/dev/disk/by-id/a1", "/dev/disk/by-id/a2"),
+		machine("b", false, "/dev/disk/by-id/b"), // no node yet
+		machine("d", true, "/dev/disk/by-id/d"),  // retired
+		machine("e", false),                      // no disks for Ceph
+		machine("f", false, "/dev/disk/by-id/f"), // two nodes say they're on it
+	}, []corev1.Node{
+		node("n3", "c"), node("n1", "a"), node("n4", "d"), node("n5", "e"),
+		node("n6", "f"), node("n7", "f"),
+		{Name: "n8"}, // says nothing
 	})
 	want := []Node{
 		{Name: "n1", Devices: []Device{{Name: "/dev/disk/by-id/a1"}, {Name: "/dev/disk/by-id/a2"}}},
@@ -40,7 +48,7 @@ func TestNodes(t *testing.T) {
 	if string(g) != string(w) {
 		t.Fatalf("Nodes = %s, want %s", g, w)
 	}
-	if got := Nodes(nil); got == nil || len(got) != 0 {
+	if got := Nodes(nil, nil); got == nil || len(got) != 0 {
 		t.Fatalf("Nodes(nil) = %#v, want an empty list", got)
 	}
 }

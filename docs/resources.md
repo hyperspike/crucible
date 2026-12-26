@@ -73,8 +73,8 @@ the cluster's `kube-system` namespace) is another cluster's.
 - **Networks and Identities** are unsupported. A bare metal cluster has no
   Network, so leave `networkRef` out, and no workload identity.
 
-The seed can't use the provider yet, so `crucible bootstrap` doesn't make
-bare metal clusters.
+A seed at the site, `crucible seed site`, makes a site's first cluster: see
+[Bootstrapping a hub](hub-bootstrap.md#on-bare-metal).
 
 ### Backups of etcd
 
@@ -380,7 +380,9 @@ These are created when there's no CephCluster, as a starting point that git
 takes over. Once there is one, the operator keeps only its
 `spec.storage.nodes`, from the Machines, and doesn't put back what git
 removes: one that joins with `storageDisks` gets its OSDs without anyone
-editing the CephCluster. So leave that field out of git. Removing
+editing the CephCluster. So leave that field out of git. A Machine's node is
+the one whose `crucible.hyperspike.io/machine` annotation names it, which its
+agent writes; a Machine that two nodes claim gets no OSDs. Removing
 `storageNetwork` leaves everything as it is, because Ceph's data is on it.
 
 The `StorageReady` condition says how it went:
@@ -389,7 +391,7 @@ The `StorageReady` condition says how it went:
 | --- | --- |
 | `Applied` | The definition, and with `rook` the CephCluster, are applied. |
 | `WaitingForMultus` | NetworkAttachmentDefinitions aren't served: install Multus. |
-| `WaitingForRook` | CephClusters aren't served: install the Rook operator. |
+| `WaitingForRook` | CephClusters aren't served: install the Rook operator. The seed doesn't install it yet. |
 | `ApplyError` | Something else failed; the message says what. |
 
 `--storage=false` turns it off.

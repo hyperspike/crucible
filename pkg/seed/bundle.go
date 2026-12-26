@@ -108,10 +108,11 @@ func (b *Bundle) add(u *unstructured.Unstructured) error {
 // the seed creates it.
 type Plan struct {
 	ProviderConfig *v1alpha1.ProviderConfig
-	Network        *v1alpha1.Network
-	Cluster        *v1alpha1.Cluster
-	Identities     []*v1alpha1.Identity
-	NodePools      []*v1alpha1.NodePool
+	// Network is nil for a cluster with no networkRef, as on bare metal.
+	Network    *v1alpha1.Network
+	Cluster    *v1alpha1.Cluster
+	Identities []*v1alpha1.Identity
+	NodePools  []*v1alpha1.NodePool
 
 	// Credentials is the Secret the new cluster's crucible-operator reads
 	// its API token from, when the ProviderConfig's credentials.source is
@@ -150,7 +151,9 @@ func (b *Bundle) Plan(name string) (*Plan, error) {
 			p.Network = n
 		}
 	}
-	if p.Network == nil {
+	// A bare metal cluster has no Network; validation requires one of every
+	// other Cluster.
+	if p.Network == nil && p.Cluster.Spec.NetworkRef.Name != "" {
 		return nil, fmt.Errorf("cluster %s names Network %q, which is not in the bundle", name, p.Cluster.Spec.NetworkRef.Name)
 	}
 	for _, np := range b.NodePools {
@@ -190,7 +193,10 @@ func (b *Bundle) Plan(name string) (*Plan, error) {
 // managed lists the plan's cloud-backed objects in creation order.
 func (p *Plan) managed() []v1alpha1.Managed {
 	out := make([]v1alpha1.Managed, 0, 2+len(p.Identities)+len(p.NodePools))
-	out = append(out, p.Network, p.Cluster)
+	if p.Network != nil {
+		out = append(out, p.Network)
+	}
+	out = append(out, p.Cluster)
 	for _, id := range p.Identities {
 		out = append(out, id)
 	}

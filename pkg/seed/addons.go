@@ -46,6 +46,12 @@ const (
 	WhenKarpenter = "karpenter"
 )
 
+// The API server proxy on every bare metal node.
+const (
+	nodeAPIProxyHost = "127.0.0.1"
+	nodeAPIProxyPort = "7443"
+)
+
 var placeholder = regexp.MustCompile(`\$\{CRUCIBLE_[A-Z0-9_]+\}`)
 
 // LoadAddons reads root/<provider>/*.yaml for every provider directory
@@ -92,7 +98,7 @@ func LoadAddons(root string) (map[v1alpha1.ProviderName][]Addon, error) {
 func providerDir(dir string) (v1alpha1.ProviderName, bool) {
 	for _, p := range []v1alpha1.ProviderName{
 		v1alpha1.ProviderAWS, v1alpha1.ProviderGCP, v1alpha1.ProviderAzure,
-		v1alpha1.ProviderDigitalOcean, v1alpha1.ProviderFake,
+		v1alpha1.ProviderDigitalOcean, v1alpha1.ProviderBareMetal, v1alpha1.ProviderFake,
 	} {
 		if strings.EqualFold(string(p), dir) {
 			return p, true
@@ -167,6 +173,13 @@ func AddonValues(plan *Plan) (map[string]string, error) {
 			return nil, fmt.Errorf("cluster %s: endpoint %q: %w", cl.Name, ep, err)
 		}
 		v["CRUCIBLE_API_HOST"], v["CRUCIBLE_API_PORT"] = host, port
+	}
+	if plan.ProviderConfig.Spec.Provider == v1alpha1.ProviderBareMetal {
+		// Each bare metal node reaches the API server through a proxy of
+		// its own (node/crates/agent/src/api_proxy.rs), which stays up
+		// while any control-plane node is: Cilium must use it, not one
+		// node's address.
+		v["CRUCIBLE_API_HOST"], v["CRUCIBLE_API_PORT"] = nodeAPIProxyHost, nodeAPIProxyPort
 	}
 	if cidr := cl.Status.ServiceCIDR; cidr != "" {
 		dns, err := dnsServiceIP(cidr)

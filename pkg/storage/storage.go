@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
@@ -54,24 +55,34 @@ type Device struct {
 	Name string `json:"name"`
 }
 
-// Nodes are the machines whose disks Ceph is to use: those that have a
-// node, aren't retired, and name storageDisks. They're sorted by node, so
-// the same Machines always render the same list.
-func Nodes(machines []v1alpha1.Machine) []Node {
+// Nodes are the nodes whose machines' disks Ceph is to use: each node that
+// says, in its crucible.hyperspike.io/machine annotation, that it runs on a
+// Machine that isn't retired and names storageDisks. A Machine that two
+// nodes claim gets neither: the node that wins could be the wrong one, and
+// Ceph would wipe disks on it. They're sorted by node, so the same nodes and
+// Machines always render the same list.
+func Nodes(machines []v1alpha1.Machine, nodes []corev1.Node) []Node {
+	claims := map[string][]string{}
+	for _, n := range nodes {
+		if id := n.Annotations[v1alpha1.AnnotationMachine]; id != "" {
+			claims[id] = append(claims[id], n.Name)
+		}
+	}
 	out := []Node{}
 	for _, m := range machines {
-		if m.Status.NodeName == "" || m.Spec.Retired || len(m.Spec.StorageDisks) == 0 {
+		claimed := claims[m.Name]
+		if len(claimed) != 1 || m.Spec.Retired || len(m.Spec.StorageDisks) == 0 {
 			continue
 		}
-		n := Node{Name: m.Status.NodeName}
+		n := Node{Name: claimed[0]}
 		for _, d := range m.Spec.StorageDisks {
 			n.Devices = append(n.Devices, Device{Name: d})
 		}
 		out = append(out, n)
 	}
 	slices.SortFunc(out, func(a, b Node) int { return strings.Compare(a.Name, b.Name) })
-	// Two Machines that claim the same node (one replaced the other, and
-	// its status wasn't cleared) would give Rook the node twice.
+	// Machines in two namespaces with the same ID would give Rook the node
+	// twice.
 	return slices.CompactFunc(out, func(a, b Node) bool { return a.Name == b.Name })
 }
 

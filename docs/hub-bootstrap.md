@@ -84,6 +84,59 @@ them from now on. A change to the hub's control plane version or system pool
 is then a commit, and crucible-operator on the hub carries it out with the
 hub's own Identity. Your credentials aren't needed after this.
 
+## On bare metal
+
+There's no cloud to ask for a control plane, so the seed runs on a host at the
+site, a laptop or a small server on the machines' network, as `crucible seed
+site`. It's the site's boot server too, and the first machine makes the
+cluster. [`examples/site-baremetal/hub.yaml`](../examples/site-baremetal/hub.yaml)
+is a complete example: a `BareMetal` ProviderConfig, a self-managed Cluster
+without a Network, and a NodePool. See [Resources](resources.md#bare-metal).
+
+You need, as for [`crucible netboot`](self-managed.md#bare-metal-provisioning):
+the node image in `--images`, each machine's signed config in `--machines`,
+the boot server's key (`--secrets-key`), the site's public key (`--site-key`)
+and the kernel's certificate (`--kernel-certificate`). `--secrets` holds the
+first machine's file, the one whose config says `kubeadm init`, which accepts
+it. Its config's `kubeadm.admin` is the public half of `--admin-key`.
+
+```sh
+make seed-manifests
+crucible seed site -f site/ --cluster hub \
+  --api-server https://10.10.0.11:6443 --admin-key admin.key \
+  --interface eth0 --images dist/node --machines machines --secrets secrets \
+  --secrets-key boot.key --site-key site.pub --kernel-certificate kernel.crt \
+  --operator dist/seed/install.yaml --addons dist/seed/addons
+```
+
+This:
+
+1. serves the boot from `--secrets`, and waits, for up to
+   `--first-machine-wait` (two hours), for the first machine to be installed
+   and make the cluster. It sends back the cluster's CA and a certificate for
+   the admin's key, which the seed reaches the cluster with, at
+   `--api-server`;
+2. applies the bare metal add-ons (Cilium, which reaches the API server
+   through each node's own proxy, Multus, Whereabouts and CoreDNS), installs
+   crucible-operator, and applies the hub's own resources, as on a cloud. The
+   seed counts the Cluster as up once its API server answers, and doesn't
+   wait for the NodePools: their machines join after this;
+3. records the first machine as a `Machine` in `--namespace`
+   (`crucible-system`), accepted;
+4. writes `hub.kubeconfig` and `hub.crucible.yaml`;
+5. hands the boot server over to the cluster. Every machine that boots is
+   recorded as a `Machine` from then on, and each one you
+   [accept](resources.md#machine) gets a join token of its own from the
+   cluster, good for an hour.
+
+It then keeps serving the boot until it's stopped, because the cluster has no
+boot server of its own yet. `--exit` stops instead; run `crucible netboot
+--namespace` somewhere then, or no new machine can join. Run it again after
+an interruption and it finds the cluster made, and adopts the rest.
+
+The admin's certificate is good for a day, and so is `hub.kubeconfig`: set up
+another way in, such as pivot's, before it runs out.
+
 ## crucible-operator's Helm chart
 
 `crucible bootstrap` installs crucible-operator from `install.yaml` once.

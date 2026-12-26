@@ -117,9 +117,9 @@ Cilium takes each node's pod range from kubeadm's `podSubnet`
 (`ipam.mode: kubernetes`). Its own default is all of 10.0.0.0/8, which would
 clash with many sites' networks.
 
-`make node-addons` renders the four add-ons. They aren't in the seed image
-until the seed can run at the site: the bare metal provider exists, but only
-in the cluster's own operator.
+`make node-addons` renders the four add-ons, for the VM tests. `make
+seed-manifests` puts them in the seed image, as `addons/baremetal`, which
+`crucible seed site` applies.
 
 `devices` needs the same interface name on every node, and so does
 macvlan's `master`. The agent therefore names interfaces by role (`node0`,
@@ -207,7 +207,7 @@ spec:
 ```
 
 From these, the cluster's operator renders the NetworkAttachmentDefinitions,
-and the seed is to as well once it runs at the site. Rendering the machine
+as soon as the seed has installed it. Rendering the machine
 config (interface names, VLAN, MTU, shim) from them is still to come. The
 definition for the cluster side:
 

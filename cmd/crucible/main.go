@@ -2,6 +2,7 @@
 //
 //	crucible bootstrap -f hub/ --cluster hub --operator dist/install.yaml
 //	crucible seed --payload payload.json
+//	crucible seed site -f site/ --cluster hub --api-server https://10.10.0.11:6443 --admin-key admin.key ...
 //	crucible account init aws|gcp|azure [flags]
 //	crucible keygen --private-key-out seed.key
 //	crucible netboot --interface eth0 --images dist/node --machines machines/
@@ -61,6 +62,8 @@ Usage:
                                                              Droplet, --droplet reads its user data; in a
                                                              GCP seed instance, --gce-instance reads its
                                                              payload secret)
+  crucible seed site -f <file|dir> --cluster <name> [flags]   make a site's first cluster, a hub on bare metal,
+                                                             from a host at the site, and serve its boot
   crucible account init <provider> [flags]                    install the seed in a workload account (aws, gcp, azure)
   crucible keygen [flags]                                     make a seed key: the private key for the seed,
                                                              the public key for its Seeds
@@ -101,6 +104,10 @@ func main() {
 	case "bootstrap":
 		err = runBootstrap(ctx, os.Args[2:])
 	case "seed":
+		if len(os.Args) > 2 && os.Args[2] == "site" {
+			err = runSiteSeed(ctx, os.Args[3:])
+			break
+		}
 		err = runSeed(ctx, os.Args[2:])
 	case "account":
 		err = runAccount(ctx, os.Args[2:])

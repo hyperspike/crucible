@@ -101,8 +101,10 @@ func Run(ctx context.Context, bundle *Bundle, name string, opts Options) (*Resul
 		return nil, err
 	}
 
-	if err := ensureReady(ctx, prov.Networks(), plan.Network, opts); err != nil {
-		return nil, err
+	if plan.Network != nil {
+		if err := ensureReady(ctx, prov.Networks(), plan.Network, opts); err != nil {
+			return nil, err
+		}
 	}
 	if err := ensureReady(ctx, prov.Clusters(), plan.Cluster, opts); err != nil {
 		return nil, err

@@ -62,6 +62,8 @@ var _ = Describe("storage", Ordered, func() {
 	var (
 		ns string
 		r  *StorageReconciler
+		// The nodes the specs made, which outlive each spec but not these.
+		nodes []*corev1.Node
 		// The reconciler's client finds kinds that appear after it starts,
 		// as the operator's does once the seed installs Rook.
 		c client.Client
@@ -82,8 +84,13 @@ var _ = Describe("storage", Ordered, func() {
 		m := &v1alpha1.Machine{Namespace: ns, Name: strings.Repeat(id, 64)}
 		m.Spec.Accepted, m.Spec.StorageDisks = true, disks
 		Expect(k8sClient.Create(ctx, m)).To(Succeed())
-		m.Status.NodeName = node
-		Expect(k8sClient.Status().Update(ctx, m)).To(Succeed())
+		if node == "" {
+			return
+		}
+		// The node says which machine it's on, as its agent does.
+		n := &corev1.Node{Name: node, Annotations: map[string]string{v1alpha1.AnnotationMachine: m.Name}}
+		Expect(k8sClient.Create(ctx, n)).To(Succeed())
+		nodes = append(nodes, n)
 	}
 	cephCluster := func() *unstructured.Unstructured {
 		u := &unstructured.Unstructured{}
@@ -109,6 +116,12 @@ var _ = Describe("storage", Ordered, func() {
 		Expect(err).NotTo(HaveOccurred())
 		r = &StorageReconciler{Client: c, Reader: c}
 		ns = newNamespace()
+	})
+
+	AfterAll(func() {
+		for _, n := range nodes {
+			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, n))).To(Succeed())
+		}
 	})
 
 	It("needs a storageNetwork for rook", func() {
@@ -143,6 +156,10 @@ var _ = Describe("storage", Ordered, func() {
 			cond := meta.FindStatusCondition(cluster().Status.Conditions, v1alpha1.ConditionStorageReady)
 			g.Expect(cond.Status).To(Equal(metav1.ConditionTrue), cond.Message)
 		}).WithTimeout(30 * time.Second).Should(Succeed())
+
+		rook := &corev1.Namespace{}
+		Expect(c.Get(ctx, client.ObjectKey{Name: storage.Namespace}, rook)).To(Succeed())
+		Expect(rook.Labels).To(HaveKeyWithValue("pod-security.kubernetes.io/enforce", "privileged"))
 
 		nad := &unstructured.Unstructured{}
 		nad.SetGroupVersionKind(storage.NetworkAttachmentDefinitionGVK)
