@@ -1626,8 +1626,7 @@ def ceph(program, cluster, checks, nodes, step):
     worker = nodes[-1]
     eventually("nodes are Ready", checks.nodes, nodes)
     for n in nodes:
-        machine = checks.machine(n.name)["metadata"]["name"]
-        cluster.kubectl("patch", "machine", machine, "--type=merge", "-p",
+        cluster.kubectl("patch", "machine", n.id, "--type=merge", "-p",
                         json.dumps({"spec": {"storageDisks": [f"/dev/disk/by-id/virtio-ceph-{n.name}"]}}))
     cluster.apply(json.dumps({
         "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "Cluster",
