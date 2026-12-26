@@ -1619,13 +1619,17 @@ CEPH_VOLUMES = {"block": ("ceph-block", "ReadWriteOnce"), "shared": ("ceph-files
 
 
 def ceph(program, cluster, checks, nodes, step):
-    """The operator makes a Ceph cluster on every node's storage disk, which
+    """The operator makes a Ceph cluster on the nodes' storage disks, which
     replicates over the storage network. A pod writes to a block volume and a
     shared one, and both stay readable and writable when a node with a monitor
     and an OSD is lost."""
     worker = nodes[-1]
+    # cp1 was installed before there was a cluster to record its Machine in,
+    # so only the others have Machines to name their disks: three, one for
+    # each copy.
+    disks = nodes[1:]
     eventually("nodes are Ready", checks.nodes, nodes)
-    for n in nodes:
+    for n in disks:
         cluster.kubectl("patch", "machine", n.id, "--type=merge", "-p",
                         json.dumps({"spec": {"storageDisks": [f"/dev/disk/by-id/virtio-ceph-{n.name}"]}}))
     cluster.apply(json.dumps({
@@ -1658,10 +1662,11 @@ def ceph(program, cluster, checks, nodes, step):
                 phase = cluster.kubectl("get", "-n", "rook-ceph", kind, "-o", "jsonpath={.status.phase}")
                 assert phase == "Ready", f"{kind} is {phase!r}"
             osds = ceph_pods(cluster, "rook-ceph-osd")
-            assert {p["spec"]["nodeName"] for p in osds} == NODES.keys(), f"OSDs on {[p['spec']['nodeName'] for p in osds]}"
+            on = {p["spec"]["nodeName"] for p in osds}
+            assert on == {n.name for n in disks}, f"OSDs on {sorted(on)}"
             return osds
 
-        osds = eventually("Ceph is up, with an OSD on every node", healthy, nodes)
+        osds = eventually("Ceph is up, with an OSD on each storage disk", healthy, nodes)
         for p in osds + ceph_pods(cluster, "rook-ceph-mon"):
             networks = json.loads(p["metadata"]["annotations"].get("k8s.v1.cni.cncf.io/network-status", "[]"))
             if p["metadata"]["labels"]["app"] == "rook-ceph-mon":
@@ -1671,14 +1676,15 @@ def ceph(program, cluster, checks, nodes, step):
             on = [n for n in networks if n.get("interface") == "net1"]
             assert on and ipaddress.ip_address(on[0]["ips"][0]) in ipaddress.ip_network(CEPH_CIDR), \
                 f"{p['metadata']['name']} isn't on the storage network: {networks}"
-        step("Ceph is up, with an OSD on every node's storage disk, each OSD on the storage network")
+        step("Ceph is up, with an OSD on each Machine's storage disk, each OSD on the storage network")
 
         cluster.apply(ceph_writer(worker.name))
         eventually("the volumes are bound and mounted", lambda: ceph_write(cluster, "before"), nodes)
         step("a pod writes to a block volume and a shared one")
 
         mons = {p["spec"]["nodeName"] for p in ceph_pods(cluster, "rook-ceph-mon")}
-        lost = next(n for n in nodes if n.name in mons and n is not worker and n.name != "cp1")
+        # Not cp1, which the test reaches the API server through.
+        lost = next(n for n in disks if n.name in mons and n is not worker)
         rest = [n for n in nodes if n is not lost]
         lost.vm.stop()
         eventually("the volumes take writes", lambda: ceph_write(cluster, "after"), rest)
