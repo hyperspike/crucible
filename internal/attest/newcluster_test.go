@@ -25,7 +25,11 @@ func nodesCluster(g Gomega) NewCluster {
 	g.Expect(err).NotTo(HaveOccurred())
 	admin, err := os.ReadFile(filepath.Join("testdata", "admin.crt"))
 	g.Expect(err).NotTo(HaveOccurred())
-	return NewCluster{CA: string(ca), Admin: string(admin)}
+	machineCA, err := os.ReadFile(filepath.Join("testdata", "machine-ca.crt"))
+	g.Expect(err).NotTo(HaveOccurred())
+	nodeAdmin, err := os.ReadFile(filepath.Join("testdata", "node-admin.crt"))
+	g.Expect(err).NotTo(HaveOccurred())
+	return NewCluster{CA: string(ca), Admin: string(admin), MachineCA: string(machineCA), NodeAdmin: string(nodeAdmin)}
 }
 
 // ca signs whatever it's told to.
@@ -75,22 +79,38 @@ func TestANewClustersCertificatesAreChecked(t *testing.T) {
 		}
 		return inPEM(by.sign(g, c))
 	}
-	_, err = NewCluster{inPEM(ours.Certificate), admin(ours, 24*time.Hour, nil)}.check(now)
+	_, err = NewCluster{CA: inPEM(ours.Certificate), Admin: admin(ours, 24*time.Hour, nil)}.check(now)
 	g.Expect(err).NotTo(HaveOccurred())
 	server := func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth} }
 	leaf := newCA(g, now, false)
 	for why, c := range map[string]NewCluster{
-		"clock says it was 2027-01-14": {made.CA, func() string {
+		"clock says it was 2027-01-14": {CA: made.CA, Admin: func() string {
 			return admin(ca{ours.Certificate, ours.key}, -time.Second, func(c *x509.Certificate) {
 				c.NotBefore = now.Add(-24 * time.Hour)
 			})
 		}()},
-		"unknown authority":     {inPEM(ours.Certificate), admin(theirs, time.Hour, nil)},
-		"more than a day":       {inPEM(ours.Certificate), admin(ours, 26*time.Hour, nil)},
-		"more than an admin":    {inPEM(ours.Certificate), admin(ours, time.Hour, func(c *x509.Certificate) { c.IsCA = true })},
-		"incompatible key usag": {inPEM(ours.Certificate), admin(ours, time.Hour, server)},
-		"isn't a CA":            {inPEM(leaf.Certificate), admin(leaf, time.Hour, nil)},
-		"one certificate":       {made.CA + made.CA, made.Admin},
+		"unknown authority":     {CA: inPEM(ours.Certificate), Admin: admin(theirs, time.Hour, nil)},
+		"more than a day":       {CA: inPEM(ours.Certificate), Admin: admin(ours, 26*time.Hour, nil)},
+		"more than an admin":    {CA: inPEM(ours.Certificate), Admin: admin(ours, time.Hour, func(c *x509.Certificate) { c.IsCA = true })},
+		"incompatible key usag": {CA: inPEM(ours.Certificate), Admin: admin(ours, time.Hour, server)},
+		"isn't a CA":            {CA: inPEM(leaf.Certificate), Admin: admin(leaf, time.Hour, nil)},
+		"one certificate":       {CA: made.CA + made.CA, Admin: made.Admin},
+		"machine CA: it isn't one certificate": {
+			CA: made.CA, Admin: made.Admin, NodeAdmin: made.NodeAdmin,
+		},
+		"machine CA: it's the cluster's CA": {
+			CA: made.CA, Admin: made.Admin, MachineCA: made.CA, NodeAdmin: made.Admin,
+		},
+		"node admin's certificate: x509: certificate signed by unknown authority": {
+			CA: made.CA, Admin: made.Admin, MachineCA: inPEM(theirs.Certificate), NodeAdmin: made.NodeAdmin,
+		},
+		"node admin's certificate: it isn't for crucible:node-admins": {
+			CA: made.CA, Admin: made.Admin, MachineCA: inPEM(theirs.Certificate), NodeAdmin: admin(theirs, time.Hour, nil),
+		},
+		"node admin's certificate: it's for another key": {
+			CA: made.CA, Admin: made.Admin, MachineCA: inPEM(theirs.Certificate),
+			NodeAdmin: admin(theirs, time.Hour, func(c *x509.Certificate) { c.Subject.Organization = []string{NodeAdmins} }),
+		},
 	} {
 		_, err := c.check(now)
 		g.Expect(err).To(MatchError(ContainSubstring(why)))
@@ -124,10 +144,13 @@ func TestANodeVouchesForItsCluster(t *testing.T) {
 		g.Expect(w.attest(g, with(raw, raw))).NotTo(BeNil())
 		g.Expect(os.ReadFile(file(caSuffix))).To(BeEquivalentTo(made.CA))
 		g.Expect(os.ReadFile(file(adminSuffix))).To(BeEquivalentTo(made.Admin))
+		g.Expect(os.ReadFile(file(machineCASuffix))).To(BeEquivalentTo(made.MachineCA))
+		g.Expect(os.ReadFile(file(nodeAdminSuffix))).To(BeEquivalentTo(made.NodeAdmin))
 	}
+	g.Expect(w.secrets.Clusters()).To(HaveKeyWithValue(w.id(), made))
 
 	other := newCA(g, w.clock, true)
-	another := must(g, NewCluster{inPEM(other.Certificate), inPEM(other.sign(g, &x509.Certificate{
+	another := must(g, NewCluster{CA: inPEM(other.Certificate), Admin: inPEM(other.sign(g, &x509.Certificate{
 		SerialNumber: big.NewInt(2), NotBefore: w.clock, NotAfter: w.clock.Add(time.Hour),
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
 	}))})

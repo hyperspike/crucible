@@ -1,6 +1,7 @@
 package attest
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/x509"
@@ -8,6 +9,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 )
 
@@ -23,7 +25,18 @@ type NewCluster struct {
 	// Admin is a certificate from that CA, in PEM, for the admin key in the
 	// node's machine config.
 	Admin string `json:"admin"`
+	// MachineCA is the CA of the node agents' API, in PEM. The node makes it
+	// with the cluster's. A node from before there was one sends none.
+	MachineCA string `json:"machineCA,omitempty"`
+	// NodeAdmin is a certificate from the machine CA, in PEM, for the same
+	// admin key: what `crucible node` calls the agents with. It's good for as
+	// long as the CA, because it's for when nothing else works.
+	NodeAdmin string `json:"nodeAdmin,omitempty"`
 }
+
+// NodeAdmins is the group a client certificate of the agents' API has to be
+// in, as its subject's organization.
+const NodeAdmins = "crucible:node-admins"
 
 func (c NewCluster) check(now time.Time) (*x509.Certificate, error) {
 	ca, err := onlyCertificate(c.CA)
@@ -48,7 +61,47 @@ func (c NewCluster) check(now time.Time) (*x509.Certificate, error) {
 	if admin.IsCA || admin.NotAfter.Sub(now) > maxAdminLife {
 		return nil, errors.New("admin's certificate: it's good for more than a day, or for more than an admin")
 	}
+	if err := c.checkMachineCA(admin, now); err != nil {
+		return nil, err
+	}
 	return ca, nil
+}
+
+// checkMachineCA checks the machine CA and the node admin's certificate, if
+// there are any: both, from a CA that isn't the cluster's, and for the same
+// key as the admin's certificate.
+func (c NewCluster) checkMachineCA(admin *x509.Certificate, now time.Time) error {
+	if c.MachineCA == "" && c.NodeAdmin == "" {
+		return nil
+	}
+	ca, err := onlyCertificate(c.MachineCA)
+	if err != nil {
+		return fmt.Errorf("machine CA: %w", err)
+	}
+	nodeAdmin, err := onlyCertificate(c.NodeAdmin)
+	if err != nil {
+		return fmt.Errorf("node admin's certificate: %w", err)
+	}
+	if err := ca.CheckSignatureFrom(ca); err != nil || !ca.IsCA {
+		return errors.New("machine CA: it isn't a CA that signed itself")
+	}
+	if ca.CheckSignature(admin.SignatureAlgorithm, admin.RawTBSCertificate, admin.Signature) == nil {
+		return errors.New("machine CA: it's the cluster's CA")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(ca)
+	if _, err := nodeAdmin.Verify(x509.VerifyOptions{
+		Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return fmt.Errorf("node admin's certificate: %w", err)
+	}
+	if nodeAdmin.IsCA || !slices.Contains(nodeAdmin.Subject.Organization, NodeAdmins) {
+		return fmt.Errorf("node admin's certificate: it isn't for %s", NodeAdmins)
+	}
+	if !bytes.Equal(nodeAdmin.RawSubjectPublicKeyInfo, admin.RawSubjectPublicKeyInfo) {
+		return errors.New("node admin's certificate: it's for another key than the admin's")
+	}
+	return nil
 }
 
 func onlyCertificate(text string) (*x509.Certificate, error) {

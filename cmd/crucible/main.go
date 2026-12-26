@@ -6,6 +6,7 @@
 //	crucible account init aws|gcp|azure [flags]
 //	crucible keygen --private-key-out seed.key
 //	crucible netboot --interface eth0 --images dist/node --machines machines/
+//	crucible node --nodes 10.10.0.11 --ca hub.node-ca.crt --cert hub.node-admin.crt --key admin.key status
 //	crucible keyserver --address :8081 --key server.key --clusters clusters/ --keys keys/
 //	crucible recovery keygen --private-key-out recovery.key
 //	crucible backup serve --address :8445 --key server.key --clusters clusters/ --dir backups/
@@ -15,7 +16,8 @@
 // workload account to create a workload cluster. account init installs
 // the seed function or job in a workload account, project or subscription; keygen makes a seed key for a
 // seed installed by hand. netboot installs bare-metal machines that boot from
-// the network. keyserver keeps the keys that some nodes need to open their
+// the network. node calls the nodes' agents directly, for when Kubernetes
+// doesn't work. keyserver keeps the keys that some nodes need to open their
 // /var, away from those nodes. recovery makes the offline key that opens a node's /var when its
 // TPM is lost, opens one with it, and gives one to a new machine. backup lists
 // and opens snapshots of etcd, and keeps them on a site server.
@@ -70,6 +72,9 @@ Usage:
   crucible netboot --interface <name> [flags]                 install bare-metal machines that boot from the
                                                              network (experimental: machines aren't
                                                              authenticated yet)
+  crucible node --nodes <nodes> [flags] <command>             call nodes' agents directly, whether or not
+                                                             Kubernetes works: status, services, logs, reboot,
+                                                             etcd members and snapshots
   crucible dns --domain <domain> [flags]                      answer for a site's nodes and its API server by
                                                              name, from their machine configs, and forward the
                                                              rest to the site's resolvers
@@ -115,6 +120,8 @@ func main() {
 		err = runKeygen(os.Args[2:])
 	case "netboot":
 		err = runNetboot(ctx, os.Args[2:])
+	case "node":
+		err = runNode(ctx, os.Args[2:], os.Stdout)
 	case "dns":
 		err = runDNS(ctx, os.Args[2:])
 	case "site":

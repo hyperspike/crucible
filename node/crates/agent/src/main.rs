@@ -2,8 +2,9 @@
 //!
 //! It turns the machine config into a running node: it names and configures
 //! the network, prepares /etc and the CNI plugins, and runs kubeadm once.
-//! The gRPC API comes later; see docs/self-managed.md.
+//! Then it serves its gRPC API (api), and follows the operator's orders.
 
+mod api;
 mod api_proxy;
 mod backup;
 mod boot_key;
@@ -12,6 +13,7 @@ mod certs;
 mod etcd;
 mod handover;
 mod host;
+mod identity;
 mod images;
 mod kubeadm;
 mod orders;
@@ -106,9 +108,13 @@ fn main() {
         }
     }
     retry("listen for new control-plane nodes", handover::start);
+    let control_plane = machine.kubeadm.action.is_first() || machine.kubeadm.control_plane;
+    retry("serve the agent's API", || api::start(&machine, control_plane));
+    if control_plane {
+        retry("sign the agents' certificates", || identity::start_signer(machine.hostname.clone()));
+    }
     if let Some(servers) = servers {
         retry("keep up with the cluster's API servers", || api_proxy::learn(servers.clone()));
-        let control_plane = machine.kubeadm.action.is_first() || machine.kubeadm.control_plane;
         let mac = machine.primary_mac();
         retry("listen for orders", || {
             let backup = backup::Setup {
@@ -139,6 +145,7 @@ fn can_attest() -> Result<()> {
 fn join_with_secrets(machine: &Machine, from: &Secrets) {
     let mut config = String::new();
     let mut ca = None;
+    let mut machine_ca = None;
     let mut keys = Keys::new();
     if machine.kubeadm.action == Action::Restore {
         // Before the token, as for a control-plane node that joins.
@@ -146,11 +153,13 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
             can_attest()?;
             keys = restore::fetch(machine, from)?;
             ca = Some(ca::Ca::from_keys(&keys)?);
+            machine_ca = ca::Ca::machine_from_keys(&keys);
             Ok(())
         });
     } else if machine.kubeadm.admin.is_some() {
-        retry("make the cluster's CA", || {
+        retry("make the cluster's CAs", || {
             ca = Some(ca::load_or_make()?);
+            machine_ca = Some(ca::load_or_make_machine()?);
             Ok(())
         });
         if machine.recovery_key.is_none() {
@@ -168,10 +177,15 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
     retry("get the join token", || {
         can_attest()?;
         let cluster = match (&ca, &machine.kubeadm.admin) {
-            (Some(ca), Some(admin)) => Some(NewCluster {
-                ca: ca.certificate.clone(),
-                admin: ca.admin(&STANDARD.decode(admin)?, SystemTime::now())?,
-            }),
+            (Some(ca), Some(admin)) => {
+                let (admin, now) = (STANDARD.decode(admin)?, SystemTime::now());
+                Some(NewCluster {
+                    ca: ca.certificate.clone(),
+                    admin: ca.admin(&admin, now)?,
+                    machine_ca: machine_ca.as_ref().map(|m| m.certificate.clone()),
+                    node_admin: machine_ca.as_ref().map(|m| m.node_admin(&admin, now)).transpose()?,
+                })
+            }
             _ => None,
         };
         let secrets = crucible_attest::fetch(&from.url, &from.key, &[Want::JoinToken], cluster.as_ref(), log)?;
@@ -184,6 +198,10 @@ fn join_with_secrets(machine: &Machine, from: &Secrets) {
     if let Some(ca) = &ca {
         keys.insert("ca.crt".into(), ca.certificate.clone());
         keys.insert("ca.key".into(), ca.key.to_string());
+    }
+    if let Some(ca) = &machine_ca {
+        keys.insert(ca::MACHINE_CA_CERTIFICATE.into(), ca.certificate.clone());
+        keys.insert(ca::MACHINE_CA_KEY.into(), ca.key.to_string());
     }
     let deadline = Instant::now() + TOKEN_LIFE;
     retry("bootstrap", || {

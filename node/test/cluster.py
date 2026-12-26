@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Makes a cluster of four blank VMs, and checks that it survives a reboot and
-the loss of any one of its three control-plane nodes, that broken nodes are
+"""Makes a cluster of four blank VMs, and checks that crucible node reaches
+each node's agent, that it survives a reboot and the loss of any one of its
+three control-plane nodes, that broken nodes are
 repaired, that kubeadm's certificates are renewed, and that it's restored from
 a snapshot after losing all three.
 
@@ -724,6 +725,53 @@ def forget(cluster, nodes, *names):
     it surely does, as it has no record of their containers."""
     eventually("the pods that broke the node are gone", lambda: cluster.kubectl(
         "delete", "pod", "-n", "default", "--force", "--grace-period=0", "--ignore-not-found", *names), nodes)
+
+
+def agents(program, cluster, nodes, step):
+    """crucible node reaches every node's agent, with the node admin's
+    certificate and nothing else, whether or not Kubernetes is asked."""
+    ca, certificate = cluster.node_admin
+
+    def node(*args, cert=certificate, check=True):
+        done = subprocess.run([str(program), "node", "--ca", str(ca), "--cert", str(cert), "--key", str(cluster.key),
+                               *map(str, args)], capture_output=True, text=True, timeout=300)
+        assert not check or done.returncode == 0, f"crucible node {' '.join(map(str, args))}: {done.stderr[-600:]}"
+        return done
+
+    def every():
+        out = node("-n", ",".join(NODES[n.name] for n in nodes), "status").stdout
+        for n in nodes:
+            assert re.search(rf"^{re.escape(NODES[n.name])}\s+{n.name}\s", out, re.M), out
+        return out
+    # The worker's certificate comes from a control-plane node, through a
+    # CertificateSigningRequest.
+    eventually("every node's agent answers", every, nodes)
+    cps = "".join(n.vm.output() for n in nodes if n.name in CONTROL_PLANES)
+    worker = next(n for n in nodes if n.name not in CONTROL_PLANES)
+    assert f"signed the agent's certificate for {worker.name}" in cps, "no control-plane node signed the worker's"
+    members = node("-n", NODES["cp1"], "etcd", "members").stdout
+    for name in CONTROL_PLANES:
+        assert re.search(rf"\s{name}\s", members), members
+    assert "isn't a control-plane node" in node("-n", NODES[worker.name], "etcd", "members", check=False).stderr
+    assert "crucible-agent:" in node("-n", NODES[worker.name], "logs", "kernel").stdout
+    assert re.search(r"kubelet\s+running", node("-n", NODES["cp2"], "services").stdout)
+    snapshot = cluster.work / "agent-snapshot.db"
+    node("-n", NODES["cp1"], "etcd", "snapshot", "-o", snapshot)
+    assert snapshot.stat().st_size > 1 << 16, f"the snapshot is {snapshot.stat().st_size} bytes"
+    snapshot.unlink()
+    # The cluster's own admin isn't one of the agents'.
+    refused = node("-n", NODES["cp1"], "status", cert=cluster.certificate, check=False)
+    assert refused.returncode != 0, "the agent took the cluster CA's admin"
+    step("crucible node reaches every node's agent: status, services, logs, etcd's members and a snapshot")
+
+    node("-n", NODES[worker.name], "reboot")
+    worker.vm.wait_down()
+    said = worker.vm.output()  # the next boot's VM has its own
+    assert "asked through the agent's API by CN=crucible-node-admin" in said, "it didn't say who asked"
+    worker.start()
+    worker.vm.wait(r"crucible-agent: node is up", timeout=MINUTES)
+    eventually("the worker's agent answers again", every, nodes)
+    step("a node rebooted when the node admin asked its agent to")
 
 
 def outages(program, cluster, checks, nodes, step):
@@ -1756,7 +1804,8 @@ def main():
             cp1.vm.wait(r"crucible-agent: attested", PANIC, timeout=MINUTES)
             # Its server's files go with the server, and this one is replaced.
             cluster.use(*[f.rename(cluster.work / f.name) for f in made])
-            step("it attested, and sent back its CA's certificate and one for the admin")
+            cluster.node_admin = [f.rename(cluster.work / f.name) for f in cluster.server.node_admin(machine[1])]
+            step("it attested, and sent back its CAs' certificates and the admin's")
             eventually("the API server runs", lambda: cluster.apply((image / "crds.yaml").read_text()), [cp1])
             eventually("the API server has Machines", lambda: cluster.get(MACHINES), [cp1])
             assert TOKEN not in cp1.vm.output(), "the token is in cp1's log"
@@ -1799,6 +1848,7 @@ def main():
             eventually("nodes are Ready", checks.nodes, nodes)
             eventually("kube-system is ready", checks.system, nodes)
             step("the add-ons run and every node is Ready")
+            agents(image / "crucible", cluster, nodes, step)
             network.check(image / "manager", cluster, nodes, step)
 
             for part in parts:

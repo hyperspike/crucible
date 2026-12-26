@@ -1,0 +1,114 @@
+// The node agent's API (docs/self-managed.md, "The node agent's API").
+//
+// It's served by every node's crucible-agent, over TLS on port 7445, with a
+// server certificate from the cluster's machine CA. Callers need a client
+// certificate from the machine CA, in the group (O) crucible:node-admins.
+//
+// It works whether or not kubelet and the API server do, which is when it's
+// needed most. A new field or call is added; one is never changed or reused.
+
+syntax = "proto3";
+
+package crucible.node.v1;
+
+option go_package = "hyperspike.io/crucible/internal/nodeapi/v1;nodeapi";
+
+service Agent {
+  // What the node runs: its release, boot slot and services.
+  rpc Status(StatusRequest) returns (StatusResponse);
+  // A service's log, or the kernel's ("kernel"), from crucible-init's ring
+  // buffer, and then what's added, if follow is set.
+  rpc Logs(LogsRequest) returns (stream LogChunk);
+  // Reboots through the firmware, optionally into the other slot once.
+  rpc Reboot(RebootRequest) returns (RebootResponse);
+  // Control-plane nodes only: etcd's members, as this node's member sees them.
+  rpc EtcdMembers(EtcdMembersRequest) returns (EtcdMembersResponse);
+  // Control-plane nodes only: a snapshot of etcd, in pieces, as etcdctl
+  // snapshot save writes it. etcd's own hash, at its end, is checked as it's
+  // sent: a stream that ends without an error is the whole snapshot. It holds
+  // every Secret in the cluster, in the clear.
+  rpc EtcdSnapshot(EtcdSnapshotRequest) returns (stream EtcdSnapshotChunk);
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  string hostname = 1;
+  // The SHA-256 of the TPM's endorsement key, in hex: the Machine's name.
+  string machine = 2;
+  // /proc/sys/kernel/random/boot_id.
+  string boot_id = 3;
+  uint64 uptime_seconds = 4;
+  bool control_plane = 5;
+  // Unset if the node can't tell what it booted.
+  Release release = 6;
+  repeated Service services = 7;
+  // Of the agent itself.
+  string version = 8;
+}
+
+message Release {
+  // The Authenticode digest of the kernel it booted, in hex.
+  string kernel = 1;
+  // The root's hash, in hex.
+  string root = 2;
+  // "a" or "b".
+  string slot = 3;
+  bool committed = 4;
+  // 1 on disks installed before slot B.
+  uint32 slots = 5;
+  // Whether it can write BootNext and BootOrder.
+  bool efi = 6;
+}
+
+message Service {
+  string name = 1;
+  // As crucible-init says: waiting, starting (a oneshot that hasn't
+  // finished), running, done, backoff, stopping or stopped.
+  string state = 2;
+  // 0 when it isn't running.
+  uint32 pid = 3;
+  uint32 restarts = 4;
+}
+
+message LogsRequest {
+  // A service of crucible-init's, or "kernel".
+  string service = 1;
+  bool follow = 2;
+}
+
+message LogChunk {
+  bytes data = 1;
+}
+
+message RebootRequest {
+  // "a" or "b" to boot that slot next, once, through BootNext; empty for the
+  // one the firmware would start. A slot has a boot entry only once an upgrade
+  // has written it, and BootOrder isn't changed, so the reboot after that
+  // goes back to the slot the firmware starts.
+  string slot = 1;
+}
+
+message RebootResponse {}
+
+message EtcdMembersRequest {}
+
+message EtcdMembersResponse {
+  repeated EtcdMember members = 1;
+}
+
+message EtcdMember {
+  // A uint64, in decimal.
+  string id = 1;
+  // Empty for one that was added and hasn't started.
+  string name = 2;
+  repeated string peer_urls = 3;
+  repeated string client_urls = 4;
+  bool learner = 5;
+}
+
+message EtcdSnapshotRequest {}
+
+message EtcdSnapshotChunk {
+  bytes data = 1;
+}

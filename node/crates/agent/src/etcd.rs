@@ -33,17 +33,32 @@ struct Members {
 }
 
 #[derive(Deserialize)]
-struct Member {
+pub(crate) struct Member {
     /// A uint64, which the gateway may write as a string. It's sent back as it
     /// came.
     #[serde(rename = "ID")]
-    id: Value,
+    pub id: Value,
     #[serde(default)]
-    name: String,
+    pub name: String,
+    #[serde(default, rename = "peerURLs")]
+    pub peer_urls: Vec<String>,
     #[serde(default, rename = "clientURLs")]
-    client_urls: Vec<String>,
+    pub client_urls: Vec<String>,
     #[serde(default, rename = "isLearner")]
-    learner: bool,
+    pub learner: bool,
+}
+
+/// etcd's members, as this node's own member lists them.
+pub(crate) fn list() -> Result<Vec<Member>> {
+    members(&client(Duration::from_secs(15))?)
+}
+
+/// A uint64 as the gateway writes it, in decimal.
+pub(crate) fn id_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn members(etcd: &ureq::Agent) -> Result<Vec<Member>> {
@@ -83,11 +98,7 @@ pub fn answering() -> Result<(usize, usize)> {
 
 /// The gateway writes a uint64 as a string or a number.
 fn same_id(a: &Value, b: &Value) -> bool {
-    let text = |v: &Value| match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    text(a) == text(b)
+    id_text(a) == id_text(b)
 }
 
 /// Whether this node's own member takes connections. One that doesn't is out

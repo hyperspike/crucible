@@ -40,8 +40,10 @@ type dirFile struct {
 
 // What Made adds to the machine's ID.
 const (
-	caSuffix    = ".ca.crt"
-	adminSuffix = ".admin.crt"
+	caSuffix        = ".ca.crt"
+	adminSuffix     = ".admin.crt"
+	machineCASuffix = ".machine-ca.crt"
+	nodeAdminSuffix = ".node-admin.crt"
 	// What Announce does.
 	announcedSuffix = ".announced.json"
 )
@@ -115,29 +117,46 @@ func (d Dir) Secrets(_ context.Context, machine Identity, want []Secret) (*Secre
 }
 
 // Made implements Machines. It writes <machine ID>.ca.crt and
-// <machine ID>.admin.crt. A machine that already made a cluster can't replace
-// it with another: if it was meant to start over, the files have to go first.
+// <machine ID>.admin.crt, and with a machine CA <machine ID>.machine-ca.crt
+// and <machine ID>.node-admin.crt. A machine that already made a cluster can't
+// replace it with another: if it was meant to start over, the files have to
+// go first.
 func (d Dir) Made(_ context.Context, machine Identity, cluster NewCluster) error {
 	if _, err := d.read(machine.ID); err != nil {
 		return err
 	}
-	ca := filepath.Join(string(d), machine.ID+caSuffix)
-	known, err := os.ReadFile(ca) //nolint:gosec // read checked the ID
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		if err := replace(ca, cluster.CA); err != nil {
+	if err := d.keep(machine.ID+caSuffix, cluster.CA); err != nil {
+		return err
+	}
+	if cluster.MachineCA != "" {
+		if err := d.keep(machine.ID+machineCASuffix, cluster.MachineCA); err != nil {
 			return err
 		}
-	case err != nil:
-		return err
-	case string(known) != cluster.CA:
-		return fmt.Errorf("the machine already made a cluster with another CA; delete %s if it's to start over", ca)
+		// Before the admin's, which Clusters goes by.
+		if err := replace(filepath.Join(string(d), machine.ID+nodeAdminSuffix), cluster.NodeAdmin); err != nil {
+			return err
+		}
 	}
 	return replace(filepath.Join(string(d), machine.ID+adminSuffix), cluster.Admin)
 }
 
+// keep writes a CA's certificate the first time, and refuses another after.
+func (d Dir) keep(name, certificate string) error {
+	path := filepath.Join(string(d), name)
+	known, err := os.ReadFile(path) //nolint:gosec // the caller checked the ID
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return replace(path, certificate)
+	case err != nil:
+		return err
+	case string(known) != certificate:
+		return fmt.Errorf("the machine already made a cluster with another CA; delete %s if it's to start over", path)
+	}
+	return nil
+}
+
 // Clusters are the clusters that the directory's machines have made, by
-// machine ID: the CA and the admin's certificate that each sent back. A
+// machine ID: the CAs and the admin's certificates that each sent back. A
 // machine whose admin's certificate isn't kept yet isn't in it.
 func (d Dir) Clusters() (map[string]NewCluster, error) {
 	cas, err := filepath.Glob(filepath.Join(string(d), "*"+caSuffix))
@@ -161,7 +180,19 @@ func (d Dir) Clusters() (map[string]NewCluster, error) {
 		if err != nil {
 			return nil, err
 		}
-		out[id] = NewCluster{CA: string(ca), Admin: string(admin)}
+		cluster := NewCluster{CA: string(ca), Admin: string(admin)}
+		for suffix, into := range map[string]*string{
+			machineCASuffix: &cluster.MachineCA, nodeAdminSuffix: &cluster.NodeAdmin,
+		} {
+			content, err := os.ReadFile(filepath.Join(string(d), id+suffix)) //nolint:gosec // as above
+			switch {
+			case err == nil:
+				*into = string(content)
+			case !errors.Is(err, fs.ErrNotExist):
+				return nil, err
+			}
+		}
+		out[id] = cluster
 	}
 	return out, nil
 }

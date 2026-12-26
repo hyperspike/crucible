@@ -97,6 +97,10 @@ class CrucibleServer:
         """The CA and the admin's certificate of the cluster a machine made."""
         return [self.secrets / f"{machine}.{name}.crt" for name in ("ca", "admin")]
 
+    def node_admin(self, machine):
+        """The machine CA and the node admin's certificate, for crucible node."""
+        return [self.secrets / f"{machine}.{name}.crt" for name in ("machine-ca", "node-admin")]
+
     def serve(self, machine, config):
         """Gives a machine its config when it boots the installer."""
         (self.machines / f"{machine}.json").write_text(config)

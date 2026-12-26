@@ -46,6 +46,34 @@ pub const PKI: &str = "/etc/kubernetes/pki";
 /// What every control-plane node needs the same of. kubeadm makes the rest.
 pub(crate) const FILES: [&str; 8] =
     ["ca.crt", "ca.key", "sa.pub", "sa.key", "front-proxy-ca.crt", "front-proxy-ca.key", "etcd/ca.crt", "etcd/ca.key"];
+/// The machine CA, both or neither: a cluster made before there was one has
+/// none, and its nodes serve no API.
+pub(crate) const OPTIONAL_FILES: [&str; 2] = [crate::ca::MACHINE_CA_CERTIFICATE, crate::ca::MACHINE_CA_KEY];
+
+/// The cluster's keys, as this control-plane node has them.
+pub(crate) fn read_keys() -> Result<Keys> {
+    let mut keys = Keys::new();
+    for name in FILES {
+        keys.insert(name.into(), fs::read_to_string(Path::new(PKI).join(name)).map_err(|e| format!("{name}: {e}"))?);
+    }
+    let optional: Vec<_> = OPTIONAL_FILES.iter().filter(|name| Path::new(PKI).join(name).exists()).collect();
+    if optional.len() == OPTIONAL_FILES.len() {
+        for name in optional {
+            let content = fs::read_to_string(Path::new(PKI).join(name)).map_err(|e| format!("{name}: {e}"))?;
+            keys.insert(name.to_string(), content);
+        }
+    }
+    Ok(keys)
+}
+
+/// Whether these are the names of the cluster's keys: all of FILES, and all
+/// of OPTIONAL_FILES or none.
+pub(crate) fn complete(keys: &Keys) -> bool {
+    let optional = OPTIONAL_FILES.iter().filter(|name| keys.contains_key(**name)).count();
+    FILES.iter().all(|name| keys.contains_key(*name))
+        && (optional == 0 || optional == OPTIONAL_FILES.len())
+        && keys.len() == FILES.len() + optional
+}
 const MAGIC: &[u8] = b"crucible-control-plane 1\n";
 const CONNECT: Duration = Duration::from_secs(3);
 /// A node attests in the middle of it, and some TPMs are slow.
@@ -137,10 +165,7 @@ fn answer(stream: &mut TcpStream) -> Result<String> {
     let vouched: Vouched = receive(stream)?;
     crucible_attest::check_vouch(&server.key, &machine, &nonce, &vouched.vouch)?;
 
-    let mut keys = Keys::new();
-    for name in FILES {
-        keys.insert(name.into(), fs::read_to_string(Path::new(PKI).join(name)).map_err(|e| format!("{name}: {e}"))?);
-    }
+    let keys = read_keys()?;
     let mut wrapping = Secret(vec![0; 32]);
     File::open("/dev/urandom")?.read_exact(&mut wrapping.0)?;
     let encrypted = Tpm::open()?.encrypt_to(&ek, &ak, &wrapping)?;
@@ -206,11 +231,7 @@ fn ask(address: SocketAddr, server: &Secrets) -> Result<Keys> {
 /// this cluster has the key of the CA whose hash the site signed, and the keys
 /// come in one piece, so that vouches for the others.
 fn check(keys: &Keys, kubeadm: &str) -> Result<()> {
-    if !keys.keys().map(String::as_str).eq({
-        let mut names = FILES;
-        names.sort_unstable();
-        names
-    }) {
+    if !complete(keys) {
         return Err("those aren't the files a control-plane node needs".into());
     }
     let ca = Certificate::from_pem(&keys["ca.crt"])?;
@@ -309,6 +330,21 @@ mod tests {
         keys.insert("ca.crt".into(), ca.certificate);
         keys.insert("ca.key".into(), ca.key.to_string());
         (keys, format!("caCertHashes: [\"sha256:{}\"]", hex(&Sha256::digest(&public))))
+    }
+
+    #[test]
+    fn the_machine_ca_comes_whole_or_not_at_all() {
+        let (mut keys, _) = keys();
+        assert!(complete(&keys));
+        keys.insert(OPTIONAL_FILES[0].into(), String::new());
+        assert!(!complete(&keys), "a machine CA without its key");
+        keys.insert(OPTIONAL_FILES[1].into(), String::new());
+        assert!(complete(&keys));
+        keys.insert("something.key".into(), String::new());
+        assert!(!complete(&keys));
+        keys.remove("something.key");
+        keys.remove("sa.key");
+        assert!(!complete(&keys));
     }
 
     #[test]

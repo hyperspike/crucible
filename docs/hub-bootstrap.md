@@ -123,7 +123,10 @@ This:
    wait for the NodePools: their machines join after this;
 3. records the first machine as a `Machine` in `--namespace`
    (`crucible-system`), accepted;
-4. writes `hub.kubeconfig` and `hub.crucible.yaml`;
+4. writes `hub.kubeconfig` and `hub.crucible.yaml`, and `hub.node-ca.crt`
+   and `hub.node-admin.crt`: the machine CA and a certificate for the
+   admin's key from it, for [`crucible node`](self-managed.md#the-node-agents-api).
+   Keep those offline with the admin's key;
 5. hands the boot server over to the cluster. Every machine that boots is
    recorded as a `Machine` from then on, and each one you
    [accept](resources.md#machine) gets a join token of its own from the
