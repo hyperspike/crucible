@@ -26,6 +26,11 @@ const storageTestCluster = "site"
 // installCRD serves a kind with any schema, standing in for Multus's or
 // Rook's own CRD, and waits until the API server serves it.
 func installCRD(group, kind, plural string) {
+	installCRDAt(group, "v1", kind, plural, apiextensionsv1.NamespaceScoped)
+}
+
+// installCRDAt is installCRD for a version and a scope.
+func installCRDAt(group, version, kind, plural string, scope apiextensionsv1.ResourceScope) {
 	s := runtime.NewScheme()
 	Expect(apiextensionsv1.AddToScheme(s)).To(Succeed())
 	c, err := client.New(cfg, client.Options{Scheme: s})
@@ -34,10 +39,10 @@ func installCRD(group, kind, plural string) {
 	crd := &apiextensionsv1.CustomResourceDefinition{
 		Name: plural + "." + group,
 		Spec: apiextensionsv1.CustomResourceDefinitionSpec{
-			Group: group, Scope: apiextensionsv1.NamespaceScoped,
+			Group: group, Scope: scope,
 			Names: apiextensionsv1.CustomResourceDefinitionNames{Kind: kind, Plural: plural, ListKind: kind + "List"},
 			Versions: []apiextensionsv1.CustomResourceDefinitionVersion{{
-				Name: "v1", Served: true, Storage: true,
+				Name: version, Served: true, Storage: true,
 				Schema: &apiextensionsv1.CustomResourceValidation{OpenAPIV3Schema: &apiextensionsv1.JSONSchemaProps{
 					Type: "object", XPreserveUnknownFields: &preserve,
 				}},

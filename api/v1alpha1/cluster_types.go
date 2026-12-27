@@ -151,6 +151,27 @@ type SelfManagedCluster struct {
 	// Machines, so leave that field out of git.
 	// +optional
 	Rook *Rook `json:"rook,omitempty"`
+	// loadBalancer gives Services of type LoadBalancer addresses from the
+	// site, which the control-plane nodes announce to the site's router
+	// over BGP, as they do the API server's address.
+	// +optional
+	LoadBalancer *SelfManagedLoadBalancer `json:"loadBalancer,omitempty"`
+}
+
+// SelfManagedLoadBalancer is where Services of type LoadBalancer get their
+// addresses on a self-managed cluster.
+type SelfManagedLoadBalancer struct {
+	// addresses are the ranges, in CIDR notation, that Services' addresses
+	// come from. They must be routed to the site's router, and overlap
+	// neither the nodes' networks nor the API server's address, which has
+	// a pool of its own.
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:MaxLength=43
+	// +kubebuilder:validation:XValidation:rule="self.all(a, isCIDR(a) && cidr(a) == cidr(a).masked())",message="addresses must be network addresses in CIDR notation, such as 10.20.1.0/24"
+	// +listType=set
+	// +required
+	Addresses []string `json:"addresses"`
 }
 
 // StorageNetwork is the network Ceph replicates over.

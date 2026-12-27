@@ -214,6 +214,29 @@ A route that reaches the end of a filter chain is rejected. The router's
 firewall has to let the nodes reach TCP port 179, and people port 6443 of the
 address. RouterOS 6 sets BGP up differently.
 
+### Addresses for Services
+
+The same peering announces the addresses of `LoadBalancer` Services, such as
+the Gateway of Cilium's class that pivot serves the forge and Argo CD through,
+once the Cluster has a range for them:
+
+```yaml
+spec:
+  selfManaged:
+    loadBalancer:
+      addresses: ["10.20.1.0/24"]
+```
+
+Let the router take that range from the control-plane nodes as well, one
+address at a time:
+
+```
+/routing/filter/rule/add chain=k8s-in rule="if (dst in 10.20.1.0/24 && dst-len == 32) { accept }"
+```
+
+See [Resources](../docs/resources.md#load-balancer-addresses) for what the
+operator makes of it.
+
 ## /var
 
 `/var` is encrypted with a key that only this machine's TPM has, so a node

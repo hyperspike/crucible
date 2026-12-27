@@ -727,9 +727,13 @@ questions the install depends on.
   config, configured by the agent.
 - **The API server:** a proxy on every node, and an address over BGP for
   everyone else. See [More control-plane nodes](#more-control-plane-nodes).
-- **`LoadBalancer` Services:** Cilium's LB-IPAM assigns their addresses,
-  and its BGP control plane or L2 announcements advertise them, so there's
-  no MetalLB.
+- **`LoadBalancer` Services:** Cilium's LB-IPAM assigns their addresses
+  from the Cluster's `selfManaged.loadBalancer`, and the control-plane nodes
+  announce them over BGP with the API server's, so there's no MetalLB. See
+  [Resources](resources.md#load-balancer-addresses). L2 announcements, for
+  sites without a BGP router, aren't built.
+- **Gateways:** Cilium serves the Gateway API, as the `cilium`
+  GatewayClass; the seed installs the API's CRDs first.
 - **Airgapped sites:** a local registry mirror for CRI-O, and the boot
   server holding the images. RKE2's airgap bundle, in the borrowed ideas,
   becomes a requirement here: one versioned bundle of the kernel, root and

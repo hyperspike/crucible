@@ -67,6 +67,11 @@ const (
 	// rook its CephCluster, are applied; False, with the reason, when
 	// they can't be, such as before Rook's CRDs are installed.
 	ConditionStorageReady = "StorageReady"
+	// ConditionLoadBalancerReady is on a self-managed Cluster with a
+	// loadBalancer: True once the pool of its Services' addresses, and
+	// their announcement, are applied; False, with the reason, when they
+	// can't be, such as before Cilium's CRDs are installed.
+	ConditionLoadBalancerReady = "LoadBalancerReady"
 )
 
 // Labels and tags crucible puts on what it creates.
