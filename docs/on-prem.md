@@ -229,8 +229,8 @@ spec:
 
 ### Who owns what
 
-The seed installs the add-ons, in this order: Cilium, Multus and
-Whereabouts, CoreDNS, and the Rook operator. The cluster's operator, which
+The seed installs the add-ons, in this order: the Gateway API's CRDs,
+Cilium, Multus and Whereabouts, CoreDNS, and the Rook operator. The cluster's operator, which
 the seed installs next, then makes the `CephCluster` and a default
 StorageClass from `pkg/storage`. Rook has to come from the seed rather than
 from git, because on a hub, Gitea needs a volume before there is any git to

@@ -80,6 +80,8 @@ DISK, CEPH_DISK = 8 << 30, 6 << 30
 # For people, who know nothing of 127.0.0.1:7443. Only BGP leads there.
 DOMAIN = "site.test"
 ADDRESS, ADDRESS_NAME = "10.20.0.1", f"k8s.{DOMAIN}"
+# Where Services of type LoadBalancer get their addresses.
+SERVICES = "10.20.1.0/24"
 # Addresses for machines nobody knows yet, until they're installed.
 RANGE = (f"{NETWORK}.100", f"{NETWORK}.149")
 # The crucible Cluster whose tags the router's entries carry, and whose
@@ -355,7 +357,7 @@ def start_router(work):
             local {NETWORK}.1 as {ROUTER_ASN};
             neighbor range {NETWORK}.0/24 as {NODES_ASN};
             direct;
-            ipv4 {{ import where net = {ADDRESS}/32; export none; }};
+            ipv4 {{ import where net = {ADDRESS}/32 || net ~ [ {SERVICES}{{32,32}} ]; export none; }};
         }}
         """)
     return subprocess.Popen(["bird", "-f", "-c", str(work / "bird.conf"), "-s", str(work / "bird.ctl")])
@@ -813,6 +815,8 @@ def outages(program, cluster, checks, nodes, step):
     step("pods reach each other over Cilium and over macvlan")
     eventually("the storage network is isolated", checks.isolated, nodes)
     step("a pod in another namespace can't join the storage network")
+
+    gateway(program, cluster, checks, nodes, step)
 
     # All at once, so nothing on any node finds its CNI already there.
     for n in nodes:
@@ -1615,6 +1619,41 @@ def upgrades(program, cluster, checks, nodes, step):
 
 # What to do to the cluster once it's made. None needs another, and restores
 # leaves only one control-plane node.
+def gateway(program, cluster, checks, nodes, step):
+    """A Gateway of Cilium's class gets an address from the Cluster's
+    loadBalancer, which the control-plane nodes announce over BGP, and the
+    site reaches the pod behind it there."""
+    cluster.apply(json.dumps({
+        "apiVersion": "crucible.hyperspike.io/v1alpha1", "kind": "Cluster",
+        "metadata": {"name": CLUSTER_NAME, "namespace": "default"},
+        "spec": {"role": "Hub", "version": KUBERNETES[1:].rsplit(".", 1)[0],
+                 "selfManaged": {"loadBalancer": {"addresses": [SERVICES]}}}}))
+    operator = Operator(program, cluster, "Off")
+    try:
+        cluster.apply((Path(__file__).parent / "gateway.yaml").read_text())
+
+        def reached():
+            status = cluster.get("/apis/gateway.networking.k8s.io/v1/namespaces/gateway/gateways/site")["status"]
+            addresses = [a["value"] for a in status.get("addresses", [])]
+            assert len(addresses) == 1, f"the Gateway has addresses {addresses}: {status.get('conditions')}"
+            address = ipaddress.ip_address(addresses[0])
+            network = ipaddress.ip_network(SERVICES)
+            assert address in network and address not in (network.network_address, network.broadcast_address), \
+                f"the Gateway's address is {address}"
+            routes = set(re.findall(r"via ([\d.]+)", run("ip", "route", "show", str(address)).decode()))
+            assert routes and routes <= {NODES[n] for n in CONTROL_PLANES}, f"{address} leads to {routes}"
+            with urllib.request.urlopen(f"http://{address}/hostname", timeout=5) as r:
+                said = r.read().decode()
+            assert said.startswith("echo-"), f"the Gateway's pod said {said!r}"
+            return address
+
+        address = eventually("the site reaches the pod through the Gateway", reached, nodes)
+        step(f"a Gateway got {address} from the Cluster's loadBalancer, announced over BGP, and the site reaches it")
+    finally:
+        operator.stop()
+        cluster.kubectl("delete", "namespace", "gateway", "--wait=false")
+
+
 WHEN = "# crucible.hyperspike.io/when:"
 CEPH_VOLUMES = {"block": ("ceph-block", "ReadWriteOnce"), "shared": ("ceph-filesystem", "ReadWriteMany")}
 

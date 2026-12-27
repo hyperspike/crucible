@@ -47,7 +47,7 @@ create.
 | Kind | Cloud resources | Notable fields |
 | --- | --- | --- |
 | `Network` | VPC (AWS, GCP, DigitalOcean), VNet (Azure), and subnets | `cidr`, `zones` |
-| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS; on bare metal, the cluster the operator runs in | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `gcp.nodeAutoprovisioning` (GKE: node pools made by GKE for pods no NodePool fits, within `maxCPU` and `maxMemoryGB`; see [Google Cloud](gcp.md#node-auto-provisioning)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `azure.nodeAutoProvisioning` (AKS: Node Auto Provisioning, AKS's Karpenter, for workload nodes; see [Azure](azure.md#node-auto-provisioning)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)), `selfManaged.certificates.renewBefore` (self-managed: when kubeadm's certificates are renewed; see [below](#certificate-renewal)), `selfManaged.storageNetwork` and `selfManaged.rook` (self-managed: Ceph, with its replication on a network of its own; see [below](#storage)) |
+| `Cluster` | the managed control plane: EKS, GKE, AKS, DOKS; on bare metal, the cluster the operator runs in | `role` (`Hub` or `Workload`), `version` (minor, such as `1.37`), `networkRef`, `endpointAccess`, `hub` (workload only: the principal's address and agent mode), `aws.karpenter` (EKS: create Karpenter's node role, interruption queue and discovery tags, and have the seed install Karpenter; see [AWS](aws.md#karpenter)), `gcp.nodeAutoprovisioning` (GKE: node pools made by GKE for pods no NodePool fits, within `maxCPU` and `maxMemoryGB`; see [Google Cloud](gcp.md#node-auto-provisioning)), `azure.podCIDR` and `azure.serviceCIDR` (AKS; see [Azure](azure.md#what-crucible-creates)), `azure.nodeAutoProvisioning` (AKS: Node Auto Provisioning, AKS's Karpenter, for workload nodes; see [Azure](azure.md#node-auto-provisioning)), `selfManaged.backup` (self-managed: snapshots of etcd; see [below](#backups-of-etcd)), `selfManaged.certificates.renewBefore` (self-managed: when kubeadm's certificates are renewed; see [below](#certificate-renewal)), `selfManaged.storageNetwork` and `selfManaged.rook` (self-managed: Ceph, with its replication on a network of its own; see [below](#storage)), `selfManaged.loadBalancer` (self-managed: addresses for `LoadBalancer` Services, announced over BGP; see [below](#load-balancer-addresses)) |
 | `NodePool` | a managed node group for system nodes; on bare metal, the nodes labelled with it | `clusterRef`, `instanceType`, `minSize`, `maxSize`, `labels` |
 | `Identity` | a cloud identity bound to a ServiceAccount | `clusterRef`, `serviceAccount`, and `aws` (`policyARNs`, `inlinePolicy`, `builtinPolicies`: `Karpenter` or `CiliumENI`), `gcp` (`roles`, granted to the ServiceAccount's Workload Identity principal, or with `googleServiceAccount` to a Google service account the ServiceAccount impersonates; see [Google Cloud](gcp.md#identities)) or `azure` (`roleAssignments` for a managed identity federated with the ServiceAccount; see [Azure](azure.md#identities)). `status.principal` is the cloud identity, and `status.serviceAccountAnnotations` what the ServiceAccount must carry, which crucible adds (Azure, and GCP with `googleServiceAccount`). DigitalOcean reports it as unsupported. |
 
@@ -395,6 +395,32 @@ The `StorageReady` condition says how it went:
 | `ApplyError` | Something else failed; the message says what. |
 
 `--storage=false` turns it off.
+
+### Load balancer addresses
+
+With `spec.selfManaged.loadBalancer`, Services of type `LoadBalancer` get
+addresses from the site, such as the Gateway of Cilium's class that pivot
+serves the forge and Argo CD through:
+
+```yaml
+spec:
+  selfManaged:
+    loadBalancer:
+      addresses: ["10.20.1.0/24"]   # routed to the site's router
+```
+
+The operator applies a `CiliumLoadBalancerIPPool` called `services`, for
+every Service but the API server's, which has a pool of its own, and a
+`CiliumBGPAdvertisement` that the control-plane nodes' peering with the
+site's router sends ([`api-address.yaml`](../config/addons/baremetal/api-address.yaml)
+sets that peering up). The router has to take the range from them; see
+[the node image's README](../node/README.md#addresses-for-services).
+Changing `addresses` changes the pool. Taking `loadBalancer` out leaves it,
+so Services keep the addresses people and DNS know them by.
+
+The `LoadBalancerReady` condition says how it went: `Applied`,
+`WaitingForCilium` until Cilium's CRDs are served, or `ApplyError`.
+`--load-balancer=false` turns it off.
 
 ## Seed
 

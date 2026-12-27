@@ -75,6 +75,15 @@ rules:
   - get
   - patch
 - apiGroups:
+  - cilium.io
+  resources:
+  - ciliumbgpadvertisements
+  - ciliumloadbalancerippools
+  verbs:
+  - create
+  - get
+  - patch
+- apiGroups:
   - crucible.hyperspike.io
   resources:
   - clusters

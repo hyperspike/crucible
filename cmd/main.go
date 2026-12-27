@@ -106,6 +106,9 @@ func main() {
 	storage := flag.Bool("storage", true,
 		"Apply the storage network of self-managed Clusters with spec.selfManaged.storageNetwork, "+
 			"and with spec.selfManaged.rook their CephCluster.")
+	loadBalancer := flag.Bool("load-balancer", true,
+		"Give Services of type LoadBalancer addresses from spec.selfManaged.loadBalancer of self-managed Clusters, "+
+			"announced over BGP.")
 	networkDevices := flag.Bool("network-devices", true,
 		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
 			"as its NetworkDevices say.")
@@ -231,6 +234,7 @@ func main() {
 		Certificates:   *certificateRenewal,
 		Upgrades:       *nodeUpgrades,
 		Storage:        *storage,
+		LoadBalancer:   *loadBalancer,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

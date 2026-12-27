@@ -17,9 +17,16 @@ bpf:
 # The agent names interfaces by role, so this is the same on every node. It
 # keeps Cilium's BPF programs off the storage NIC.
 devices: node0
-# For api-address.yaml. It does nothing without it.
+# For api-address.yaml, and the Services' addresses of
+# spec.selfManaged.loadBalancer. It does nothing without them.
 bgpControlPlane:
   enabled: true
+# Gateways of the cilium class, such as pivot's. Their CRDs come first, in
+# 05-gateway-api.yaml: Cilium looks for them only as it starts.
+gatewayAPI:
+  enabled: true
+  gatewayClass:
+    create: "true"
 cni:
   # Only Multus reads this directory. CRI-O reads /etc/cni/net.d, so no pod
   # starts before Multus is there to give it all of its interfaces.

@@ -336,6 +336,32 @@ spec:
                           CertificatesValid condition turns False at half of it.
                         type: string
                     type: object
+                  loadBalancer:
+                    description: |-
+                      loadBalancer gives Services of type LoadBalancer addresses from the
+                      site, which the control-plane nodes announce to the site's router
+                      over BGP, as they do the API server's address.
+                    properties:
+                      addresses:
+                        description: |-
+                          addresses are the ranges, in CIDR notation, that Services' addresses
+                          come from. They must be routed to the site's router, and overlap
+                          neither the nodes' networks nor the API server's address, which has
+                          a pool of its own.
+                        items:
+                          maxLength: 43
+                          type: string
+                        maxItems: 16
+                        minItems: 1
+                        type: array
+                        x-kubernetes-list-type: set
+                        x-kubernetes-validations:
+                        - message: addresses must be network addresses in CIDR notation,
+                            such as 10.20.1.0/24
+                          rule: self.all(a, isCIDR(a) && cidr(a) == cidr(a).masked())
+                    required:
+                    - addresses
+                    type: object
                   release:
                     description: |-
                       release is the node image every node is to run. Changing it rolls the

@@ -153,6 +153,9 @@ type Options struct {
 	// Storage applies the storage network, and with rook the CephCluster,
 	// of self-managed Clusters that have a storageNetwork.
 	Storage bool
+	// LoadBalancer gives Services of self-managed Clusters with a
+	// loadBalancer their addresses.
+	LoadBalancer bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -214,6 +217,11 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	}
 	if opts.Storage {
 		if err := (&StorageReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+			return err
+		}
+	}
+	if opts.LoadBalancer {
+		if err := (&LoadBalancerReconciler{Client: c}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}

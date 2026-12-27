@@ -38,6 +38,8 @@ WHEREABOUTS_VERSION=v0.9.4
 # carries.
 ROOK_VERSION=1.21.4
 CEPH_CSI_OPERATOR_VERSION=1.1.0
+# The standard channel, as pivot's own test cluster has with this Cilium.
+GATEWAY_API_VERSION=v1.6.3
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 case "$KUSTOMIZE" in /*) ;; *) KUSTOMIZE="$KUSTOMIZE" ;; esac
@@ -71,7 +73,7 @@ coredns() { # <values directory>
 		--namespace kube-system -f "$1/coredns.values.yaml"
 }
 
-# baremetal <out>: Cilium, Multus, Whereabouts, CoreDNS and Rook for self-managed
+# baremetal <out>: the Gateway API's CRDs, Cilium, Multus, Whereabouts, CoreDNS and Rook for self-managed
 # nodes.
 baremetal() {
 	local out=$1 values="$root/config/addons/baremetal" upstream=https://raw.githubusercontent.com/k8snetworkplumbingwg
@@ -79,6 +81,10 @@ baremetal() {
 	cp -r "$values/multus" "$values/whereabouts" "$work"
 	sed -i.bak "s/\${MULTUS_VERSION}/$MULTUS_VERSION/" "$work/multus/kustomization.yaml"
 	sed -i.bak "s/\${WHEREABOUTS_VERSION}/$WHEREABOUTS_VERSION/" "$work/whereabouts/kustomization.yaml"
+
+	echo "baremetal: Gateway API $GATEWAY_API_VERSION"
+	curl -sSfL --retry 5 --retry-all-errors -o "$out/05-gateway-api.yaml" \
+		"https://github.com/kubernetes-sigs/gateway-api/releases/download/$GATEWAY_API_VERSION/standard-install.yaml"
 
 	echo "baremetal: Cilium $CILIUM_VERSION"
 	cilium "$values" >"$out/10-cilium.yaml"

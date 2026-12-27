@@ -73,9 +73,13 @@ spec:
   families:
     - afi: ipv4
       safi: unicast
+      # The API server's address, and with spec.selfManaged.loadBalancer
+      # the Services', which the operator's advertisement announces.
       advertisements:
-        matchLabels:
-          crucible.hyperspike.io/announce: api-address
+        matchExpressions:
+          - key: crucible.hyperspike.io/announce
+            operator: In
+            values: [api-address, services]
 ---
 apiVersion: cilium.io/v2
 kind: CiliumBGPClusterConfig
