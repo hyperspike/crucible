@@ -115,7 +115,9 @@ func LoadBalancerObjects(lb *v1alpha1.SelfManagedLoadBalancer) []*unstructured.U
 	pool := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cilium.io/v2", "kind": "CiliumLoadBalancerIPPool",
 		"metadata": map[string]any{"name": LoadBalancerName},
-		"spec":     map[string]any{"blocks": blocks, "serviceSelector": notAPI},
+		// Not a range's network or broadcast address, which Cilium gives
+		// out otherwise, and some clients and routers treat apart.
+		"spec": map[string]any{"blocks": blocks, "serviceSelector": notAPI, "allowFirstLastIPs": "No"},
 	}}
 	advertisement := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": "cilium.io/v2", "kind": "CiliumBGPAdvertisement",

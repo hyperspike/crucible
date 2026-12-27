@@ -94,6 +94,8 @@ var _ = Describe("load balancer", Ordered, func() {
 		Expect(blocks).To(Equal([]any{block(first), block("10.20.2.0/24")}))
 		selector, _, _ := unstructured.NestedSlice(pool.Object, "spec", "serviceSelector", "matchExpressions")
 		Expect(selector).To(Equal(notAPI))
+		firstLast, _, _ := unstructured.NestedString(pool.Object, "spec", "allowFirstLastIPs")
+		Expect(firstLast).To(Equal("No"), "a range's network address went to a Service")
 
 		ad := cilium("CiliumBGPAdvertisement")
 		// What the site's BGP peering in api-address.yaml selects.

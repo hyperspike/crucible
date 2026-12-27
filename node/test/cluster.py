@@ -1637,7 +1637,9 @@ def gateway(program, cluster, checks, nodes, step):
             addresses = [a["value"] for a in status.get("addresses", [])]
             assert len(addresses) == 1, f"the Gateway has addresses {addresses}: {status.get('conditions')}"
             address = ipaddress.ip_address(addresses[0])
-            assert address in ipaddress.ip_network(SERVICES), f"the Gateway's address is {address}"
+            network = ipaddress.ip_network(SERVICES)
+            assert address in network and address not in (network.network_address, network.broadcast_address), \
+                f"the Gateway's address is {address}"
             routes = set(re.findall(r"via ([\d.]+)", run("ip", "route", "show", str(address)).decode()))
             assert routes and routes <= {NODES[n] for n in CONTROL_PLANES}, f"{address} leads to {routes}"
             with urllib.request.urlopen(f"http://{address}/hostname", timeout=5) as r:
