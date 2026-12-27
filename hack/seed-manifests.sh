@@ -84,15 +84,15 @@ baremetal() {
 	cilium "$values" >"$out/10-cilium.yaml"
 
 	echo "baremetal: Multus $MULTUS_VERSION"
-	curl -sSfL -o "$work/multus/upstream.yaml" \
+	curl -sSfL --retry 5 --retry-all-errors -o "$work/multus/upstream.yaml" \
 		"$upstream/multus-cni/$MULTUS_VERSION/deployments/multus-daemonset-thick.yml"
 	"$KUSTOMIZE" build "$work/multus" >"$out/20-multus.yaml"
 
 	echo "baremetal: Whereabouts $WHEREABOUTS_VERSION"
 	local crds="$upstream/whereabouts/$WHEREABOUTS_VERSION/doc/crds" kind
-	curl -sSfL -o "$work/whereabouts/upstream.yaml" "$crds/daemonset-install.yaml"
+	curl -sSfL --retry 5 --retry-all-errors -o "$work/whereabouts/upstream.yaml" "$crds/daemonset-install.yaml"
 	for kind in ippools overlappingrangeipreservations nodeslicepools; do
-		curl -sSfL -o "$work/whereabouts/$kind.yaml" "$crds/whereabouts.cni.cncf.io_$kind.yaml"
+		curl -sSfL --retry 5 --retry-all-errors -o "$work/whereabouts/$kind.yaml" "$crds/whereabouts.cni.cncf.io_$kind.yaml"
 	done
 	"$KUSTOMIZE" build "$work/whereabouts" >"$out/30-whereabouts.yaml"
 
