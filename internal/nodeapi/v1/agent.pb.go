@@ -32,6 +32,62 @@ const (
 	_ = protoimpl.EnforceVersion(protoimpl.MaxVersion - 20)
 )
 
+type FileType int32
+
+const (
+	FileType_FILE_TYPE_UNSPECIFIED FileType = 0
+	FileType_FILE_TYPE_FILE        FileType = 1
+	FileType_FILE_TYPE_DIRECTORY   FileType = 2
+	FileType_FILE_TYPE_SYMLINK     FileType = 3
+	// A device, FIFO or socket.
+	FileType_FILE_TYPE_OTHER FileType = 4
+)
+
+// Enum value maps for FileType.
+var (
+	FileType_name = map[int32]string{
+		0: "FILE_TYPE_UNSPECIFIED",
+		1: "FILE_TYPE_FILE",
+		2: "FILE_TYPE_DIRECTORY",
+		3: "FILE_TYPE_SYMLINK",
+		4: "FILE_TYPE_OTHER",
+	}
+	FileType_value = map[string]int32{
+		"FILE_TYPE_UNSPECIFIED": 0,
+		"FILE_TYPE_FILE":        1,
+		"FILE_TYPE_DIRECTORY":   2,
+		"FILE_TYPE_SYMLINK":     3,
+		"FILE_TYPE_OTHER":       4,
+	}
+)
+
+func (x FileType) Enum() *FileType {
+	p := new(FileType)
+	*p = x
+	return p
+}
+
+func (x FileType) String() string {
+	return protoimpl.X.EnumStringOf(x.Descriptor(), protoreflect.EnumNumber(x))
+}
+
+func (FileType) Descriptor() protoreflect.EnumDescriptor {
+	return file_crucible_node_v1_agent_proto_enumTypes[0].Descriptor()
+}
+
+func (FileType) Type() protoreflect.EnumType {
+	return &file_crucible_node_v1_agent_proto_enumTypes[0]
+}
+
+func (x FileType) Number() protoreflect.EnumNumber {
+	return protoreflect.EnumNumber(x)
+}
+
+// Deprecated: Use FileType.Descriptor instead.
+func (FileType) EnumDescriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{0}
+}
+
 type StatusRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	unknownFields protoimpl.UnknownFields
@@ -1112,6 +1168,580 @@ func (*RevocationsRequest) Descriptor() ([]byte, []int) {
 	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{19}
 }
 
+type ReadFileRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Absolute, without "." or "..".
+	Path string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	// Where to start, in bytes.
+	Offset uint64 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	// How much to send at most, up to 64 MiB; 0 for up to 64 MiB. A file
+	// that has more than 64 MiB from offset, with no limit, ends in an error
+	// OutOfRange after 64 MiB: the rest needs another offset.
+	Limit         uint64 `protobuf:"varint,3,opt,name=limit,proto3" json:"limit,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReadFileRequest) Reset() {
+	*x = ReadFileRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[20]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReadFileRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReadFileRequest) ProtoMessage() {}
+
+func (x *ReadFileRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[20]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReadFileRequest.ProtoReflect.Descriptor instead.
+func (*ReadFileRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{20}
+}
+
+func (x *ReadFileRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+func (x *ReadFileRequest) GetOffset() uint64 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+func (x *ReadFileRequest) GetLimit() uint64 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+type FileChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FileChunk) Reset() {
+	*x = FileChunk{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[21]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FileChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FileChunk) ProtoMessage() {}
+
+func (x *FileChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[21]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FileChunk.ProtoReflect.Descriptor instead.
+func (*FileChunk) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{21}
+}
+
+func (x *FileChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+type ListDirectoryRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Absolute, without "." or "..".
+	Path          string `protobuf:"bytes,1,opt,name=path,proto3" json:"path,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDirectoryRequest) Reset() {
+	*x = ListDirectoryRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[22]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDirectoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDirectoryRequest) ProtoMessage() {}
+
+func (x *ListDirectoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[22]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDirectoryRequest.ProtoReflect.Descriptor instead.
+func (*ListDirectoryRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{22}
+}
+
+func (x *ListDirectoryRequest) GetPath() string {
+	if x != nil {
+		return x.Path
+	}
+	return ""
+}
+
+type ListDirectoryResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Sorted by name, at most 10000.
+	Entries []*DirectoryEntry `protobuf:"bytes,1,rep,name=entries,proto3" json:"entries,omitempty"`
+	// There were more than 10000.
+	Truncated     bool `protobuf:"varint,2,opt,name=truncated,proto3" json:"truncated,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListDirectoryResponse) Reset() {
+	*x = ListDirectoryResponse{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[23]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListDirectoryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListDirectoryResponse) ProtoMessage() {}
+
+func (x *ListDirectoryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[23]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListDirectoryResponse.ProtoReflect.Descriptor instead.
+func (*ListDirectoryResponse) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{23}
+}
+
+func (x *ListDirectoryResponse) GetEntries() []*DirectoryEntry {
+	if x != nil {
+		return x.Entries
+	}
+	return nil
+}
+
+func (x *ListDirectoryResponse) GetTruncated() bool {
+	if x != nil {
+		return x.Truncated
+	}
+	return false
+}
+
+type DirectoryEntry struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Bytes that aren't UTF-8 are replaced with U+FFFD.
+	Name string   `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"`
+	Type FileType `protobuf:"varint,2,opt,name=type,proto3,enum=crucible.node.v1.FileType" json:"type,omitempty"`
+	Size uint64   `protobuf:"varint,3,opt,name=size,proto3" json:"size,omitempty"`
+	// The permission bits, setuid, setgid and sticky: st_mode & 07777.
+	Mode uint32 `protobuf:"varint,4,opt,name=mode,proto3" json:"mode,omitempty"`
+	// The last modification, in seconds since the epoch.
+	ModifiedSeconds int64 `protobuf:"varint,5,opt,name=modified_seconds,json=modifiedSeconds,proto3" json:"modified_seconds,omitempty"`
+	// Where a symbolic link points.
+	Target        string `protobuf:"bytes,6,opt,name=target,proto3" json:"target,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *DirectoryEntry) Reset() {
+	*x = DirectoryEntry{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[24]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *DirectoryEntry) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*DirectoryEntry) ProtoMessage() {}
+
+func (x *DirectoryEntry) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[24]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use DirectoryEntry.ProtoReflect.Descriptor instead.
+func (*DirectoryEntry) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{24}
+}
+
+func (x *DirectoryEntry) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *DirectoryEntry) GetType() FileType {
+	if x != nil {
+		return x.Type
+	}
+	return FileType_FILE_TYPE_UNSPECIFIED
+}
+
+func (x *DirectoryEntry) GetSize() uint64 {
+	if x != nil {
+		return x.Size
+	}
+	return 0
+}
+
+func (x *DirectoryEntry) GetMode() uint32 {
+	if x != nil {
+		return x.Mode
+	}
+	return 0
+}
+
+func (x *DirectoryEntry) GetModifiedSeconds() int64 {
+	if x != nil {
+		return x.ModifiedSeconds
+	}
+	return 0
+}
+
+func (x *DirectoryEntry) GetTarget() string {
+	if x != nil {
+		return x.Target
+	}
+	return ""
+}
+
+type SupportBundleRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SupportBundleRequest) Reset() {
+	*x = SupportBundleRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[25]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SupportBundleRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SupportBundleRequest) ProtoMessage() {}
+
+func (x *SupportBundleRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[25]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SupportBundleRequest.ProtoReflect.Descriptor instead.
+func (*SupportBundleRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{25}
+}
+
+type SupportBundleChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *SupportBundleChunk) Reset() {
+	*x = SupportBundleChunk{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[26]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *SupportBundleChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*SupportBundleChunk) ProtoMessage() {}
+
+func (x *SupportBundleChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[26]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use SupportBundleChunk.ProtoReflect.Descriptor instead.
+func (*SupportBundleChunk) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{26}
+}
+
+func (x *SupportBundleChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
+type PacketCaptureRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// As ip link names it.
+	Interface string `protobuf:"bytes,1,opt,name=interface,proto3" json:"interface,omitempty"`
+	// Required: 1 to 600.
+	DurationSeconds uint32 `protobuf:"varint,2,opt,name=duration_seconds,json=durationSeconds,proto3" json:"duration_seconds,omitempty"`
+	// 0 for 10000; at most 100000.
+	MaxPackets uint32 `protobuf:"varint,3,opt,name=max_packets,json=maxPackets,proto3" json:"max_packets,omitempty"`
+	// How much of each packet to keep: 0 for all of it, 65535; at most 65535.
+	Snaplen uint32 `protobuf:"varint,4,opt,name=snaplen,proto3" json:"snaplen,omitempty"`
+	// A classic BPF program, as tcpdump -ddd prints it, attached to the socket.
+	// Without one, the agent leaves out TCP port 7445, its own API's traffic,
+	// or a capture through the API would capture itself. With one, that's up
+	// to the program.
+	Bpf           []*BpfInstruction `protobuf:"bytes,5,rep,name=bpf,proto3" json:"bpf,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PacketCaptureRequest) Reset() {
+	*x = PacketCaptureRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[27]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PacketCaptureRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PacketCaptureRequest) ProtoMessage() {}
+
+func (x *PacketCaptureRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[27]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PacketCaptureRequest.ProtoReflect.Descriptor instead.
+func (*PacketCaptureRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{27}
+}
+
+func (x *PacketCaptureRequest) GetInterface() string {
+	if x != nil {
+		return x.Interface
+	}
+	return ""
+}
+
+func (x *PacketCaptureRequest) GetDurationSeconds() uint32 {
+	if x != nil {
+		return x.DurationSeconds
+	}
+	return 0
+}
+
+func (x *PacketCaptureRequest) GetMaxPackets() uint32 {
+	if x != nil {
+		return x.MaxPackets
+	}
+	return 0
+}
+
+func (x *PacketCaptureRequest) GetSnaplen() uint32 {
+	if x != nil {
+		return x.Snaplen
+	}
+	return 0
+}
+
+func (x *PacketCaptureRequest) GetBpf() []*BpfInstruction {
+	if x != nil {
+		return x.Bpf
+	}
+	return nil
+}
+
+type BpfInstruction struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// 16 bits.
+	Code uint32 `protobuf:"varint,1,opt,name=code,proto3" json:"code,omitempty"`
+	// 8 bits each.
+	Jt            uint32 `protobuf:"varint,2,opt,name=jt,proto3" json:"jt,omitempty"`
+	Jf            uint32 `protobuf:"varint,3,opt,name=jf,proto3" json:"jf,omitempty"`
+	K             uint32 `protobuf:"varint,4,opt,name=k,proto3" json:"k,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *BpfInstruction) Reset() {
+	*x = BpfInstruction{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[28]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *BpfInstruction) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*BpfInstruction) ProtoMessage() {}
+
+func (x *BpfInstruction) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[28]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use BpfInstruction.ProtoReflect.Descriptor instead.
+func (*BpfInstruction) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{28}
+}
+
+func (x *BpfInstruction) GetCode() uint32 {
+	if x != nil {
+		return x.Code
+	}
+	return 0
+}
+
+func (x *BpfInstruction) GetJt() uint32 {
+	if x != nil {
+		return x.Jt
+	}
+	return 0
+}
+
+func (x *BpfInstruction) GetJf() uint32 {
+	if x != nil {
+		return x.Jf
+	}
+	return 0
+}
+
+func (x *BpfInstruction) GetK() uint32 {
+	if x != nil {
+		return x.K
+	}
+	return 0
+}
+
+type PacketCaptureChunk struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Data          []byte                 `protobuf:"bytes,1,opt,name=data,proto3" json:"data,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PacketCaptureChunk) Reset() {
+	*x = PacketCaptureChunk{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[29]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PacketCaptureChunk) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PacketCaptureChunk) ProtoMessage() {}
+
+func (x *PacketCaptureChunk) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[29]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PacketCaptureChunk.ProtoReflect.Descriptor instead.
+func (*PacketCaptureChunk) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{29}
+}
+
+func (x *PacketCaptureChunk) GetData() []byte {
+	if x != nil {
+		return x.Data
+	}
+	return nil
+}
+
 var File_crucible_node_v1_agent_proto protoreflect.FileDescriptor
 
 const file_crucible_node_v1_agent_proto_rawDesc = "" +
@@ -1180,7 +1810,48 @@ const file_crucible_node_v1_agent_proto_rawDesc = "" +
 	"\x16PutRevocationsResponse\x12\x18\n" +
 	"\achanged\x18\x01 \x01(\bR\achanged\x12\x16\n" +
 	"\x06number\x18\x02 \x01(\x04R\x06number\"\x14\n" +
-	"\x12RevocationsRequest2\xac\x06\n" +
+	"\x12RevocationsRequest\"S\n" +
+	"\x0fReadFileRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\x12\x16\n" +
+	"\x06offset\x18\x02 \x01(\x04R\x06offset\x12\x14\n" +
+	"\x05limit\x18\x03 \x01(\x04R\x05limit\"\x1f\n" +
+	"\tFileChunk\x12\x12\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"*\n" +
+	"\x14ListDirectoryRequest\x12\x12\n" +
+	"\x04path\x18\x01 \x01(\tR\x04path\"q\n" +
+	"\x15ListDirectoryResponse\x12:\n" +
+	"\aentries\x18\x01 \x03(\v2 .crucible.node.v1.DirectoryEntryR\aentries\x12\x1c\n" +
+	"\ttruncated\x18\x02 \x01(\bR\ttruncated\"\xbf\x01\n" +
+	"\x0eDirectoryEntry\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12.\n" +
+	"\x04type\x18\x02 \x01(\x0e2\x1a.crucible.node.v1.FileTypeR\x04type\x12\x12\n" +
+	"\x04size\x18\x03 \x01(\x04R\x04size\x12\x12\n" +
+	"\x04mode\x18\x04 \x01(\rR\x04mode\x12)\n" +
+	"\x10modified_seconds\x18\x05 \x01(\x03R\x0fmodifiedSeconds\x12\x16\n" +
+	"\x06target\x18\x06 \x01(\tR\x06target\"\x16\n" +
+	"\x14SupportBundleRequest\"(\n" +
+	"\x12SupportBundleChunk\x12\x12\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"\xce\x01\n" +
+	"\x14PacketCaptureRequest\x12\x1c\n" +
+	"\tinterface\x18\x01 \x01(\tR\tinterface\x12)\n" +
+	"\x10duration_seconds\x18\x02 \x01(\rR\x0fdurationSeconds\x12\x1f\n" +
+	"\vmax_packets\x18\x03 \x01(\rR\n" +
+	"maxPackets\x12\x18\n" +
+	"\asnaplen\x18\x04 \x01(\rR\asnaplen\x122\n" +
+	"\x03bpf\x18\x05 \x03(\v2 .crucible.node.v1.BpfInstructionR\x03bpf\"R\n" +
+	"\x0eBpfInstruction\x12\x12\n" +
+	"\x04code\x18\x01 \x01(\rR\x04code\x12\x0e\n" +
+	"\x02jt\x18\x02 \x01(\rR\x02jt\x12\x0e\n" +
+	"\x02jf\x18\x03 \x01(\rR\x02jf\x12\f\n" +
+	"\x01k\x18\x04 \x01(\rR\x01k\"(\n" +
+	"\x12PacketCaptureChunk\x12\x12\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data*~\n" +
+	"\bFileType\x12\x19\n" +
+	"\x15FILE_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
+	"\x0eFILE_TYPE_FILE\x10\x01\x12\x17\n" +
+	"\x13FILE_TYPE_DIRECTORY\x10\x02\x12\x15\n" +
+	"\x11FILE_TYPE_SYMLINK\x10\x03\x12\x13\n" +
+	"\x0fFILE_TYPE_OTHER\x10\x042\x9e\t\n" +
 	"\x05Agent\x12K\n" +
 	"\x06Status\x12\x1f.crucible.node.v1.StatusRequest\x1a .crucible.node.v1.StatusResponse\x12C\n" +
 	"\x04Logs\x12\x1d.crucible.node.v1.LogsRequest\x1a\x1a.crucible.node.v1.LogChunk0\x01\x12K\n" +
@@ -1190,7 +1861,11 @@ const file_crucible_node_v1_agent_proto_rawDesc = "" +
 	"\x10IssueCertificate\x12).crucible.node.v1.IssueCertificateRequest\x1a*.crucible.node.v1.IssueCertificateResponse\x12c\n" +
 	"\x12RevokeCertificates\x12+.crucible.node.v1.RevokeCertificatesRequest\x1a .crucible.node.v1.RevocationList\x12c\n" +
 	"\x0ePutRevocations\x12'.crucible.node.v1.PutRevocationsRequest\x1a(.crucible.node.v1.PutRevocationsResponse\x12U\n" +
-	"\vRevocations\x12$.crucible.node.v1.RevocationsRequest\x1a .crucible.node.v1.RevocationListB4Z2hyperspike.io/crucible/internal/nodeapi/v1;nodeapib\x06proto3"
+	"\vRevocations\x12$.crucible.node.v1.RevocationsRequest\x1a .crucible.node.v1.RevocationList\x12L\n" +
+	"\bReadFile\x12!.crucible.node.v1.ReadFileRequest\x1a\x1b.crucible.node.v1.FileChunk0\x01\x12`\n" +
+	"\rListDirectory\x12&.crucible.node.v1.ListDirectoryRequest\x1a'.crucible.node.v1.ListDirectoryResponse\x12_\n" +
+	"\rSupportBundle\x12&.crucible.node.v1.SupportBundleRequest\x1a$.crucible.node.v1.SupportBundleChunk0\x01\x12_\n" +
+	"\rPacketCapture\x12&.crucible.node.v1.PacketCaptureRequest\x1a$.crucible.node.v1.PacketCaptureChunk0\x01B4Z2hyperspike.io/crucible/internal/nodeapi/v1;nodeapib\x06proto3"
 
 var (
 	file_crucible_node_v1_agent_proto_rawDescOnce sync.Once
@@ -1204,56 +1879,79 @@ func file_crucible_node_v1_agent_proto_rawDescGZIP() []byte {
 	return file_crucible_node_v1_agent_proto_rawDescData
 }
 
-var file_crucible_node_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
+var file_crucible_node_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
+var file_crucible_node_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
 var file_crucible_node_v1_agent_proto_goTypes = []any{
-	(*StatusRequest)(nil),             // 0: crucible.node.v1.StatusRequest
-	(*StatusResponse)(nil),            // 1: crucible.node.v1.StatusResponse
-	(*Release)(nil),                   // 2: crucible.node.v1.Release
-	(*Service)(nil),                   // 3: crucible.node.v1.Service
-	(*LogsRequest)(nil),               // 4: crucible.node.v1.LogsRequest
-	(*LogChunk)(nil),                  // 5: crucible.node.v1.LogChunk
-	(*RebootRequest)(nil),             // 6: crucible.node.v1.RebootRequest
-	(*RebootResponse)(nil),            // 7: crucible.node.v1.RebootResponse
-	(*EtcdMembersRequest)(nil),        // 8: crucible.node.v1.EtcdMembersRequest
-	(*EtcdMembersResponse)(nil),       // 9: crucible.node.v1.EtcdMembersResponse
-	(*EtcdMember)(nil),                // 10: crucible.node.v1.EtcdMember
-	(*EtcdSnapshotRequest)(nil),       // 11: crucible.node.v1.EtcdSnapshotRequest
-	(*EtcdSnapshotChunk)(nil),         // 12: crucible.node.v1.EtcdSnapshotChunk
-	(*IssueCertificateRequest)(nil),   // 13: crucible.node.v1.IssueCertificateRequest
-	(*IssueCertificateResponse)(nil),  // 14: crucible.node.v1.IssueCertificateResponse
-	(*RevokeCertificatesRequest)(nil), // 15: crucible.node.v1.RevokeCertificatesRequest
-	(*RevocationList)(nil),            // 16: crucible.node.v1.RevocationList
-	(*PutRevocationsRequest)(nil),     // 17: crucible.node.v1.PutRevocationsRequest
-	(*PutRevocationsResponse)(nil),    // 18: crucible.node.v1.PutRevocationsResponse
-	(*RevocationsRequest)(nil),        // 19: crucible.node.v1.RevocationsRequest
+	(FileType)(0),                     // 0: crucible.node.v1.FileType
+	(*StatusRequest)(nil),             // 1: crucible.node.v1.StatusRequest
+	(*StatusResponse)(nil),            // 2: crucible.node.v1.StatusResponse
+	(*Release)(nil),                   // 3: crucible.node.v1.Release
+	(*Service)(nil),                   // 4: crucible.node.v1.Service
+	(*LogsRequest)(nil),               // 5: crucible.node.v1.LogsRequest
+	(*LogChunk)(nil),                  // 6: crucible.node.v1.LogChunk
+	(*RebootRequest)(nil),             // 7: crucible.node.v1.RebootRequest
+	(*RebootResponse)(nil),            // 8: crucible.node.v1.RebootResponse
+	(*EtcdMembersRequest)(nil),        // 9: crucible.node.v1.EtcdMembersRequest
+	(*EtcdMembersResponse)(nil),       // 10: crucible.node.v1.EtcdMembersResponse
+	(*EtcdMember)(nil),                // 11: crucible.node.v1.EtcdMember
+	(*EtcdSnapshotRequest)(nil),       // 12: crucible.node.v1.EtcdSnapshotRequest
+	(*EtcdSnapshotChunk)(nil),         // 13: crucible.node.v1.EtcdSnapshotChunk
+	(*IssueCertificateRequest)(nil),   // 14: crucible.node.v1.IssueCertificateRequest
+	(*IssueCertificateResponse)(nil),  // 15: crucible.node.v1.IssueCertificateResponse
+	(*RevokeCertificatesRequest)(nil), // 16: crucible.node.v1.RevokeCertificatesRequest
+	(*RevocationList)(nil),            // 17: crucible.node.v1.RevocationList
+	(*PutRevocationsRequest)(nil),     // 18: crucible.node.v1.PutRevocationsRequest
+	(*PutRevocationsResponse)(nil),    // 19: crucible.node.v1.PutRevocationsResponse
+	(*RevocationsRequest)(nil),        // 20: crucible.node.v1.RevocationsRequest
+	(*ReadFileRequest)(nil),           // 21: crucible.node.v1.ReadFileRequest
+	(*FileChunk)(nil),                 // 22: crucible.node.v1.FileChunk
+	(*ListDirectoryRequest)(nil),      // 23: crucible.node.v1.ListDirectoryRequest
+	(*ListDirectoryResponse)(nil),     // 24: crucible.node.v1.ListDirectoryResponse
+	(*DirectoryEntry)(nil),            // 25: crucible.node.v1.DirectoryEntry
+	(*SupportBundleRequest)(nil),      // 26: crucible.node.v1.SupportBundleRequest
+	(*SupportBundleChunk)(nil),        // 27: crucible.node.v1.SupportBundleChunk
+	(*PacketCaptureRequest)(nil),      // 28: crucible.node.v1.PacketCaptureRequest
+	(*BpfInstruction)(nil),            // 29: crucible.node.v1.BpfInstruction
+	(*PacketCaptureChunk)(nil),        // 30: crucible.node.v1.PacketCaptureChunk
 }
 var file_crucible_node_v1_agent_proto_depIdxs = []int32{
-	2,  // 0: crucible.node.v1.StatusResponse.release:type_name -> crucible.node.v1.Release
-	3,  // 1: crucible.node.v1.StatusResponse.services:type_name -> crucible.node.v1.Service
-	10, // 2: crucible.node.v1.EtcdMembersResponse.members:type_name -> crucible.node.v1.EtcdMember
-	0,  // 3: crucible.node.v1.Agent.Status:input_type -> crucible.node.v1.StatusRequest
-	4,  // 4: crucible.node.v1.Agent.Logs:input_type -> crucible.node.v1.LogsRequest
-	6,  // 5: crucible.node.v1.Agent.Reboot:input_type -> crucible.node.v1.RebootRequest
-	8,  // 6: crucible.node.v1.Agent.EtcdMembers:input_type -> crucible.node.v1.EtcdMembersRequest
-	11, // 7: crucible.node.v1.Agent.EtcdSnapshot:input_type -> crucible.node.v1.EtcdSnapshotRequest
-	13, // 8: crucible.node.v1.Agent.IssueCertificate:input_type -> crucible.node.v1.IssueCertificateRequest
-	15, // 9: crucible.node.v1.Agent.RevokeCertificates:input_type -> crucible.node.v1.RevokeCertificatesRequest
-	17, // 10: crucible.node.v1.Agent.PutRevocations:input_type -> crucible.node.v1.PutRevocationsRequest
-	19, // 11: crucible.node.v1.Agent.Revocations:input_type -> crucible.node.v1.RevocationsRequest
-	1,  // 12: crucible.node.v1.Agent.Status:output_type -> crucible.node.v1.StatusResponse
-	5,  // 13: crucible.node.v1.Agent.Logs:output_type -> crucible.node.v1.LogChunk
-	7,  // 14: crucible.node.v1.Agent.Reboot:output_type -> crucible.node.v1.RebootResponse
-	9,  // 15: crucible.node.v1.Agent.EtcdMembers:output_type -> crucible.node.v1.EtcdMembersResponse
-	12, // 16: crucible.node.v1.Agent.EtcdSnapshot:output_type -> crucible.node.v1.EtcdSnapshotChunk
-	14, // 17: crucible.node.v1.Agent.IssueCertificate:output_type -> crucible.node.v1.IssueCertificateResponse
-	16, // 18: crucible.node.v1.Agent.RevokeCertificates:output_type -> crucible.node.v1.RevocationList
-	18, // 19: crucible.node.v1.Agent.PutRevocations:output_type -> crucible.node.v1.PutRevocationsResponse
-	16, // 20: crucible.node.v1.Agent.Revocations:output_type -> crucible.node.v1.RevocationList
-	12, // [12:21] is the sub-list for method output_type
-	3,  // [3:12] is the sub-list for method input_type
-	3,  // [3:3] is the sub-list for extension type_name
-	3,  // [3:3] is the sub-list for extension extendee
-	0,  // [0:3] is the sub-list for field type_name
+	3,  // 0: crucible.node.v1.StatusResponse.release:type_name -> crucible.node.v1.Release
+	4,  // 1: crucible.node.v1.StatusResponse.services:type_name -> crucible.node.v1.Service
+	11, // 2: crucible.node.v1.EtcdMembersResponse.members:type_name -> crucible.node.v1.EtcdMember
+	25, // 3: crucible.node.v1.ListDirectoryResponse.entries:type_name -> crucible.node.v1.DirectoryEntry
+	0,  // 4: crucible.node.v1.DirectoryEntry.type:type_name -> crucible.node.v1.FileType
+	29, // 5: crucible.node.v1.PacketCaptureRequest.bpf:type_name -> crucible.node.v1.BpfInstruction
+	1,  // 6: crucible.node.v1.Agent.Status:input_type -> crucible.node.v1.StatusRequest
+	5,  // 7: crucible.node.v1.Agent.Logs:input_type -> crucible.node.v1.LogsRequest
+	7,  // 8: crucible.node.v1.Agent.Reboot:input_type -> crucible.node.v1.RebootRequest
+	9,  // 9: crucible.node.v1.Agent.EtcdMembers:input_type -> crucible.node.v1.EtcdMembersRequest
+	12, // 10: crucible.node.v1.Agent.EtcdSnapshot:input_type -> crucible.node.v1.EtcdSnapshotRequest
+	14, // 11: crucible.node.v1.Agent.IssueCertificate:input_type -> crucible.node.v1.IssueCertificateRequest
+	16, // 12: crucible.node.v1.Agent.RevokeCertificates:input_type -> crucible.node.v1.RevokeCertificatesRequest
+	18, // 13: crucible.node.v1.Agent.PutRevocations:input_type -> crucible.node.v1.PutRevocationsRequest
+	20, // 14: crucible.node.v1.Agent.Revocations:input_type -> crucible.node.v1.RevocationsRequest
+	21, // 15: crucible.node.v1.Agent.ReadFile:input_type -> crucible.node.v1.ReadFileRequest
+	23, // 16: crucible.node.v1.Agent.ListDirectory:input_type -> crucible.node.v1.ListDirectoryRequest
+	26, // 17: crucible.node.v1.Agent.SupportBundle:input_type -> crucible.node.v1.SupportBundleRequest
+	28, // 18: crucible.node.v1.Agent.PacketCapture:input_type -> crucible.node.v1.PacketCaptureRequest
+	2,  // 19: crucible.node.v1.Agent.Status:output_type -> crucible.node.v1.StatusResponse
+	6,  // 20: crucible.node.v1.Agent.Logs:output_type -> crucible.node.v1.LogChunk
+	8,  // 21: crucible.node.v1.Agent.Reboot:output_type -> crucible.node.v1.RebootResponse
+	10, // 22: crucible.node.v1.Agent.EtcdMembers:output_type -> crucible.node.v1.EtcdMembersResponse
+	13, // 23: crucible.node.v1.Agent.EtcdSnapshot:output_type -> crucible.node.v1.EtcdSnapshotChunk
+	15, // 24: crucible.node.v1.Agent.IssueCertificate:output_type -> crucible.node.v1.IssueCertificateResponse
+	17, // 25: crucible.node.v1.Agent.RevokeCertificates:output_type -> crucible.node.v1.RevocationList
+	19, // 26: crucible.node.v1.Agent.PutRevocations:output_type -> crucible.node.v1.PutRevocationsResponse
+	17, // 27: crucible.node.v1.Agent.Revocations:output_type -> crucible.node.v1.RevocationList
+	22, // 28: crucible.node.v1.Agent.ReadFile:output_type -> crucible.node.v1.FileChunk
+	24, // 29: crucible.node.v1.Agent.ListDirectory:output_type -> crucible.node.v1.ListDirectoryResponse
+	27, // 30: crucible.node.v1.Agent.SupportBundle:output_type -> crucible.node.v1.SupportBundleChunk
+	30, // 31: crucible.node.v1.Agent.PacketCapture:output_type -> crucible.node.v1.PacketCaptureChunk
+	19, // [19:32] is the sub-list for method output_type
+	6,  // [6:19] is the sub-list for method input_type
+	6,  // [6:6] is the sub-list for extension type_name
+	6,  // [6:6] is the sub-list for extension extendee
+	0,  // [0:6] is the sub-list for field type_name
 }
 
 func init() { file_crucible_node_v1_agent_proto_init() }
@@ -1266,13 +1964,14 @@ func file_crucible_node_v1_agent_proto_init() {
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_crucible_node_v1_agent_proto_rawDesc), len(file_crucible_node_v1_agent_proto_rawDesc)),
-			NumEnums:      0,
-			NumMessages:   20,
+			NumEnums:      1,
+			NumMessages:   30,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
 		GoTypes:           file_crucible_node_v1_agent_proto_goTypes,
 		DependencyIndexes: file_crucible_node_v1_agent_proto_depIdxs,
+		EnumInfos:         file_crucible_node_v1_agent_proto_enumTypes,
 		MessageInfos:      file_crucible_node_v1_agent_proto_msgTypes,
 	}.Build()
 	File_crucible_node_v1_agent_proto = out.File

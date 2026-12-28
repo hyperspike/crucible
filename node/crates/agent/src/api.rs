@@ -30,6 +30,7 @@ use x509_cert::Certificate;
 use x509_cert::der::{Decode, DecodePem};
 
 use crate::ca::Ca;
+use crate::debug::{self, Bundle, Capture};
 use crate::identity::{self, Identity};
 use crate::revocation::{self, Store};
 use crate::{Result, ca, etcd, log, upgrade};
@@ -43,7 +44,7 @@ use pb::agent_server::{Agent, AgentServer};
 
 pub const PORT: u16 = 7445;
 /// The size of a piece of a log or a snapshot.
-const CHUNK: usize = 64 << 10;
+pub const CHUNK: usize = 64 << 10;
 /// A snapshot of a large etcd takes a while.
 const SNAPSHOT_TIME: Duration = Duration::from_secs(30 * 60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
@@ -62,6 +63,13 @@ pub trait Host: Send + Sync + 'static {
     fn etcd_snapshot(&self, out: &mut dyn Write) -> std::result::Result<(), Status>;
     /// The machine CA, with its key: control-plane nodes only.
     fn machine_ca(&self) -> std::result::Result<Ca, Status>;
+    /// A regular file, from `offset`, as debug::read_file reads it.
+    fn read_file(&self, path: &Path, offset: u64, limit: u64, out: &mut dyn Write) -> std::result::Result<(), Status>;
+    fn list_directory(&self, path: &Path) -> std::result::Result<pb::ListDirectoryResponse, Status>;
+    /// A tar.gz, as debug::Bundle writes it.
+    fn support_bundle(&self, out: &mut dyn Write) -> std::result::Result<(), Status>;
+    /// A pcap file, until the capture's limits or `out` is closed.
+    fn packet_capture(&self, capture: &Capture, out: &Sink) -> std::result::Result<debug::Captured, Status>;
 }
 
 /// Where a stream's pieces go, from a thread that may block.
@@ -293,6 +301,9 @@ async fn blocking<T: Send + 'static>(
 impl Agent for Api {
     type LogsStream = Stream<pb::LogChunk>;
     type EtcdSnapshotStream = Stream<pb::EtcdSnapshotChunk>;
+    type ReadFileStream = Stream<pb::FileChunk>;
+    type SupportBundleStream = Stream<pb::SupportBundleChunk>;
+    type PacketCaptureStream = Stream<pb::PacketCaptureChunk>;
 
     async fn status(
         &self,
@@ -428,6 +439,83 @@ impl Agent for Api {
         self.authorize(&request, Need::View)?;
         Ok(Response::new(self.list()?))
     }
+
+    // Admin only: files hold keys.
+    async fn read_file(
+        &self,
+        request: Request<pb::ReadFileRequest>,
+    ) -> std::result::Result<Response<Self::ReadFileStream>, Status> {
+        let by = self.authorize(&request, Need::Admin)?.by;
+        let pb::ReadFileRequest { path, offset, limit } = request.into_inner();
+        let path = debug::clean_path(&path)?;
+        // Debug, so that a name with a newline in it is one line of the log.
+        log(&format!("reading {path:?}, through the agent's API, for {by}"));
+        let host = self.host.clone();
+        Ok(Response::new(stream(
+            move |out| {
+                let mut chunks = io::BufWriter::with_capacity(CHUNK, out);
+                host.read_file(&path, offset, limit, &mut chunks)?;
+                chunks.flush().map_err(|e| Status::aborted(e.to_string()))
+            },
+            |data| pb::FileChunk { data },
+        )))
+    }
+
+    // Admin only: the names of files can say what's on a node, and this goes
+    // with ReadFile.
+    async fn list_directory(
+        &self,
+        request: Request<pb::ListDirectoryRequest>,
+    ) -> std::result::Result<Response<pb::ListDirectoryResponse>, Status> {
+        self.authorize(&request, Need::Admin)?;
+        let path = debug::clean_path(&request.into_inner().path)?;
+        let host = self.host.clone();
+        Ok(Response::new(blocking(move || host.list_directory(&path)).await?))
+    }
+
+    // Viewers too: a bundle has no keys, by construction (debug::BUNDLE_FILES).
+    async fn support_bundle(
+        &self,
+        request: Request<pb::SupportBundleRequest>,
+    ) -> std::result::Result<Response<Self::SupportBundleStream>, Status> {
+        let by = self.authorize(&request, Need::View)?.by;
+        log(&format!("a support bundle, through the agent's API, for {by}"));
+        let host = self.host.clone();
+        Ok(Response::new(stream(
+            move |out| {
+                let mut chunks = io::BufWriter::with_capacity(CHUNK, out);
+                host.support_bundle(&mut chunks)?;
+                chunks.flush().map_err(|e| Status::aborted(e.to_string()))
+            },
+            |data| pb::SupportBundleChunk { data },
+        )))
+    }
+
+    // Admin only: traffic can hold secrets.
+    async fn packet_capture(
+        &self,
+        request: Request<pb::PacketCaptureRequest>,
+    ) -> std::result::Result<Response<Self::PacketCaptureStream>, Status> {
+        let by = self.authorize(&request, Need::Admin)?.by;
+        let capture = Capture::new(request.into_inner())?;
+        log(&format!(
+            "a capture of {}'s packets, for {}s, through the agent's API, for {by}",
+            capture.interface,
+            capture.duration.as_secs()
+        ));
+        let host = self.host.clone();
+        Ok(Response::new(stream(
+            move |out| {
+                let got = host.packet_capture(&capture, out)?;
+                log(&format!(
+                    "the capture of {}'s packets is done: {} packets, {} dropped",
+                    capture.interface, got.packets, got.dropped
+                ));
+                Ok(())
+            },
+            |data| pb::PacketCaptureChunk { data },
+        )))
+    }
 }
 
 /// What crucible-init's services may be called: its requests are words.
@@ -500,14 +588,9 @@ impl Host for NodeHost {
 
     fn logs(&self, service: &str, follow: bool, out: &Sink) -> std::result::Result<(), Status> {
         if service == "kernel" {
-            return kernel_log(follow, out);
+            return kernel_log(follow, &mut |piece| out.send(piece), &|| out.closed());
         }
-        let read = || {
-            call(Path::new(SOCKET), &InitRequest::Logs(service.into())).map_err(|e| match e.kind() {
-                ErrorKind::Other => Status::not_found(e.to_string()),
-                _ => unavailable(format!("crucible-init: {e}")),
-            })
-        };
+        let read = || service_log(service);
         let mut last = read()?;
         for piece in last.chunks(CHUNK) {
             if !out.send(piece.to_vec()) {
@@ -574,6 +657,60 @@ impl Host for NodeHost {
             .map_err(|e| unavailable(format!("the machine CA: {e}")))?
             .ok_or_else(|| Status::failed_precondition("this cluster has no machine CA"))
     }
+    fn read_file(&self, path: &Path, offset: u64, limit: u64, out: &mut dyn Write) -> std::result::Result<(), Status> {
+        debug::read_file(path, offset, limit, out)
+    }
+
+    fn list_directory(&self, path: &Path) -> std::result::Result<pb::ListDirectoryResponse, Status> {
+        debug::list_directory(path)
+    }
+
+    fn support_bundle(&self, out: &mut dyn Write) -> std::result::Result<(), Status> {
+        let failed = |e: io::Error| Status::aborted(e.to_string());
+        let mut bundle = Bundle::new(WriteOf(out), SystemTime::now());
+        let status = self.status();
+        bundle
+            .add(
+                "status.txt",
+                status.as_ref().map(|s| format!("{s:#?}\n").into_bytes()).map_err(|e| e.message().into()),
+            )
+            .map_err(failed)?;
+        let services: Vec<String> = match &status {
+            Ok(s) => s.services.iter().map(|s| s.name.clone()).collect(),
+            Err(_) => Vec::new(),
+        };
+        for service in services.iter().filter(|s| is_service_name(s)) {
+            let log = service_log(service).map_err(|e| e.message().to_owned());
+            bundle.add(&format!("logs/{service}.log"), log).map_err(failed)?;
+        }
+        let mut kernel = Vec::new();
+        let read = kernel_log(
+            false,
+            &mut |piece| {
+                kernel.extend(piece);
+                true
+            },
+            &|| false,
+        );
+        bundle.add("logs/kernel.log", read.map(|()| kernel).map_err(|e| e.message().to_owned())).map_err(failed)?;
+        for path in debug::bundle_files() {
+            bundle.add(&debug::bundle_name(&path), debug::bundle_file(&path)).map_err(failed)?;
+        }
+        bundle.finish().map_err(failed)?;
+        Ok(())
+    }
+
+    fn packet_capture(&self, capture: &Capture, out: &Sink) -> std::result::Result<debug::Captured, Status> {
+        debug::capture(capture, &mut { out }, &|| out.closed())
+    }
+}
+
+/// A service's log, from crucible-init's ring buffer.
+fn service_log(service: &str) -> std::result::Result<Vec<u8>, Status> {
+    call(Path::new(SOCKET), &InitRequest::Logs(service.into())).map_err(|e| match e.kind() {
+        ErrorKind::Other => Status::not_found(e.to_string()),
+        _ => unavailable(format!("crucible-init: {e}")),
+    })
 }
 
 /// backup::snapshot takes a Write that's Sized.
@@ -604,8 +741,13 @@ fn added<'a>(before: &[u8], now: &'a [u8]) -> &'a [u8] {
     }
 }
 
-/// The kernel's log, from /dev/kmsg, as dmesg shows it.
-fn kernel_log(follow: bool, out: &Sink) -> std::result::Result<(), Status> {
+/// The kernel's log, from /dev/kmsg, as dmesg shows it, to `send`, which
+/// says whether its caller still listens.
+fn kernel_log(
+    follow: bool,
+    send: &mut dyn FnMut(Vec<u8>) -> bool,
+    closed: &dyn Fn() -> bool,
+) -> std::result::Result<(), Status> {
     let mut kmsg = OpenOptions::new()
         .read(true)
         .custom_flags(OFlag::O_NONBLOCK.bits())
@@ -628,10 +770,10 @@ fn kernel_log(follow: bool, out: &Sink) -> std::result::Result<(), Status> {
             Err(e) if e.raw_os_error() == Some(nix::libc::EPIPE) => continue,
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 if !follow {
-                    out.send(std::mem::take(&mut text));
+                    send(std::mem::take(&mut text));
                     return Ok(());
                 }
-                if !out.send(std::mem::take(&mut text)) || out.closed() {
+                if !send(std::mem::take(&mut text)) || closed() {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(500));
@@ -639,7 +781,7 @@ fn kernel_log(follow: bool, out: &Sink) -> std::result::Result<(), Status> {
             }
             Err(e) => return Err(unavailable(format!("/dev/kmsg: {e}"))),
         }
-        if !out.send(std::mem::take(&mut text)) {
+        if !send(std::mem::take(&mut text)) {
             return Ok(());
         }
     }
@@ -676,6 +818,8 @@ mod tests {
     struct Fake {
         rebooted: Mutex<Vec<String>>,
         ca: Ca,
+        read: Mutex<Vec<String>>,
+        captured: Mutex<Vec<Capture>>,
     }
 
     impl Host for Fake {
@@ -704,6 +848,55 @@ mod tests {
         fn machine_ca(&self) -> std::result::Result<Ca, Status> {
             Ok(Ca { certificate: self.ca.certificate.clone(), key: self.ca.key.clone() })
         }
+        fn read_file(
+            &self,
+            path: &Path,
+            offset: u64,
+            limit: u64,
+            out: &mut dyn Write,
+        ) -> std::result::Result<(), Status> {
+            self.read.lock().unwrap().push(format!("{} {offset} {limit}", path.display()));
+            if path != Path::new("/etc/hosts") {
+                return Err(Status::not_found(format!("{}: No such file or directory", path.display())));
+            }
+            out.write_all(&vec![b'h'; 2 * CHUNK + 1]).map_err(|e| Status::aborted(e.to_string()))
+        }
+
+        fn list_directory(&self, path: &Path) -> std::result::Result<pb::ListDirectoryResponse, Status> {
+            Ok(pb::ListDirectoryResponse {
+                entries: vec![pb::DirectoryEntry { name: path.display().to_string(), ..Default::default() }],
+                truncated: false,
+            })
+        }
+
+        fn support_bundle(&self, out: &mut dyn Write) -> std::result::Result<(), Status> {
+            let mut bundle = Bundle::new(WriteOf(out), SystemTime::now());
+            bundle.add("status.txt", Ok(b"w1\n".to_vec())).unwrap();
+            bundle.add("logs/kubelet.log", Ok(vec![b'k'; 3 * CHUNK])).unwrap();
+            bundle.finish().map_err(|e| Status::aborted(e.to_string()))?;
+            Ok(())
+        }
+
+        fn packet_capture(&self, capture: &Capture, out: &Sink) -> std::result::Result<debug::Captured, Status> {
+            self.captured.lock().unwrap().push(capture.clone());
+            let mut pcap = debug::pcap_header(capture.snaplen, debug::LINKTYPE_ETHERNET).to_vec();
+            debug::pcap_record(&mut pcap, Duration::from_secs(1), b"a packet", 8);
+            out.send(pcap);
+            Ok(debug::Captured { packets: 1, dropped: 0 })
+        }
+    }
+
+    async fn collect<T>(
+        mut stream: tonic::Streaming<T>,
+        data: fn(T) -> Vec<u8>,
+    ) -> std::result::Result<Vec<u8>, Status> {
+        let mut got = Vec::new();
+        while let Some(piece) = stream.message().await? {
+            let piece = data(piece);
+            assert!(piece.len() <= CHUNK);
+            got.extend(piece);
+        }
+        Ok(got)
     }
 
     fn key_pem(key: &SigningKey) -> Zeroizing<String> {
@@ -757,6 +950,8 @@ mod tests {
         let fake = Arc::new(Fake {
             rebooted: Mutex::default(),
             ca: Ca { certificate: ca.certificate.clone(), key: ca.key.clone() },
+            read: Mutex::default(),
+            captured: Mutex::default(),
         });
         let host: Arc<dyn Host> = fake.clone();
         let dir = std::env::temp_dir().join(format!("crucible-api-{}", std::process::id()));
@@ -796,9 +991,45 @@ mod tests {
         }
         assert_eq!(got, vec![7; 3 * CHUNK + 5]);
 
+        let file = admin.read_file(pb::ReadFileRequest { path: "//etc/hosts".into(), offset: 1, limit: 2 }).await;
+        assert_eq!(collect(file.unwrap().into_inner(), |c| c.data).await.unwrap(), vec![b'h'; 2 * CHUNK + 1]);
+        let missing = admin.read_file(pb::ReadFileRequest { path: "/none".into(), ..Default::default() }).await;
+        assert_eq!(collect(missing.unwrap().into_inner(), |c| c.data).await.unwrap_err().code(), tonic::Code::NotFound);
+        let sneaky = pb::ReadFileRequest { path: "/etc/../var/lib/crucible/agent.key".into(), ..Default::default() };
+        assert_eq!(admin.read_file(sneaky).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(*fake.read.lock().unwrap(), ["/etc/hosts 1 2", "/none 0 0"]);
+        let listed = admin.list_directory(pb::ListDirectoryRequest { path: "/var/".into() }).await.unwrap();
+        assert_eq!(listed.into_inner().entries[0].name, "/var");
+        let relative = admin.list_directory(pb::ListDirectoryRequest { path: "var".into() }).await;
+        assert_eq!(relative.unwrap_err().code(), tonic::Code::InvalidArgument);
+
+        let bundle = admin.support_bundle(pb::SupportBundleRequest {}).await.unwrap().into_inner();
+        let bundle = collect(bundle, |c| c.data).await.unwrap();
+        let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bundle.as_slice()));
+        let names: Vec<String> =
+            tar.entries().unwrap().map(|e| e.unwrap().path().unwrap().display().to_string()).collect();
+        assert_eq!(
+            names,
+            ["crucible-support/status.txt", "crucible-support/logs/kubelet.log", "crucible-support/MANIFEST"]
+        );
+
+        let capture = pb::PacketCaptureRequest { interface: "eth0".into(), duration_seconds: 5, ..Default::default() };
+        let pcap = admin.packet_capture(capture.clone()).await.unwrap().into_inner();
+        let pcap = collect(pcap, |c| c.data).await.unwrap();
+        assert_eq!(pcap.len(), 24 + 16 + 8);
+        assert_eq!(fake.captured.lock().unwrap()[0].duration, Duration::from_secs(5));
+        let forever = pb::PacketCaptureRequest { duration_seconds: 0, ..capture };
+        assert_eq!(admin.packet_capture(forever).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+
         // From the machine CA, but not an admin's.
         let mut other = client(&ca, port, "CN=someone,O=crucible:other").await;
         assert_eq!(other.status(pb::StatusRequest {}).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+        let file = other.read_file(pb::ReadFileRequest { path: "/etc/hosts".into(), ..Default::default() }).await;
+        assert_eq!(file.unwrap_err().code(), tonic::Code::PermissionDenied);
+        let capture = pb::PacketCaptureRequest { interface: "eth0".into(), duration_seconds: 5, ..Default::default() };
+        assert_eq!(other.packet_capture(capture).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+        assert_eq!(fake.read.lock().unwrap().len(), 2);
+        assert_eq!(fake.captured.lock().unwrap().len(), 1);
         assert_eq!(fake.rebooted.lock().unwrap().len(), 1);
         // A name with a comma in it isn't a group.
         let mut sly = client(&ca, port, "CN=a\\,O=crucible:node-admins,O=crucible:other").await;
@@ -831,10 +1062,25 @@ mod tests {
                 .revoke_certificates(pb::RevokeCertificatesRequest { serial_numbers: vec![vec![1]] })
                 .await
                 .map(|_| ()),
+            viewer
+                .read_file(pb::ReadFileRequest { path: "/etc/hostname".into(), offset: 0, limit: 0 })
+                .await
+                .map(|_| ()),
+            viewer.list_directory(pb::ListDirectoryRequest { path: "/".into() }).await.map(|_| ()),
+            viewer
+                .packet_capture(pb::PacketCaptureRequest {
+                    interface: "lo".into(),
+                    duration_seconds: 1,
+                    ..Default::default()
+                })
+                .await
+                .map(|_| ()),
         ] {
             assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
         }
         assert_eq!(fake.rebooted.lock().unwrap().len(), 1);
+        let mut bundle = viewer.support_bundle(pb::SupportBundleRequest {}).await.unwrap().into_inner();
+        while bundle.message().await.unwrap().is_some() {}
 
         // Revoked, it can't call at all; nor can an admin revoke their own.
         let own = admin.status(pb::StatusRequest {}).await.map(|_| ());

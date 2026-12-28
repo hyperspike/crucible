@@ -35,6 +35,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import textwrap
 import threading
@@ -782,10 +783,12 @@ def agents(program, cluster, nodes, step):
     node("-n", NODES["cp1"], "etcd", "snapshot", "-o", snapshot)
     assert snapshot.stat().st_size > 1 << 16, f"the snapshot is {snapshot.stat().st_size} bytes"
     snapshot.unlink()
+    debugging(node, cluster, worker)
     # The cluster's own admin isn't one of the agents'.
     refused = node("-n", NODES["cp1"], "status", cert=cluster.certificate, check=False)
     assert refused.returncode != 0, "the agent took the cluster CA's admin"
-    step("crucible node reaches every node's agent: status, services, logs, etcd's members and a snapshot")
+    step("crucible node reaches every node's agent: status, services, logs, etcd's members, a snapshot, "
+         "files, a support bundle and a capture")
 
     node("-n", NODES[worker.name], "reboot")
     worker.vm.wait_down()
@@ -824,6 +827,47 @@ def agents(program, cluster, nodes, step):
     assert all(re.search(rf"^{re.escape(NODES[n.name])}\s+\d+\s+1$", out, re.M) for n in nodes), out
     node("-n", w, "status")  # the admin's still works
     step("a certificate revoked on one control-plane node is refused by every node")
+
+
+def debugging(node, cluster, worker):
+    """What a node has instead of a shell: its files, a support bundle and a
+    capture of its packets, through its agent."""
+    address = NODES[worker.name]
+    root = node("-n", address, "ls", "/").stdout
+    for name in ("etc", "proc", "var"):
+        assert re.search(rf"^d\S+\s+\d+\s+\S+ \S+\s+{name}$", root, re.M), root
+    assert "crucible.verity=" in node("-n", address, "cat", "/proc/cmdline").stdout
+    worker.vm.wait(r'crucible-agent: reading "/proc/cmdline", through the agent\'s API, '
+                   r"for CN=crucible-node-admin", timeout=60)
+    refused = node("-n", address, "cat", "/dev/kmsg", check=False)
+    assert "isn't a regular file" in refused.stderr, refused.stderr
+
+    bundle = cluster.work / "support.tar.gz"
+    node("-n", address, "support", "-o", bundle)
+    with tarfile.open(bundle, "r:gz") as tar:
+        names = tar.getnames()
+        for name in ("status.txt", "logs/kubelet.log", "logs/kernel.log", "files/proc/cmdline", "MANIFEST"):
+            assert f"crucible-support/{name}" in names, names
+        assert tar.extractfile("crucible-support/logs/kubelet.log").read(), "the bundle's kubelet log is empty"
+        assert not [n for n in names if n.endswith(".key") or "/pki" in n], names
+    bundle.unlink()
+
+    capture = cluster.work / "capture.pcap"
+    node("-n", address, "capture", "-i", "node0", "--duration", "5s", "-o", capture)
+    pcap = capture.read_bytes()
+    magic, major, minor, _, _, snaplen, linktype = struct.unpack("<IHHiIII", pcap[:24])
+    assert (magic, major, minor, snaplen, linktype) == (0xa1b2c3d4, 2, 4, 65535, 1), pcap[:24]
+    at, packets = 24, 0
+    while at < len(pcap):
+        _, micros, kept, length = struct.unpack("<IIII", pcap[at:at + 16])
+        assert micros < 1_000_000 and kept <= length and at + 16 + kept <= len(pcap), f"a bad record at {at}"
+        frame = pcap[at + 16:at + 16 + kept]
+        # Its own calls are left out.
+        assert not (len(frame) >= 38 and frame[12:14] == b"\x08\x00" and frame[23] == 6 and
+                    7445 in struct.unpack(">HH", frame[14 + (frame[14] & 15) * 4:][:4])), "it captured its own API"
+        at, packets = at + 16 + kept, packets + 1
+    assert packets > 0, "a capture of 5 seconds on the node's network had no packets"
+    capture.unlink()
 
 
 def outages(program, cluster, checks, nodes, step):
