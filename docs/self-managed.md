@@ -1827,6 +1827,10 @@ Status: built, for break-glass access. Every node's agent serves it on port
 | `Reboot` | Reboots through the firmware, and with a slot boots that one once, through `BootNext`. It doesn't drain the node or check etcd first. |
 | `EtcdMembers` | Control-plane nodes only: etcd's members, as the node's own member lists them. |
 | `EtcdSnapshot` | Control-plane nodes only: a snapshot of etcd, streamed, with etcd's hash checked as it goes. It holds every Secret in the cluster in the clear. |
+| `IssueCertificate` | Control-plane nodes only: a certificate from the machine CA for someone's key, as an admin or a viewer. |
+| `RevokeCertificates` | Control-plane nodes only: revokes certificates by serial number, with a new revocation list. |
+| `PutRevocations` | Gives a node a revocation list, which it keeps if it's newer than its own. |
+| `Revocations` | The node's revocation list. |
 
 A call is added, never changed, so a newer `crucible node` works with older
 agents for the calls they have.
@@ -1848,15 +1852,57 @@ CA from anyone else. Both are kept on `/var`, so once a node has a certificate
 its API works without Kubernetes. They're good for a year, and renewed with
 four months left.
 
-**Who may call it.** Only a client certificate from the machine CA in the group
-(O) `crucible:node-admins`. Agents' own certificates are for serving only, so a
-node can't call another's. The node that makes the cluster sends back one for
-the admin's key with the cluster's CA, and the [site
+**Who may call it.** Only a client certificate from the machine CA that isn't
+revoked, in one of two groups (O):
+
+- `crucible:node-admins` may make every call.
+- `crucible:node-viewers` may make only the calls that read and hold no
+  secret: `Status`, `Logs`, `EtcdMembers` and `Revocations`. Logs can still say
+  more than a status does, so give a viewer's certificate with that in mind.
+
+Agents' own certificates are for serving only, so a node can't call another's.
+The node that makes the cluster sends back an admin's certificate for the
+admin's key with the cluster's CA, and the [site
 seed](hub-bootstrap.md#on-bare-metal) writes it next to the kubeconfig. It's
 good for as long as the machine CA, ten years, because it's for when nothing
-else works: keep it offline, with the admin's key. Calls that change something
-(a reboot) or take a snapshot are written to the node's kernel log with who
-asked.
+else works: keep it offline, with the admin's key. For everyday use, it issues
+other certificates, named, for an hour to a year (90 days unless asked):
+
+```sh
+crucible node --ca hub.node-ca.crt --cert hub.node-admin.crt --key admin.key \
+  --nodes 10.10.0.11 certificate --name alice --role viewer --key alice.key -o alice.crt
+```
+
+The key is made where the command runs, if there's no such file, and never
+leaves it. Calls that change something (a reboot, a certificate, a revocation)
+or take a snapshot are written to the node's kernel log with who asked.
+
+**Revoking a certificate.** `crucible node revoke` takes certificates' files or
+their serial numbers, in hex, as `certificate` prints them. It revokes them on
+the first control-plane node of `--nodes`, then gives the new list to the
+others:
+
+```sh
+crucible node ... --nodes 10.10.0.11,10.10.0.12,10.10.0.13,10.10.0.21 revoke alice.crt
+crucible node ... --nodes 10.10.0.11,10.10.0.21 revocations
+```
+
+- **The list** is an X.509 CRL from the machine CA, so a node can take one from
+  anywhere and check it. Each node keeps the newest it has seen, and checks it
+  on every call. A certificate can't revoke itself, so an admin can't shut
+  themselves out by mistake.
+- **Nodes the command didn't reach** get it through the API server. Every
+  minute, each control-plane node merges the lists on all the Nodes, as the
+  annotation `crucible.hyperspike.io/machine-crl`, into its own, and puts its
+  own on any Node with an older one. Every node takes the one on its own Node
+  when it looks for orders, every 30 seconds. Two control-plane nodes that
+  revoke at once both keep what both revoked.
+- **It goes with the cluster's keys** to new control-plane nodes and into
+  snapshots, so a restore doesn't let back in whom the snapshot's list shut
+  out. Revocations made after the snapshot was taken have to be made again.
+- **A list that can't be read** lets everyone in, and says so in the kernel
+  log: refusing everyone would shut out the admin who could fix it, when the
+  API is the only way in.
 
 ```sh
 crucible node --ca hub.node-ca.crt --cert hub.node-admin.crt --key admin.key \
@@ -1868,8 +1914,7 @@ crucible node ... --nodes 10.10.0.21 reboot --slot a
 ```
 
 Not yet: crucible-operator doesn't call the agents, which still take its
-orders as annotations on their Nodes; there's no read-only role, and no way to
-revoke a certificate short of a new machine CA. A node could ask for a
+orders as annotations on their Nodes. A node could ask for a
 certificate for another node's address through its Node's addresses, which its
 kubelet reports: a call to that address would then reach it, but not with the
 caller's client certificate, which TLS never sends on.

@@ -49,6 +49,10 @@ pub(crate) const FILES: [&str; 8] =
 /// The machine CA, both or neither: a cluster made before there was one has
 /// none, and its nodes serve no API.
 pub(crate) const OPTIONAL_FILES: [&str; 2] = [crate::ca::MACHINE_CA_CERTIFICATE, crate::ca::MACHINE_CA_KEY];
+/// The machine CA's revocation list, which only a cluster with the CA has, and
+/// only once something has been revoked. It goes with the keys so that a new
+/// control-plane node, or a restore, doesn't let back in whom it shut out.
+pub(crate) const REVOCATIONS: &str = crate::revocation::PKI_FILE;
 
 /// The cluster's keys, as this control-plane node has them.
 pub(crate) fn read_keys() -> Result<Keys> {
@@ -62,17 +66,26 @@ pub(crate) fn read_keys() -> Result<Keys> {
             let content = fs::read_to_string(Path::new(PKI).join(name)).map_err(|e| format!("{name}: {e}"))?;
             keys.insert(name.to_string(), content);
         }
+        match fs::read_to_string(Path::new(PKI).join(REVOCATIONS)) {
+            Ok(content) => {
+                keys.insert(REVOCATIONS.into(), content);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{REVOCATIONS}: {e}").into()),
+        }
     }
     Ok(keys)
 }
 
-/// Whether these are the names of the cluster's keys: all of FILES, and all
-/// of OPTIONAL_FILES or none.
+/// Whether these are the names of the cluster's keys: all of FILES, all of
+/// OPTIONAL_FILES or none, and REVOCATIONS only with OPTIONAL_FILES.
 pub(crate) fn complete(keys: &Keys) -> bool {
     let optional = OPTIONAL_FILES.iter().filter(|name| keys.contains_key(**name)).count();
+    let revocations = usize::from(keys.contains_key(REVOCATIONS));
     FILES.iter().all(|name| keys.contains_key(*name))
         && (optional == 0 || optional == OPTIONAL_FILES.len())
-        && keys.len() == FILES.len() + optional
+        && (revocations == 0 || optional == OPTIONAL_FILES.len())
+        && keys.len() == FILES.len() + optional + revocations
 }
 const MAGIC: &[u8] = b"crucible-control-plane 1\n";
 const CONNECT: Duration = Duration::from_secs(3);
@@ -340,11 +353,17 @@ mod tests {
         assert!(!complete(&keys), "a machine CA without its key");
         keys.insert(OPTIONAL_FILES[1].into(), String::new());
         assert!(complete(&keys));
+        keys.insert(REVOCATIONS.into(), String::new());
+        assert!(complete(&keys));
         keys.insert("something.key".into(), String::new());
         assert!(!complete(&keys));
         keys.remove("something.key");
         keys.remove("sa.key");
         assert!(!complete(&keys));
+        keys.insert("sa.key".into(), String::new());
+        keys.remove(OPTIONAL_FILES[0]);
+        keys.remove(OPTIONAL_FILES[1]);
+        assert!(!complete(&keys), "a revocation list without the machine CA");
     }
 
     #[test]

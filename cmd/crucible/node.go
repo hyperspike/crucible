@@ -27,6 +27,15 @@ Commands:
   etcd members                etcd's members, from one control-plane node
   etcd snapshot -o <file>     a snapshot of etcd, from one control-plane node: it holds every
                               Secret in the cluster, in the clear
+  certificate --name <name> --key <file> -o <file> [--role viewer|admin] [--life 2160h]
+                              a certificate from the machine CA, from one control-plane node
+  revoke <cert file|serial>...
+                              revoke certificates on the first control-plane node of --nodes,
+                              and give the list to the others
+  revocations                 each node's revocation list
+
+Admins may make every call. Viewers may make status, services, logs, etcd members and
+revocations.
 
 Flags:
 `
@@ -66,7 +75,8 @@ func (f *nodeFlags) run(ctx context.Context, args []string, out io.Writer) error
 	fs.StringVar(&f.ca, "ca", os.Getenv("CRUCIBLE_NODE_CA"),
 		"the machine CA, <cluster>.node-ca.crt ($CRUCIBLE_NODE_CA)")
 	fs.StringVar(&f.cert, "cert", os.Getenv("CRUCIBLE_NODE_CERT"),
-		"the node admin's certificate, <cluster>.node-admin.crt ($CRUCIBLE_NODE_CERT)")
+		"your certificate from the machine CA: <cluster>.node-admin.crt, or one from crucible node certificate "+
+			"($CRUCIBLE_NODE_CERT)")
 	fs.StringVar(&f.key, "key", os.Getenv("CRUCIBLE_NODE_KEY"), "the admin's key ($CRUCIBLE_NODE_KEY)")
 	fs.DurationVar(&f.timeout, "timeout", 30*time.Second, "how long a call may take, apart from logs -f and snapshots")
 	fs.StringVar(nodes, "n", "", "short for --nodes")
@@ -106,6 +116,12 @@ func (f *nodeFlags) run(ctx context.Context, args []string, out io.Writer) error
 			return f.etcdSnapshot(ctx, rest[2:], out)
 		}
 		return errors.New("usage: crucible node etcd members|snapshot")
+	case "certificate":
+		return f.certificate(ctx, rest[1:], out)
+	case "revoke":
+		return f.revoke(ctx, rest[1:], out)
+	case "revocations":
+		return f.revocations(ctx, out)
 	}
 	fs.Usage()
 	return fmt.Errorf("unknown command %q", rest[0])

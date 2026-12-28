@@ -755,8 +755,8 @@ def agents(program, cluster, nodes, step):
     certificate and nothing else, whether or not Kubernetes is asked."""
     ca, certificate = cluster.node_admin
 
-    def node(*args, cert=certificate, check=True):
-        done = subprocess.run([str(program), "node", "--ca", str(ca), "--cert", str(cert), "--key", str(cluster.key),
+    def node(*args, cert=certificate, key=cluster.key, check=True):
+        done = subprocess.run([str(program), "node", "--ca", str(ca), "--cert", str(cert), "--key", str(key),
                                *map(str, args)], capture_output=True, text=True, timeout=300)
         assert not check or done.returncode == 0, f"crucible node {' '.join(map(str, args))}: {done.stderr[-600:]}"
         return done
@@ -795,6 +795,35 @@ def agents(program, cluster, nodes, step):
     worker.vm.wait(r"crucible-agent: node is up", timeout=MINUTES)
     eventually("the worker's agent answers again", every, nodes)
     step("a node rebooted when the node admin asked its agent to")
+
+    # A viewer, from a control-plane node, reads and does nothing else.
+    key, viewer = cluster.work / "viewer.key", cluster.work / "viewer.crt"
+    key.unlink(missing_ok=True)
+    node("-n", NODES["cp2"], "certificate", "--name", "viewer", "--role", "viewer", "--life", "2h",
+         "--key", key, "-o", viewer)
+    w = NODES[worker.name]
+    assert re.search(rf"^{re.escape(w)}\s", node("-n", w, "status", cert=viewer, key=key).stdout, re.M)
+    refused = node("-n", w, "reboot", cert=viewer, key=key, check=False)
+    assert "isn't one of crucible:node-admins" in refused.stderr, refused.stderr
+    refused = node("-n", NODES["cp1"], "etcd", "snapshot", "-o", cluster.work / "no.db", cert=viewer, key=key,
+                   check=False)
+    assert refused.returncode != 0, "a viewer took a snapshot"
+    step("a viewer's certificate reads nodes' status and can't reboot them or take a snapshot")
+
+    # Revoked on one control-plane node, and given to no other: the rest learn
+    # of it through their Nodes.
+    node("-n", NODES["cp2"], "revoke", viewer)
+
+    def everywhere_revoked():
+        for n in nodes:
+            refused = node("-n", NODES[n.name], "status", cert=viewer, key=key, check=False)
+            assert "is revoked" in refused.stderr, f"{n.name}: {refused.stderr or refused.stdout}"
+    # Control-plane nodes hand it on every minute, and nodes look every 30 seconds.
+    eventually("every node refuses the revoked certificate", everywhere_revoked, nodes, minutes=3)
+    out = node("-n", ",".join(NODES[n.name] for n in nodes), "revocations").stdout
+    assert all(re.search(rf"^{re.escape(NODES[n.name])}\s+\d+\s+1$", out, re.M) for n in nodes), out
+    node("-n", w, "status")  # the admin's still works
+    step("a certificate revoked on one control-plane node is refused by every node")
 
 
 def outages(program, cluster, checks, nodes, step):

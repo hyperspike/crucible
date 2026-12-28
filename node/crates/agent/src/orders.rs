@@ -277,6 +277,7 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
         annotate(path, facts.iter().cloned().collect())?;
     }
     let ready = node.status.conditions.iter().any(|c| c.kind == "Ready" && c.status == "True");
+    adopt_revocations(&found);
     Ok(Orders {
         start: order(&found, boot, now),
         remove_member: removal(&found, now),
@@ -286,6 +287,21 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
         ready,
         renew: renewal(&found, now),
     })
+}
+
+/// The machine CA's revocation list on the Node, which control-plane nodes put
+/// there, if it's newer than this node's. A control-plane node merges lists
+/// as it puts them there, so it takes this one as a worker would.
+fn adopt_revocations(annotations: &BTreeMap<String, String>) {
+    let Some(offered) = annotations.get(crate::revocation::ANNOTATION) else { return };
+    let trusted = match crate::identity::Identity::load() {
+        Ok(Some(identity)) => identity.ca,
+        _ => return, // Until the node has the machine CA to check it with.
+    };
+    let control_plane = crate::ca::machine().is_ok_and(|ca| ca.is_some());
+    if let Err(e) = crate::revocation::store(control_plane).offer(&trusted, offered) {
+        log(&format!("ignoring the revocation list on this node's Node: {e}"));
+    }
 }
 
 fn annotate(path: &str, annotations: BTreeMap<&str, Option<String>>) -> Result<()> {

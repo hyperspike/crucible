@@ -197,17 +197,30 @@ fn refused(csr: &Value) -> Option<String> {
 /// Signs the agents' requests until the agent exits, on a control-plane node
 /// that has the machine CA. Every control-plane node does: the first that gets
 /// to a request signs it, and the others' writes conflict.
+///
+/// It also hands on the machine CA's revocation list, every minute: a node
+/// that wasn't reached when something was revoked gets it through its Node.
 pub fn start_signer(node: String) -> Result<()> {
     thread::Builder::new().name("signer".into()).spawn(move || {
-        let mut problem = String::new();
+        let mut problems = [String::new(), String::new()];
+        let mut report = |which: usize, what: &str, result: Result<()>| match result {
+            Ok(()) => problems[which].clear(),
+            Err(e) if e.to_string() != problems[which] => {
+                problems[which] = e.to_string();
+                log(&format!("{what}: {e}"));
+            }
+            Err(_) => {}
+        };
+        let mut round = 0u64;
         loop {
-            match sign_pending(&node) {
-                Ok(()) => problem.clear(),
-                Err(e) if e.to_string() != problem => {
-                    problem = e.to_string();
-                    log(&format!("can't sign the agents' certificate requests: {problem}"));
-                }
-                Err(_) => {}
+            report(0, "can't sign the agents' certificate requests", sign_pending(&node));
+            round = round.wrapping_add(1);
+            if round % 6 == 1 {
+                let published = admin(&node).and_then(|found| match found {
+                    Some((machine_ca, api)) => crate::revocation::publish(&api, &machine_ca),
+                    None => Ok(()),
+                });
+                report(1, "can't hand on the machine CA's revocation list", published);
             }
             thread::sleep(Duration::from_secs(10));
         }
@@ -215,10 +228,11 @@ pub fn start_signer(node: String) -> Result<()> {
     Ok(())
 }
 
-fn sign_pending(own: &str) -> Result<()> {
-    let Some(machine_ca) = ca::machine()? else { return Ok(()) };
-    // As an admin of the cluster, for an hour: approving and signing aren't
-    // what kubelet's certificate may do. This node holds the CA's key anyway.
+/// The machine CA, if this cluster has one, and a client of the API server as
+/// an admin of the cluster, for an hour: approving and signing aren't what
+/// kubelet's certificate may do. This node holds the CA's key anyway.
+fn admin(own: &str) -> Result<Option<(Ca, ureq::Agent)>> {
+    let Some(machine_ca) = ca::machine()? else { return Ok(None) };
     let pki = Path::new(PKI);
     let cluster = Ca {
         certificate: fs::read_to_string(pki.join("ca.crt"))?,
@@ -228,6 +242,11 @@ fn sign_pending(own: &str) -> Result<()> {
     let subject = format!("CN=crucible-agent-signer:{own},O=kubeadm:cluster-admins");
     let certificate = cluster.client(&(*key.verifying_key()).into(), &subject, SystemTime::now(), HOUR)?;
     let api = api_proxy::client_as(certificate.as_bytes(), key.to_pkcs8_pem(LineEnding::LF)?.as_bytes())?;
+    Ok(Some((machine_ca, api)))
+}
+
+fn sign_pending(own: &str) -> Result<()> {
+    let Some((machine_ca, api)) = admin(own)? else { return Ok(()) };
 
     let selector = format!("spec.signerName={SIGNER}").replace('=', "%3D").replace('/', "%2F");
     let mut answer = api.get(api_proxy::url(&format!("{CSRS}?fieldSelector={selector}"))).call()?;

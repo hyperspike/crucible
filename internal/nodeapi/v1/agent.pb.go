@@ -2,7 +2,9 @@
 //
 // It's served by every node's crucible-agent, over TLS on port 7445, with a
 // server certificate from the cluster's machine CA. Callers need a client
-// certificate from the machine CA, in the group (O) crucible:node-admins.
+// certificate from the machine CA that isn't revoked, in the group (O)
+// crucible:node-admins, which may make every call, or crucible:node-viewers,
+// which may make those marked "Viewers too".
 //
 // It works whether or not kubelet and the API server do, which is when it's
 // needed most. A new field or call is added; one is never changed or reused.
@@ -749,6 +751,367 @@ func (x *EtcdSnapshotChunk) GetData() []byte {
 	return nil
 }
 
+type IssueCertificateRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A P-256 public key, as a SubjectPublicKeyInfo in DER.
+	PublicKey []byte `protobuf:"bytes,1,opt,name=public_key,json=publicKey,proto3" json:"public_key,omitempty"`
+	// The certificate's CN: letters, digits and -_.@, at most 64.
+	Name string `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	// "admin" or "viewer".
+	Role string `protobuf:"bytes,3,opt,name=role,proto3" json:"role,omitempty"`
+	// How long it lasts: at most a year, and no longer than the machine CA.
+	// 0 for 90 days.
+	LifeSeconds   uint64 `protobuf:"varint,4,opt,name=life_seconds,json=lifeSeconds,proto3" json:"life_seconds,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IssueCertificateRequest) Reset() {
+	*x = IssueCertificateRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[13]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IssueCertificateRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IssueCertificateRequest) ProtoMessage() {}
+
+func (x *IssueCertificateRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[13]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IssueCertificateRequest.ProtoReflect.Descriptor instead.
+func (*IssueCertificateRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{13}
+}
+
+func (x *IssueCertificateRequest) GetPublicKey() []byte {
+	if x != nil {
+		return x.PublicKey
+	}
+	return nil
+}
+
+func (x *IssueCertificateRequest) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *IssueCertificateRequest) GetRole() string {
+	if x != nil {
+		return x.Role
+	}
+	return ""
+}
+
+func (x *IssueCertificateRequest) GetLifeSeconds() uint64 {
+	if x != nil {
+		return x.LifeSeconds
+	}
+	return 0
+}
+
+type IssueCertificateResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// In PEM.
+	Certificate string `protobuf:"bytes,1,opt,name=certificate,proto3" json:"certificate,omitempty"`
+	// The machine CA, in PEM.
+	Ca            string `protobuf:"bytes,2,opt,name=ca,proto3" json:"ca,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *IssueCertificateResponse) Reset() {
+	*x = IssueCertificateResponse{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[14]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *IssueCertificateResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*IssueCertificateResponse) ProtoMessage() {}
+
+func (x *IssueCertificateResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[14]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use IssueCertificateResponse.ProtoReflect.Descriptor instead.
+func (*IssueCertificateResponse) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{14}
+}
+
+func (x *IssueCertificateResponse) GetCertificate() string {
+	if x != nil {
+		return x.Certificate
+	}
+	return ""
+}
+
+func (x *IssueCertificateResponse) GetCa() string {
+	if x != nil {
+		return x.Ca
+	}
+	return ""
+}
+
+type RevokeCertificatesRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Big-endian, as in the certificates. The caller's own can't be revoked.
+	SerialNumbers [][]byte `protobuf:"bytes,1,rep,name=serial_numbers,json=serialNumbers,proto3" json:"serial_numbers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevokeCertificatesRequest) Reset() {
+	*x = RevokeCertificatesRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[15]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevokeCertificatesRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevokeCertificatesRequest) ProtoMessage() {}
+
+func (x *RevokeCertificatesRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[15]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevokeCertificatesRequest.ProtoReflect.Descriptor instead.
+func (*RevokeCertificatesRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{15}
+}
+
+func (x *RevokeCertificatesRequest) GetSerialNumbers() [][]byte {
+	if x != nil {
+		return x.SerialNumbers
+	}
+	return nil
+}
+
+type RevocationList struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// An X.509 CRL from the machine CA, in DER. Empty if nothing's revoked.
+	Crl []byte `protobuf:"bytes,1,opt,name=crl,proto3" json:"crl,omitempty"`
+	// Its CRL number: a newer list has a higher one. 0 if there's none.
+	Number        uint64 `protobuf:"varint,2,opt,name=number,proto3" json:"number,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevocationList) Reset() {
+	*x = RevocationList{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[16]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevocationList) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevocationList) ProtoMessage() {}
+
+func (x *RevocationList) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[16]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevocationList.ProtoReflect.Descriptor instead.
+func (*RevocationList) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{16}
+}
+
+func (x *RevocationList) GetCrl() []byte {
+	if x != nil {
+		return x.Crl
+	}
+	return nil
+}
+
+func (x *RevocationList) GetNumber() uint64 {
+	if x != nil {
+		return x.Number
+	}
+	return 0
+}
+
+type PutRevocationsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// An X.509 CRL from the machine CA, in DER.
+	Crl           []byte `protobuf:"bytes,1,opt,name=crl,proto3" json:"crl,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PutRevocationsRequest) Reset() {
+	*x = PutRevocationsRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[17]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PutRevocationsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PutRevocationsRequest) ProtoMessage() {}
+
+func (x *PutRevocationsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[17]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PutRevocationsRequest.ProtoReflect.Descriptor instead.
+func (*PutRevocationsRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{17}
+}
+
+func (x *PutRevocationsRequest) GetCrl() []byte {
+	if x != nil {
+		return x.Crl
+	}
+	return nil
+}
+
+type PutRevocationsResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Whether the node's list changed.
+	Changed bool `protobuf:"varint,1,opt,name=changed,proto3" json:"changed,omitempty"`
+	// The number of the node's list, after.
+	Number        uint64 `protobuf:"varint,2,opt,name=number,proto3" json:"number,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PutRevocationsResponse) Reset() {
+	*x = PutRevocationsResponse{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[18]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PutRevocationsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PutRevocationsResponse) ProtoMessage() {}
+
+func (x *PutRevocationsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[18]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PutRevocationsResponse.ProtoReflect.Descriptor instead.
+func (*PutRevocationsResponse) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{18}
+}
+
+func (x *PutRevocationsResponse) GetChanged() bool {
+	if x != nil {
+		return x.Changed
+	}
+	return false
+}
+
+func (x *PutRevocationsResponse) GetNumber() uint64 {
+	if x != nil {
+		return x.Number
+	}
+	return 0
+}
+
+type RevocationsRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RevocationsRequest) Reset() {
+	*x = RevocationsRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[19]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RevocationsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RevocationsRequest) ProtoMessage() {}
+
+func (x *RevocationsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[19]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RevocationsRequest.ProtoReflect.Descriptor instead.
+func (*RevocationsRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{19}
+}
+
 var File_crucible_node_v1_agent_proto protoreflect.FileDescriptor
 
 const file_crucible_node_v1_agent_proto_rawDesc = "" +
@@ -797,13 +1160,37 @@ const file_crucible_node_v1_agent_proto_rawDesc = "" +
 	"\alearner\x18\x05 \x01(\bR\alearner\"\x15\n" +
 	"\x13EtcdSnapshotRequest\"'\n" +
 	"\x11EtcdSnapshotChunk\x12\x12\n" +
-	"\x04data\x18\x01 \x01(\fR\x04data2\xa0\x03\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"\x83\x01\n" +
+	"\x17IssueCertificateRequest\x12\x1d\n" +
+	"\n" +
+	"public_key\x18\x01 \x01(\fR\tpublicKey\x12\x12\n" +
+	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
+	"\x04role\x18\x03 \x01(\tR\x04role\x12!\n" +
+	"\flife_seconds\x18\x04 \x01(\x04R\vlifeSeconds\"L\n" +
+	"\x18IssueCertificateResponse\x12 \n" +
+	"\vcertificate\x18\x01 \x01(\tR\vcertificate\x12\x0e\n" +
+	"\x02ca\x18\x02 \x01(\tR\x02ca\"B\n" +
+	"\x19RevokeCertificatesRequest\x12%\n" +
+	"\x0eserial_numbers\x18\x01 \x03(\fR\rserialNumbers\":\n" +
+	"\x0eRevocationList\x12\x10\n" +
+	"\x03crl\x18\x01 \x01(\fR\x03crl\x12\x16\n" +
+	"\x06number\x18\x02 \x01(\x04R\x06number\")\n" +
+	"\x15PutRevocationsRequest\x12\x10\n" +
+	"\x03crl\x18\x01 \x01(\fR\x03crl\"J\n" +
+	"\x16PutRevocationsResponse\x12\x18\n" +
+	"\achanged\x18\x01 \x01(\bR\achanged\x12\x16\n" +
+	"\x06number\x18\x02 \x01(\x04R\x06number\"\x14\n" +
+	"\x12RevocationsRequest2\xac\x06\n" +
 	"\x05Agent\x12K\n" +
 	"\x06Status\x12\x1f.crucible.node.v1.StatusRequest\x1a .crucible.node.v1.StatusResponse\x12C\n" +
 	"\x04Logs\x12\x1d.crucible.node.v1.LogsRequest\x1a\x1a.crucible.node.v1.LogChunk0\x01\x12K\n" +
 	"\x06Reboot\x12\x1f.crucible.node.v1.RebootRequest\x1a .crucible.node.v1.RebootResponse\x12Z\n" +
 	"\vEtcdMembers\x12$.crucible.node.v1.EtcdMembersRequest\x1a%.crucible.node.v1.EtcdMembersResponse\x12\\\n" +
-	"\fEtcdSnapshot\x12%.crucible.node.v1.EtcdSnapshotRequest\x1a#.crucible.node.v1.EtcdSnapshotChunk0\x01B4Z2hyperspike.io/crucible/internal/nodeapi/v1;nodeapib\x06proto3"
+	"\fEtcdSnapshot\x12%.crucible.node.v1.EtcdSnapshotRequest\x1a#.crucible.node.v1.EtcdSnapshotChunk0\x01\x12i\n" +
+	"\x10IssueCertificate\x12).crucible.node.v1.IssueCertificateRequest\x1a*.crucible.node.v1.IssueCertificateResponse\x12c\n" +
+	"\x12RevokeCertificates\x12+.crucible.node.v1.RevokeCertificatesRequest\x1a .crucible.node.v1.RevocationList\x12c\n" +
+	"\x0ePutRevocations\x12'.crucible.node.v1.PutRevocationsRequest\x1a(.crucible.node.v1.PutRevocationsResponse\x12U\n" +
+	"\vRevocations\x12$.crucible.node.v1.RevocationsRequest\x1a .crucible.node.v1.RevocationListB4Z2hyperspike.io/crucible/internal/nodeapi/v1;nodeapib\x06proto3"
 
 var (
 	file_crucible_node_v1_agent_proto_rawDescOnce sync.Once
@@ -817,21 +1204,28 @@ func file_crucible_node_v1_agent_proto_rawDescGZIP() []byte {
 	return file_crucible_node_v1_agent_proto_rawDescData
 }
 
-var file_crucible_node_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 13)
+var file_crucible_node_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 20)
 var file_crucible_node_v1_agent_proto_goTypes = []any{
-	(*StatusRequest)(nil),       // 0: crucible.node.v1.StatusRequest
-	(*StatusResponse)(nil),      // 1: crucible.node.v1.StatusResponse
-	(*Release)(nil),             // 2: crucible.node.v1.Release
-	(*Service)(nil),             // 3: crucible.node.v1.Service
-	(*LogsRequest)(nil),         // 4: crucible.node.v1.LogsRequest
-	(*LogChunk)(nil),            // 5: crucible.node.v1.LogChunk
-	(*RebootRequest)(nil),       // 6: crucible.node.v1.RebootRequest
-	(*RebootResponse)(nil),      // 7: crucible.node.v1.RebootResponse
-	(*EtcdMembersRequest)(nil),  // 8: crucible.node.v1.EtcdMembersRequest
-	(*EtcdMembersResponse)(nil), // 9: crucible.node.v1.EtcdMembersResponse
-	(*EtcdMember)(nil),          // 10: crucible.node.v1.EtcdMember
-	(*EtcdSnapshotRequest)(nil), // 11: crucible.node.v1.EtcdSnapshotRequest
-	(*EtcdSnapshotChunk)(nil),   // 12: crucible.node.v1.EtcdSnapshotChunk
+	(*StatusRequest)(nil),             // 0: crucible.node.v1.StatusRequest
+	(*StatusResponse)(nil),            // 1: crucible.node.v1.StatusResponse
+	(*Release)(nil),                   // 2: crucible.node.v1.Release
+	(*Service)(nil),                   // 3: crucible.node.v1.Service
+	(*LogsRequest)(nil),               // 4: crucible.node.v1.LogsRequest
+	(*LogChunk)(nil),                  // 5: crucible.node.v1.LogChunk
+	(*RebootRequest)(nil),             // 6: crucible.node.v1.RebootRequest
+	(*RebootResponse)(nil),            // 7: crucible.node.v1.RebootResponse
+	(*EtcdMembersRequest)(nil),        // 8: crucible.node.v1.EtcdMembersRequest
+	(*EtcdMembersResponse)(nil),       // 9: crucible.node.v1.EtcdMembersResponse
+	(*EtcdMember)(nil),                // 10: crucible.node.v1.EtcdMember
+	(*EtcdSnapshotRequest)(nil),       // 11: crucible.node.v1.EtcdSnapshotRequest
+	(*EtcdSnapshotChunk)(nil),         // 12: crucible.node.v1.EtcdSnapshotChunk
+	(*IssueCertificateRequest)(nil),   // 13: crucible.node.v1.IssueCertificateRequest
+	(*IssueCertificateResponse)(nil),  // 14: crucible.node.v1.IssueCertificateResponse
+	(*RevokeCertificatesRequest)(nil), // 15: crucible.node.v1.RevokeCertificatesRequest
+	(*RevocationList)(nil),            // 16: crucible.node.v1.RevocationList
+	(*PutRevocationsRequest)(nil),     // 17: crucible.node.v1.PutRevocationsRequest
+	(*PutRevocationsResponse)(nil),    // 18: crucible.node.v1.PutRevocationsResponse
+	(*RevocationsRequest)(nil),        // 19: crucible.node.v1.RevocationsRequest
 }
 var file_crucible_node_v1_agent_proto_depIdxs = []int32{
 	2,  // 0: crucible.node.v1.StatusResponse.release:type_name -> crucible.node.v1.Release
@@ -842,13 +1236,21 @@ var file_crucible_node_v1_agent_proto_depIdxs = []int32{
 	6,  // 5: crucible.node.v1.Agent.Reboot:input_type -> crucible.node.v1.RebootRequest
 	8,  // 6: crucible.node.v1.Agent.EtcdMembers:input_type -> crucible.node.v1.EtcdMembersRequest
 	11, // 7: crucible.node.v1.Agent.EtcdSnapshot:input_type -> crucible.node.v1.EtcdSnapshotRequest
-	1,  // 8: crucible.node.v1.Agent.Status:output_type -> crucible.node.v1.StatusResponse
-	5,  // 9: crucible.node.v1.Agent.Logs:output_type -> crucible.node.v1.LogChunk
-	7,  // 10: crucible.node.v1.Agent.Reboot:output_type -> crucible.node.v1.RebootResponse
-	9,  // 11: crucible.node.v1.Agent.EtcdMembers:output_type -> crucible.node.v1.EtcdMembersResponse
-	12, // 12: crucible.node.v1.Agent.EtcdSnapshot:output_type -> crucible.node.v1.EtcdSnapshotChunk
-	8,  // [8:13] is the sub-list for method output_type
-	3,  // [3:8] is the sub-list for method input_type
+	13, // 8: crucible.node.v1.Agent.IssueCertificate:input_type -> crucible.node.v1.IssueCertificateRequest
+	15, // 9: crucible.node.v1.Agent.RevokeCertificates:input_type -> crucible.node.v1.RevokeCertificatesRequest
+	17, // 10: crucible.node.v1.Agent.PutRevocations:input_type -> crucible.node.v1.PutRevocationsRequest
+	19, // 11: crucible.node.v1.Agent.Revocations:input_type -> crucible.node.v1.RevocationsRequest
+	1,  // 12: crucible.node.v1.Agent.Status:output_type -> crucible.node.v1.StatusResponse
+	5,  // 13: crucible.node.v1.Agent.Logs:output_type -> crucible.node.v1.LogChunk
+	7,  // 14: crucible.node.v1.Agent.Reboot:output_type -> crucible.node.v1.RebootResponse
+	9,  // 15: crucible.node.v1.Agent.EtcdMembers:output_type -> crucible.node.v1.EtcdMembersResponse
+	12, // 16: crucible.node.v1.Agent.EtcdSnapshot:output_type -> crucible.node.v1.EtcdSnapshotChunk
+	14, // 17: crucible.node.v1.Agent.IssueCertificate:output_type -> crucible.node.v1.IssueCertificateResponse
+	16, // 18: crucible.node.v1.Agent.RevokeCertificates:output_type -> crucible.node.v1.RevocationList
+	18, // 19: crucible.node.v1.Agent.PutRevocations:output_type -> crucible.node.v1.PutRevocationsResponse
+	16, // 20: crucible.node.v1.Agent.Revocations:output_type -> crucible.node.v1.RevocationList
+	12, // [12:21] is the sub-list for method output_type
+	3,  // [3:12] is the sub-list for method input_type
 	3,  // [3:3] is the sub-list for extension type_name
 	3,  // [3:3] is the sub-list for extension extendee
 	0,  // [0:3] is the sub-list for field type_name
@@ -865,7 +1267,7 @@ func file_crucible_node_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_crucible_node_v1_agent_proto_rawDesc), len(file_crucible_node_v1_agent_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   13,
+			NumMessages:   20,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
