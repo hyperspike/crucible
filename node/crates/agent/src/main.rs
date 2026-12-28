@@ -19,6 +19,7 @@ mod kubeadm;
 mod orders;
 mod recovery;
 mod restore;
+mod revocation;
 mod upgrade;
 
 use std::fs;

@@ -2,7 +2,9 @@
 //
 // It's served by every node's crucible-agent, over TLS on port 7445, with a
 // server certificate from the cluster's machine CA. Callers need a client
-// certificate from the machine CA, in the group (O) crucible:node-admins.
+// certificate from the machine CA that isn't revoked, in the group (O)
+// crucible:node-admins, which may make every call, or crucible:node-viewers,
+// which may make those marked "Viewers too".
 //
 // It works whether or not kubelet and the API server do, which is when it's
 // needed most. A new field or call is added; one is never changed or reused.
@@ -28,31 +30,49 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	Agent_Status_FullMethodName       = "/crucible.node.v1.Agent/Status"
-	Agent_Logs_FullMethodName         = "/crucible.node.v1.Agent/Logs"
-	Agent_Reboot_FullMethodName       = "/crucible.node.v1.Agent/Reboot"
-	Agent_EtcdMembers_FullMethodName  = "/crucible.node.v1.Agent/EtcdMembers"
-	Agent_EtcdSnapshot_FullMethodName = "/crucible.node.v1.Agent/EtcdSnapshot"
+	Agent_Status_FullMethodName             = "/crucible.node.v1.Agent/Status"
+	Agent_Logs_FullMethodName               = "/crucible.node.v1.Agent/Logs"
+	Agent_Reboot_FullMethodName             = "/crucible.node.v1.Agent/Reboot"
+	Agent_EtcdMembers_FullMethodName        = "/crucible.node.v1.Agent/EtcdMembers"
+	Agent_EtcdSnapshot_FullMethodName       = "/crucible.node.v1.Agent/EtcdSnapshot"
+	Agent_IssueCertificate_FullMethodName   = "/crucible.node.v1.Agent/IssueCertificate"
+	Agent_RevokeCertificates_FullMethodName = "/crucible.node.v1.Agent/RevokeCertificates"
+	Agent_PutRevocations_FullMethodName     = "/crucible.node.v1.Agent/PutRevocations"
+	Agent_Revocations_FullMethodName        = "/crucible.node.v1.Agent/Revocations"
 )
 
 // AgentClient is the client API for Agent service.
 //
 // For semantics around ctx use and closing/ending streaming RPCs, please refer to https://pkg.go.dev/google.golang.org/grpc/?tab=doc#ClientConn.NewStream.
 type AgentClient interface {
-	// What the node runs: its release, boot slot and services.
+	// Viewers too. What the node runs: its release, boot slot and services.
 	Status(ctx context.Context, in *StatusRequest, opts ...grpc.CallOption) (*StatusResponse, error)
-	// A service's log, or the kernel's ("kernel"), from crucible-init's ring
+	// Viewers too. A service's log, or the kernel's ("kernel"), from crucible-init's ring
 	// buffer, and then what's added, if follow is set.
 	Logs(ctx context.Context, in *LogsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[LogChunk], error)
 	// Reboots through the firmware, optionally into the other slot once.
 	Reboot(ctx context.Context, in *RebootRequest, opts ...grpc.CallOption) (*RebootResponse, error)
-	// Control-plane nodes only: etcd's members, as this node's member sees them.
+	// Viewers too. Control-plane nodes only: etcd's members, as this node's
+	// member sees them.
 	EtcdMembers(ctx context.Context, in *EtcdMembersRequest, opts ...grpc.CallOption) (*EtcdMembersResponse, error)
 	// Control-plane nodes only: a snapshot of etcd, in pieces, as etcdctl
 	// snapshot save writes it. etcd's own hash, at its end, is checked as it's
 	// sent: a stream that ends without an error is the whole snapshot. It holds
 	// every Secret in the cluster, in the clear.
 	EtcdSnapshot(ctx context.Context, in *EtcdSnapshotRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[EtcdSnapshotChunk], error)
+	// Control-plane nodes only, which hold the machine CA's key: a certificate
+	// from it for someone's key, in one of the API's groups.
+	IssueCertificate(ctx context.Context, in *IssueCertificateRequest, opts ...grpc.CallOption) (*IssueCertificateResponse, error)
+	// Control-plane nodes only: revokes certificates, by serial number, with a
+	// new revocation list. The other nodes get it with PutRevocations, or within
+	// a minute or so through their Nodes, if the API server works.
+	RevokeCertificates(ctx context.Context, in *RevokeCertificatesRequest, opts ...grpc.CallOption) (*RevocationList, error)
+	// Gives the node a revocation list, which it keeps if the machine CA signed
+	// it and it's newer than the node's. A control-plane node merges it with
+	// its own.
+	PutRevocations(ctx context.Context, in *PutRevocationsRequest, opts ...grpc.CallOption) (*PutRevocationsResponse, error)
+	// Viewers too. The node's revocation list.
+	Revocations(ctx context.Context, in *RevocationsRequest, opts ...grpc.CallOption) (*RevocationList, error)
 }
 
 type agentClient struct {
@@ -131,24 +151,78 @@ func (c *agentClient) EtcdSnapshot(ctx context.Context, in *EtcdSnapshotRequest,
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Agent_EtcdSnapshotClient = grpc.ServerStreamingClient[EtcdSnapshotChunk]
 
+func (c *agentClient) IssueCertificate(ctx context.Context, in *IssueCertificateRequest, opts ...grpc.CallOption) (*IssueCertificateResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(IssueCertificateResponse)
+	err := c.cc.Invoke(ctx, Agent_IssueCertificate_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentClient) RevokeCertificates(ctx context.Context, in *RevokeCertificatesRequest, opts ...grpc.CallOption) (*RevocationList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevocationList)
+	err := c.cc.Invoke(ctx, Agent_RevokeCertificates_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentClient) PutRevocations(ctx context.Context, in *PutRevocationsRequest, opts ...grpc.CallOption) (*PutRevocationsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PutRevocationsResponse)
+	err := c.cc.Invoke(ctx, Agent_PutRevocations_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentClient) Revocations(ctx context.Context, in *RevocationsRequest, opts ...grpc.CallOption) (*RevocationList, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RevocationList)
+	err := c.cc.Invoke(ctx, Agent_Revocations_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServer is the server API for Agent service.
 // All implementations must embed UnimplementedAgentServer
 // for forward compatibility.
 type AgentServer interface {
-	// What the node runs: its release, boot slot and services.
+	// Viewers too. What the node runs: its release, boot slot and services.
 	Status(context.Context, *StatusRequest) (*StatusResponse, error)
-	// A service's log, or the kernel's ("kernel"), from crucible-init's ring
+	// Viewers too. A service's log, or the kernel's ("kernel"), from crucible-init's ring
 	// buffer, and then what's added, if follow is set.
 	Logs(*LogsRequest, grpc.ServerStreamingServer[LogChunk]) error
 	// Reboots through the firmware, optionally into the other slot once.
 	Reboot(context.Context, *RebootRequest) (*RebootResponse, error)
-	// Control-plane nodes only: etcd's members, as this node's member sees them.
+	// Viewers too. Control-plane nodes only: etcd's members, as this node's
+	// member sees them.
 	EtcdMembers(context.Context, *EtcdMembersRequest) (*EtcdMembersResponse, error)
 	// Control-plane nodes only: a snapshot of etcd, in pieces, as etcdctl
 	// snapshot save writes it. etcd's own hash, at its end, is checked as it's
 	// sent: a stream that ends without an error is the whole snapshot. It holds
 	// every Secret in the cluster, in the clear.
 	EtcdSnapshot(*EtcdSnapshotRequest, grpc.ServerStreamingServer[EtcdSnapshotChunk]) error
+	// Control-plane nodes only, which hold the machine CA's key: a certificate
+	// from it for someone's key, in one of the API's groups.
+	IssueCertificate(context.Context, *IssueCertificateRequest) (*IssueCertificateResponse, error)
+	// Control-plane nodes only: revokes certificates, by serial number, with a
+	// new revocation list. The other nodes get it with PutRevocations, or within
+	// a minute or so through their Nodes, if the API server works.
+	RevokeCertificates(context.Context, *RevokeCertificatesRequest) (*RevocationList, error)
+	// Gives the node a revocation list, which it keeps if the machine CA signed
+	// it and it's newer than the node's. A control-plane node merges it with
+	// its own.
+	PutRevocations(context.Context, *PutRevocationsRequest) (*PutRevocationsResponse, error)
+	// Viewers too. The node's revocation list.
+	Revocations(context.Context, *RevocationsRequest) (*RevocationList, error)
 	mustEmbedUnimplementedAgentServer()
 }
 
@@ -173,6 +247,18 @@ func (UnimplementedAgentServer) EtcdMembers(context.Context, *EtcdMembersRequest
 }
 func (UnimplementedAgentServer) EtcdSnapshot(*EtcdSnapshotRequest, grpc.ServerStreamingServer[EtcdSnapshotChunk]) error {
 	return status.Error(codes.Unimplemented, "method EtcdSnapshot not implemented")
+}
+func (UnimplementedAgentServer) IssueCertificate(context.Context, *IssueCertificateRequest) (*IssueCertificateResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method IssueCertificate not implemented")
+}
+func (UnimplementedAgentServer) RevokeCertificates(context.Context, *RevokeCertificatesRequest) (*RevocationList, error) {
+	return nil, status.Error(codes.Unimplemented, "method RevokeCertificates not implemented")
+}
+func (UnimplementedAgentServer) PutRevocations(context.Context, *PutRevocationsRequest) (*PutRevocationsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PutRevocations not implemented")
+}
+func (UnimplementedAgentServer) Revocations(context.Context, *RevocationsRequest) (*RevocationList, error) {
+	return nil, status.Error(codes.Unimplemented, "method Revocations not implemented")
 }
 func (UnimplementedAgentServer) mustEmbedUnimplementedAgentServer() {}
 func (UnimplementedAgentServer) testEmbeddedByValue()               {}
@@ -271,6 +357,78 @@ func _Agent_EtcdSnapshot_Handler(srv interface{}, stream grpc.ServerStream) erro
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Agent_EtcdSnapshotServer = grpc.ServerStreamingServer[EtcdSnapshotChunk]
 
+func _Agent_IssueCertificate_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(IssueCertificateRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).IssueCertificate(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_IssueCertificate_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).IssueCertificate(ctx, req.(*IssueCertificateRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Agent_RevokeCertificates_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RevokeCertificatesRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).RevokeCertificates(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_RevokeCertificates_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).RevokeCertificates(ctx, req.(*RevokeCertificatesRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Agent_PutRevocations_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PutRevocationsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).PutRevocations(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_PutRevocations_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).PutRevocations(ctx, req.(*PutRevocationsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Agent_Revocations_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RevocationsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).Revocations(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_Revocations_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).Revocations(ctx, req.(*RevocationsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Agent_ServiceDesc is the grpc.ServiceDesc for Agent service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -289,6 +447,22 @@ var Agent_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "EtcdMembers",
 			Handler:    _Agent_EtcdMembers_Handler,
+		},
+		{
+			MethodName: "IssueCertificate",
+			Handler:    _Agent_IssueCertificate_Handler,
+		},
+		{
+			MethodName: "RevokeCertificates",
+			Handler:    _Agent_RevokeCertificates_Handler,
+		},
+		{
+			MethodName: "PutRevocations",
+			Handler:    _Agent_PutRevocations_Handler,
+		},
+		{
+			MethodName: "Revocations",
+			Handler:    _Agent_Revocations_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

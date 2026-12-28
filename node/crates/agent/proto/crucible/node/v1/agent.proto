@@ -2,7 +2,9 @@
 //
 // It's served by every node's crucible-agent, over TLS on port 7445, with a
 // server certificate from the cluster's machine CA. Callers need a client
-// certificate from the machine CA, in the group (O) crucible:node-admins.
+// certificate from the machine CA that isn't revoked, in the group (O)
+// crucible:node-admins, which may make every call, or crucible:node-viewers,
+// which may make those marked "Viewers too".
 //
 // It works whether or not kubelet and the API server do, which is when it's
 // needed most. A new field or call is added; one is never changed or reused.
@@ -14,20 +16,34 @@ package crucible.node.v1;
 option go_package = "hyperspike.io/crucible/internal/nodeapi/v1;nodeapi";
 
 service Agent {
-  // What the node runs: its release, boot slot and services.
+  // Viewers too. What the node runs: its release, boot slot and services.
   rpc Status(StatusRequest) returns (StatusResponse);
-  // A service's log, or the kernel's ("kernel"), from crucible-init's ring
+  // Viewers too. A service's log, or the kernel's ("kernel"), from crucible-init's ring
   // buffer, and then what's added, if follow is set.
   rpc Logs(LogsRequest) returns (stream LogChunk);
   // Reboots through the firmware, optionally into the other slot once.
   rpc Reboot(RebootRequest) returns (RebootResponse);
-  // Control-plane nodes only: etcd's members, as this node's member sees them.
+  // Viewers too. Control-plane nodes only: etcd's members, as this node's
+  // member sees them.
   rpc EtcdMembers(EtcdMembersRequest) returns (EtcdMembersResponse);
   // Control-plane nodes only: a snapshot of etcd, in pieces, as etcdctl
   // snapshot save writes it. etcd's own hash, at its end, is checked as it's
   // sent: a stream that ends without an error is the whole snapshot. It holds
   // every Secret in the cluster, in the clear.
   rpc EtcdSnapshot(EtcdSnapshotRequest) returns (stream EtcdSnapshotChunk);
+  // Control-plane nodes only, which hold the machine CA's key: a certificate
+  // from it for someone's key, in one of the API's groups.
+  rpc IssueCertificate(IssueCertificateRequest) returns (IssueCertificateResponse);
+  // Control-plane nodes only: revokes certificates, by serial number, with a
+  // new revocation list. The other nodes get it with PutRevocations, or within
+  // a minute or so through their Nodes, if the API server works.
+  rpc RevokeCertificates(RevokeCertificatesRequest) returns (RevocationList);
+  // Gives the node a revocation list, which it keeps if the machine CA signed
+  // it and it's newer than the node's. A control-plane node merges it with
+  // its own.
+  rpc PutRevocations(PutRevocationsRequest) returns (PutRevocationsResponse);
+  // Viewers too. The node's revocation list.
+  rpc Revocations(RevocationsRequest) returns (RevocationList);
 }
 
 message StatusRequest {}
@@ -112,3 +128,48 @@ message EtcdSnapshotRequest {}
 message EtcdSnapshotChunk {
   bytes data = 1;
 }
+
+message IssueCertificateRequest {
+  // A P-256 public key, as a SubjectPublicKeyInfo in DER.
+  bytes public_key = 1;
+  // The certificate's CN: letters, digits and -_.@, at most 64.
+  string name = 2;
+  // "admin" or "viewer".
+  string role = 3;
+  // How long it lasts: at most a year, and no longer than the machine CA.
+  // 0 for 90 days.
+  uint64 life_seconds = 4;
+}
+
+message IssueCertificateResponse {
+  // In PEM.
+  string certificate = 1;
+  // The machine CA, in PEM.
+  string ca = 2;
+}
+
+message RevokeCertificatesRequest {
+  // Big-endian, as in the certificates. The caller's own can't be revoked.
+  repeated bytes serial_numbers = 1;
+}
+
+message RevocationList {
+  // An X.509 CRL from the machine CA, in DER. Empty if nothing's revoked.
+  bytes crl = 1;
+  // Its CRL number: a newer list has a higher one. 0 if there's none.
+  uint64 number = 2;
+}
+
+message PutRevocationsRequest {
+  // An X.509 CRL from the machine CA, in DER.
+  bytes crl = 1;
+}
+
+message PutRevocationsResponse {
+  // Whether the node's list changed.
+  bool changed = 1;
+  // The number of the node's list, after.
+  uint64 number = 2;
+}
+
+message RevocationsRequest {}

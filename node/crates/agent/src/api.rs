@@ -3,9 +3,10 @@
 //!
 //! It's for when Kubernetes doesn't work, so it needs nothing of it: the
 //! server's certificate and the CA its callers' are checked against are on
-//! /var (see identity). Only a client certificate from the machine CA, for the
-//! group NODE_ADMINS, may call it. Nodes' own certificates are for serving, so
-//! a node can't call another's.
+//! /var (see identity). Only a client certificate from the machine CA that
+//! isn't revoked (see revocation), in the group NODE_ADMINS, may make every
+//! call; one in NODE_VIEWERS, those that only read and hold no secret. Nodes'
+//! own certificates are for serving, so a node can't call another's.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -28,7 +29,9 @@ use tonic::{Request, Response, Status};
 use x509_cert::Certificate;
 use x509_cert::der::{Decode, DecodePem};
 
+use crate::ca::Ca;
 use crate::identity::{self, Identity};
+use crate::revocation::{self, Store};
 use crate::{Result, ca, etcd, log, upgrade};
 
 pub mod pb {
@@ -44,6 +47,8 @@ const CHUNK: usize = 64 << 10;
 /// A snapshot of a large etcd takes a while.
 const SNAPSHOT_TIME: Duration = Duration::from_secs(30 * 60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
+/// How long a certificate from IssueCertificate lasts, unless asked otherwise.
+const DEFAULT_LIFE: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 
 /// What the API reads and does on the node, apart from the API itself, so that
 /// it can be tested without crucible-init, the TPM or etcd.
@@ -55,6 +60,8 @@ pub trait Host: Send + Sync + 'static {
     fn reboot(&self, slot: &str, by: &str) -> std::result::Result<(), Status>;
     fn etcd_members(&self) -> std::result::Result<Vec<pb::EtcdMember>, Status>;
     fn etcd_snapshot(&self, out: &mut dyn Write) -> std::result::Result<(), Status>;
+    /// The machine CA, with its key: control-plane nodes only.
+    fn machine_ca(&self) -> std::result::Result<Ca, Status>;
 }
 
 /// Where a stream's pieces go, from a thread that may block.
@@ -90,6 +97,7 @@ pub fn start(machine: &Machine, control_plane: bool) -> Result<()> {
     let addresses: Vec<IpAddr> =
         machine.network.interfaces.iter().flat_map(|i| i.addresses.iter().map(|a| a.address)).collect();
     let host = Arc::new(NodeHost::new(&node, control_plane));
+    let revocations = revocation::store(control_plane);
     thread::Builder::new().name("api".into()).spawn(move || {
         let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build() {
             Ok(runtime) => runtime,
@@ -124,7 +132,7 @@ pub fn start(machine: &Machine, control_plane: bool) -> Result<()> {
             let served = runtime.block_on(async {
                 let incoming = TcpIncoming::bind(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), PORT))
                     .map_err(|e| format!("listen on {PORT}: {e}"))?;
-                serve(host.clone(), &identity, incoming, tokio::time::sleep(wait)).await
+                serve(host.clone(), revocations, &identity, incoming, tokio::time::sleep(wait)).await
             });
             if let Err(e) = served {
                 log(&format!("the agent's API stopped: {e}"));
@@ -160,6 +168,7 @@ fn usable(identity: &Identity) -> bool {
 
 pub async fn serve(
     host: Arc<dyn Host>,
+    revocations: &'static Store,
     identity: &Identity,
     incoming: TcpIncoming,
     until: impl Future<Output = ()>,
@@ -171,7 +180,7 @@ pub async fn serve(
         .tls_config(tls)
         .map_err(|e| e.to_string())?
         .timeout(SNAPSHOT_TIME)
-        .add_service(AgentServer::new(Api { host }))
+        .add_service(AgentServer::new(Api { host, revocations, ca: identity.ca.clone() }))
         .serve_with_incoming_shutdown(incoming, until)
         .await
         .map_err(|e| e.to_string())
@@ -179,21 +188,82 @@ pub async fn serve(
 
 struct Api {
     host: Arc<dyn Host>,
+    revocations: &'static Store,
+    /// The machine CA, which signs revocation lists.
+    ca: String,
 }
 
-/// Who called, if they may: the subject of a client certificate from the
-/// machine CA, which TLS has checked, in the group NODE_ADMINS.
-fn authorize<T>(request: &Request<T>) -> std::result::Result<String, Status> {
-    let certificates = request.peer_certs().ok_or_else(|| Status::unauthenticated("no client certificate"))?;
-    let leaf = certificates.first().ok_or_else(|| Status::unauthenticated("no client certificate"))?;
-    let leaf = Certificate::from_der(leaf.as_ref()).map_err(|_| Status::unauthenticated("a malformed certificate"))?;
-    let subject = leaf.tbs_certificate().subject().to_string();
-    let group = format!("O={}", ca::NODE_ADMINS);
-    if !subject.split(',').any(|part| part == group) {
-        return Err(Status::permission_denied(format!("{subject} isn't one of {}", ca::NODE_ADMINS)));
+/// What a call needs of its caller.
+#[derive(Clone, Copy, PartialEq)]
+enum Need {
+    /// It only reads, and nothing it reads is secret.
+    View,
+    Admin,
+}
+
+/// Who called.
+struct Caller {
+    /// The subject of their certificate, and where they called from.
+    by: String,
+    serial: Vec<u8>,
+}
+
+impl Api {
+    /// Who called, if they may: a client certificate from the machine CA,
+    /// which TLS has checked, that isn't revoked and is in a group that may
+    /// make the call.
+    fn authorize<T>(&self, request: &Request<T>, need: Need) -> std::result::Result<Caller, Status> {
+        let certificates = request.peer_certs().ok_or_else(|| Status::unauthenticated("no client certificate"))?;
+        let leaf = certificates.first().ok_or_else(|| Status::unauthenticated("no client certificate"))?;
+        let leaf =
+            Certificate::from_der(leaf.as_ref()).map_err(|_| Status::unauthenticated("a malformed certificate"))?;
+        let tbs = leaf.tbs_certificate();
+        let subject = tbs.subject().to_string();
+        let serial = revocation::serial(tbs.serial_number().as_bytes());
+        if self.revocations.revoked(&self.ca, &serial) {
+            return Err(Status::unauthenticated(format!("the certificate of {subject} is revoked")));
+        }
+        // Each attribute on its own: a name can have a comma in it.
+        let groups: Vec<String> = tbs.subject().iter().map(ToString::to_string).collect();
+        let is = |group: &str| groups.iter().any(|g| *g == format!("O={group}"));
+        let may = is(ca::NODE_ADMINS) || (need == Need::View && is(ca::NODE_VIEWERS));
+        if !may {
+            let wanted = if need == Need::View {
+                format!("{} or {}", ca::NODE_ADMINS, ca::NODE_VIEWERS)
+            } else {
+                ca::NODE_ADMINS.to_string()
+            };
+            return Err(Status::permission_denied(format!("{subject} isn't one of {wanted}")));
+        }
+        let from = request.remote_addr().map_or_else(|| "somewhere".into(), |a| a.ip().to_canonical().to_string());
+        Ok(Caller { by: format!("{subject}, from {from}"), serial })
     }
-    let from = request.remote_addr().map_or_else(|| "somewhere".into(), |a| a.ip().to_canonical().to_string());
-    Ok(format!("{subject}, from {from}"))
+
+    fn list(&self) -> std::result::Result<pb::RevocationList, Status> {
+        let current = self.revocations.current(&self.ca).map_err(|e| Status::internal(e.to_string()))?;
+        Ok(current.map_or_else(
+            || pb::RevocationList { crl: Vec::new(), number: 0 },
+            |list| pb::RevocationList { crl: der(&list.pem), number: list.number },
+        ))
+    }
+}
+
+/// A list's DER, from the PEM it was written in after it was checked.
+fn der(pem: &str) -> Vec<u8> {
+    use x509_cert::crl::CertificateList;
+    use x509_cert::der::Encode;
+    CertificateList::<x509_cert::certificate::Rfc5280>::from_pem(pem.as_bytes())
+        .and_then(|l| l.to_der())
+        .unwrap_or_default()
+}
+
+/// The group of a role, as IssueCertificate names it.
+fn group(role: &str) -> std::result::Result<&'static str, Status> {
+    match role {
+        "admin" => Ok(ca::NODE_ADMINS),
+        "viewer" => Ok(ca::NODE_VIEWERS),
+        _ => Err(Status::invalid_argument(format!("{role:?} isn't a role: admin or viewer"))),
+    }
 }
 
 type Stream<T> = Pin<Box<dyn tokio_stream::Stream<Item = std::result::Result<T, Status>> + Send>>;
@@ -228,13 +298,13 @@ impl Agent for Api {
         &self,
         request: Request<pb::StatusRequest>,
     ) -> std::result::Result<Response<pb::StatusResponse>, Status> {
-        authorize(&request)?;
+        self.authorize(&request, Need::View)?;
         let host = self.host.clone();
         Ok(Response::new(blocking(move || host.status()).await?))
     }
 
     async fn logs(&self, request: Request<pb::LogsRequest>) -> std::result::Result<Response<Self::LogsStream>, Status> {
-        authorize(&request)?;
+        self.authorize(&request, Need::View)?;
         let pb::LogsRequest { service, follow } = request.into_inner();
         if service != "kernel" && !is_service_name(&service) {
             return Err(Status::invalid_argument(format!("{service:?} isn't a service's name")));
@@ -247,7 +317,7 @@ impl Agent for Api {
         &self,
         request: Request<pb::RebootRequest>,
     ) -> std::result::Result<Response<pb::RebootResponse>, Status> {
-        let by = authorize(&request)?;
+        let by = self.authorize(&request, Need::Admin)?.by;
         let slot = request.into_inner().slot.to_ascii_lowercase();
         let host = self.host.clone();
         blocking(move || host.reboot(&slot, &by)).await?;
@@ -258,7 +328,7 @@ impl Agent for Api {
         &self,
         request: Request<pb::EtcdMembersRequest>,
     ) -> std::result::Result<Response<pb::EtcdMembersResponse>, Status> {
-        authorize(&request)?;
+        self.authorize(&request, Need::View)?;
         let host = self.host.clone();
         Ok(Response::new(pb::EtcdMembersResponse { members: blocking(move || host.etcd_members()).await? }))
     }
@@ -267,7 +337,7 @@ impl Agent for Api {
         &self,
         request: Request<pb::EtcdSnapshotRequest>,
     ) -> std::result::Result<Response<Self::EtcdSnapshotStream>, Status> {
-        let by = authorize(&request)?;
+        let by = self.authorize(&request, Need::Admin)?.by;
         log(&format!("a snapshot of etcd, through the agent's API, for {by}"));
         let host = self.host.clone();
         Ok(Response::new(stream(
@@ -278,6 +348,85 @@ impl Agent for Api {
             },
             |data| pb::EtcdSnapshotChunk { data },
         )))
+    }
+
+    async fn issue_certificate(
+        &self,
+        request: Request<pb::IssueCertificateRequest>,
+    ) -> std::result::Result<Response<pb::IssueCertificateResponse>, Status> {
+        let by = self.authorize(&request, Need::Admin)?.by;
+        let pb::IssueCertificateRequest { public_key, name, role, life_seconds } = request.into_inner();
+        let group = group(&role)?;
+        let life = if life_seconds == 0 { DEFAULT_LIFE } else { Duration::from_secs(life_seconds) };
+        if life > ca::MOST_LIFE || life < HOUR {
+            return Err(Status::invalid_argument("a certificate lasts from an hour to a year"));
+        }
+        let host = self.host.clone();
+        let (certificate, ca) = blocking(move || {
+            let ca = host.machine_ca()?;
+            let certificate = ca
+                .member(&public_key, &name, group, SystemTime::now(), life)
+                .map_err(|e| Status::invalid_argument(e.to_string()))?;
+            log(&format!("issued a certificate for {name}, in {group}, for {}h, for {by}", life.as_secs() / 3600));
+            Ok((certificate, ca.certificate))
+        })
+        .await?;
+        Ok(Response::new(pb::IssueCertificateResponse { certificate, ca }))
+    }
+
+    async fn revoke_certificates(
+        &self,
+        request: Request<pb::RevokeCertificatesRequest>,
+    ) -> std::result::Result<Response<pb::RevocationList>, Status> {
+        let caller = self.authorize(&request, Need::Admin)?;
+        let serials: Vec<Vec<u8>> = request.into_inner().serial_numbers.iter().map(|s| revocation::serial(s)).collect();
+        if serials.is_empty() || serials.iter().any(Vec::is_empty) {
+            return Err(Status::invalid_argument("no serial numbers to revoke"));
+        }
+        if serials.contains(&caller.serial) {
+            return Err(Status::invalid_argument("that's the certificate you called with: revoke it with another"));
+        }
+        let (host, revocations) = (self.host.clone(), self.revocations);
+        let list = blocking(move || {
+            let ca = host.machine_ca()?;
+            let list = revocations
+                .revoke(&ca, &serials, SystemTime::now())
+                .map_err(|e| Status::failed_precondition(e.to_string()))?;
+            let hex: Vec<String> = serials.iter().map(|s| crate::handover::hex(s)).collect();
+            log(&format!("revoked the certificates {}, for {}", hex.join(", "), caller.by));
+            Ok(list)
+        })
+        .await?;
+        Ok(Response::new(pb::RevocationList { crl: der(&list.pem), number: list.number }))
+    }
+
+    async fn put_revocations(
+        &self,
+        request: Request<pb::PutRevocationsRequest>,
+    ) -> std::result::Result<Response<pb::PutRevocationsResponse>, Status> {
+        self.authorize(&request, Need::Admin)?;
+        let crl = request.into_inner().crl;
+        let (host, revocations, trusted) = (self.host.clone(), self.revocations, self.ca.clone());
+        let changed = blocking(move || {
+            let offered = revocation::List::parse_der(&crl, &trusted)
+                .map_err(|e| Status::invalid_argument(format!("that revocation list: {e}")))?;
+            let changed = match host.machine_ca() {
+                Ok(ca) => revocations.merge(&ca, &offered.pem, SystemTime::now()),
+                Err(_) => revocations.offer(&trusted, &offered.pem),
+            };
+            changed.map_err(|e| Status::internal(e.to_string()))
+        })
+        .await?;
+        let number = self.list()?.number;
+        Ok(Response::new(pb::PutRevocationsResponse { changed, number }))
+    }
+
+    async fn revocations(
+        &self,
+        request: Request<pb::RevocationsRequest>,
+    ) -> std::result::Result<Response<pb::RevocationList>, Status> {
+        self.authorize(&request, Need::View)?;
+        Ok(Response::new(self.list()?))
     }
 }
 
@@ -418,6 +567,13 @@ impl Host for NodeHost {
             .map_err(|e| Status::aborted(e.to_string()))?;
         Ok(())
     }
+
+    fn machine_ca(&self) -> std::result::Result<Ca, Status> {
+        self.control_plane()?;
+        ca::machine()
+            .map_err(|e| unavailable(format!("the machine CA: {e}")))?
+            .ok_or_else(|| Status::failed_precondition("this cluster has no machine CA"))
+    }
 }
 
 /// backup::snapshot takes a Write that's Sized.
@@ -517,9 +673,9 @@ mod tests {
     use super::*;
     use crate::ca::Ca;
 
-    #[derive(Default)]
     struct Fake {
         rebooted: Mutex<Vec<String>>,
+        ca: Ca,
     }
 
     impl Host for Fake {
@@ -544,6 +700,10 @@ mod tests {
         fn etcd_snapshot(&self, out: &mut dyn Write) -> std::result::Result<(), Status> {
             out.write_all(&vec![7; 3 * CHUNK + 5]).map_err(|e| Status::aborted(e.to_string()))
         }
+
+        fn machine_ca(&self) -> std::result::Result<Ca, Status> {
+            Ok(Ca { certificate: self.ca.certificate.clone(), key: self.ca.key.clone() })
+        }
     }
 
     fn key_pem(key: &SigningKey) -> Zeroizing<String> {
@@ -558,10 +718,19 @@ mod tests {
         } else {
             ca.client(&(*key.verifying_key()).into(), subject, SystemTime::now(), HOUR).unwrap()
         };
+        client_with(ca, port, &certificate, &key).await
+    }
+
+    async fn client_with(
+        ca: &Ca,
+        port: u16,
+        certificate: &str,
+        key: &SigningKey,
+    ) -> pb::agent_client::AgentClient<Channel> {
         let tls = ClientTlsConfig::new()
             .domain_name("w1")
             .ca_certificate(TlsCertificate::from_pem(&ca.certificate))
-            .identity(TlsIdentity::from_pem(certificate, key_pem(&key).as_bytes()));
+            .identity(TlsIdentity::from_pem(certificate, key_pem(key).as_bytes()));
         let channel = Channel::from_shared(format!("https://127.0.0.1:{port}"))
             .unwrap()
             .tls_config(tls)
@@ -570,6 +739,10 @@ mod tests {
             .await
             .unwrap();
         pb::agent_client::AgentClient::new(channel)
+    }
+
+    fn serial_of(certificate: &str) -> Vec<u8> {
+        revocation::serial(Certificate::from_pem(certificate).unwrap().tbs_certificate().serial_number().as_bytes())
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -581,11 +754,18 @@ mod tests {
         let identity = Identity { certificate, key: key_pem(&key), ca: ca.certificate.clone() };
         let port = free_port();
         let incoming = TcpIncoming::bind(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
-        let fake = Arc::new(Fake::default());
+        let fake = Arc::new(Fake {
+            rebooted: Mutex::default(),
+            ca: Ca { certificate: ca.certificate.clone(), key: ca.key.clone() },
+        });
         let host: Arc<dyn Host> = fake.clone();
+        let dir = std::env::temp_dir().join(format!("crucible-api-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let revocations: &'static Store = Box::leak(Box::new(Store::at(dir.join("list.crl"))));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let server = tokio::spawn(async move {
-            serve(host, &identity, incoming, async {
+            serve(host, revocations, &identity, incoming, async {
                 let _ = stopped.await;
             })
             .await
@@ -620,6 +800,68 @@ mod tests {
         let mut other = client(&ca, port, "CN=someone,O=crucible:other").await;
         assert_eq!(other.status(pb::StatusRequest {}).await.unwrap_err().code(), tonic::Code::PermissionDenied);
         assert_eq!(fake.rebooted.lock().unwrap().len(), 1);
+        // A name with a comma in it isn't a group.
+        let mut sly = client(&ca, port, "CN=a\\,O=crucible:node-admins,O=crucible:other").await;
+        assert_eq!(sly.status(pb::StatusRequest {}).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+
+        // A viewer, from IssueCertificate, reads and does nothing else.
+        let viewer_key = SigningKey::generate();
+        let public_key = viewer_key.verifying_key().to_public_key_der().unwrap().as_bytes().to_vec();
+        let ask = |role: &str, life_seconds| pb::IssueCertificateRequest {
+            public_key: public_key.clone(),
+            name: "alice".into(),
+            role: role.into(),
+            life_seconds,
+        };
+        for bad in [ask("root", 0), ask("viewer", 60), ask("viewer", 400 * 24 * 3600)] {
+            assert_eq!(admin.issue_certificate(bad).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        }
+        let issued = admin.issue_certificate(ask("viewer", 0)).await.unwrap().into_inner();
+        assert_eq!(issued.ca, ca.certificate);
+        let mut viewer = client_with(&ca, port, &issued.certificate, &viewer_key).await;
+        assert_eq!(viewer.status(pb::StatusRequest {}).await.unwrap().into_inner().hostname, "w1");
+        let mut logs = viewer.logs(pb::LogsRequest { service: "kubelet".into(), follow: false }).await.unwrap();
+        assert!(logs.get_mut().message().await.unwrap().is_some());
+        assert_eq!(viewer.revocations(pb::RevocationsRequest {}).await.unwrap().into_inner().number, 0);
+        for denied in [
+            viewer.reboot(pb::RebootRequest { slot: String::new() }).await.map(|_| ()),
+            viewer.etcd_snapshot(pb::EtcdSnapshotRequest {}).await.map(|_| ()),
+            viewer.issue_certificate(ask("admin", 0)).await.map(|_| ()),
+            viewer
+                .revoke_certificates(pb::RevokeCertificatesRequest { serial_numbers: vec![vec![1]] })
+                .await
+                .map(|_| ()),
+        ] {
+            assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+        }
+        assert_eq!(fake.rebooted.lock().unwrap().len(), 1);
+
+        // Revoked, it can't call at all; nor can an admin revoke their own.
+        let own = admin.status(pb::StatusRequest {}).await.map(|_| ());
+        assert!(own.is_ok());
+        let list = admin
+            .revoke_certificates(pb::RevokeCertificatesRequest { serial_numbers: vec![serial_of(&issued.certificate)] })
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(list.number, 1);
+        let parsed = revocation::List::parse_der(&list.crl, &ca.certificate).unwrap();
+        assert!(parsed.serials.contains(&serial_of(&issued.certificate)));
+        assert_eq!(viewer.status(pb::StatusRequest {}).await.unwrap_err().code(), tonic::Code::Unauthenticated);
+        let empty = admin.revoke_certificates(pb::RevokeCertificatesRequest { serial_numbers: vec![] }).await;
+        assert_eq!(empty.unwrap_err().code(), tonic::Code::InvalidArgument);
+
+        // A list from elsewhere: kept if it's newer, refused if it's not the CA's.
+        let newer = revocation::List::sign(&ca, 5, &parsed.serials, SystemTime::now()).unwrap();
+        let put = |pem: &str| pb::PutRevocationsRequest { crl: der(pem) };
+        let answer = admin.put_revocations(put(&newer.pem)).await.unwrap().into_inner();
+        assert!(answer.changed);
+        assert_eq!(answer.number, 5);
+        assert!(!admin.put_revocations(put(&newer.pem)).await.unwrap().into_inner().changed);
+        let stranger = Ca::make_machine(SystemTime::now()).unwrap();
+        let theirs = revocation::List::sign(&stranger, 9, &Default::default(), SystemTime::now()).unwrap();
+        assert_eq!(admin.put_revocations(put(&theirs.pem)).await.unwrap_err().code(), tonic::Code::InvalidArgument);
+        assert_eq!(admin.revocations(pb::RevocationsRequest {}).await.unwrap().into_inner().number, 5);
 
         // From another CA: the handshake fails.
         let stranger = Ca::make_machine(SystemTime::now()).unwrap();

@@ -61,6 +61,12 @@ const MACHINE_CA_NAME: &str = "CN=crucible-machine-ca";
 /// Who may call the agents' API. A node's own certificate is for serving it
 /// only, so it can't call another node's.
 pub const NODE_ADMINS: &str = "crucible:node-admins";
+/// Who may call only what reads, and holds no secret: a node's status, its
+/// logs, and etcd's members.
+pub const NODE_VIEWERS: &str = "crucible:node-viewers";
+/// The longest a certificate `crucible node certificate` asks for may last.
+/// Only the first admin's lasts as long as the CA.
+pub const MOST_LIFE: Duration = Duration::from_secs(366 * 24 * 60 * 60);
 const NODE_ADMIN_NAME: &str = "CN=crucible-node-admin,O=crucible:node-admins";
 
 /// Both in PEM.
@@ -166,6 +172,24 @@ impl Ca {
         self.client(&p256_der(public)?, NODE_ADMIN_NAME, now, life)
     }
 
+    /// From the machine CA: a certificate for someone, by name, in one of the
+    /// API's groups, for a key in DER, no longer than the CA lasts.
+    pub fn member(&self, public: &[u8], name: &str, group: &str, now: SystemTime, life: Duration) -> Result<String> {
+        if name.is_empty()
+            || name.len() > 64
+            || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.@".contains(&b))
+        {
+            return Err(format!("{name:?} isn't a name: letters, digits and -_.@ only, at most 64").into());
+        }
+        if ![NODE_ADMINS, NODE_VIEWERS].contains(&group) {
+            return Err(format!("{group} isn't one of the API's groups").into());
+        }
+        let ca = Certificate::from_pem(&self.certificate)?;
+        let end = ca.tbs_certificate().validity().not_after.to_system_time();
+        let left = end.duration_since(now).map_err(|_| "the machine CA has run out")?;
+        self.client(&p256_der(public)?, &format!("CN={name},O={group}"), now, life.min(left))
+    }
+
     /// A client certificate, for a name such as "CN=me,O=group".
     pub fn client(&self, public: &p256::PublicKey, subject: &str, now: SystemTime, life: Duration) -> Result<String> {
         let profile = Profile { issuer: self.name()?, subject: subject.parse()?, usage: Usage::Client };
@@ -195,7 +219,7 @@ impl Ca {
 /// well.
 fn p256_der(public: &[u8]) -> Result<p256::PublicKey> {
     Ok(<p256::PublicKey as p256::pkcs8::DecodePublicKey>::from_public_key_der(public)
-        .map_err(|_| "kubeadm.admin isn't a P-256 public key")?)
+        .map_err(|_| "that isn't a P-256 public key")?)
 }
 
 fn issue(
@@ -343,5 +367,17 @@ mod tests {
         assert_eq!(names.0.len(), 3);
         assert!(ca.node_admin(b"not a key", now).is_err());
         assert!(ca.node_admin(public.as_bytes(), now + CA_LIFE + HOUR).is_err(), "the CA has run out");
+
+        let pem = ca.member(public.as_bytes(), "alice@site", NODE_VIEWERS, now, 30 * 24 * HOUR).unwrap();
+        let viewer = Certificate::from_pem(&pem).unwrap();
+        assert_eq!(viewer.tbs_certificate().subject().to_string(), "CN=alice@site,O=crucible:node-viewers");
+        let near_the_end = now + CA_LIFE - HOUR;
+        let pem = ca.member(public.as_bytes(), "bob", NODE_ADMINS, near_the_end, 30 * 24 * HOUR).unwrap();
+        let late = Certificate::from_pem(&pem).unwrap();
+        assert_eq!(late.tbs_certificate().validity().not_after, issuer.tbs_certificate().validity().not_after);
+        for name in ["", "a,O=crucible:node-admins", "a b", &"x".repeat(65)] {
+            assert!(ca.member(public.as_bytes(), name, NODE_VIEWERS, now, HOUR).is_err(), "{name:?}");
+        }
+        assert!(ca.member(public.as_bytes(), "a", "system:masters", now, HOUR).is_err());
     }
 }
