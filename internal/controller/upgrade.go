@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/nodeorders"
 )
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;patch;update
@@ -80,6 +81,8 @@ type UpgradeReconciler struct {
 	// Reader doesn't cache, so a rollout isn't decided on an old picture.
 	Reader client.Reader
 	Now    func() time.Time
+	// Orders hands the orders to the nodes' agents too.
+	Orders NodeOrders
 }
 
 func (r *UpgradeReconciler) now() time.Time {
@@ -509,6 +512,7 @@ func (r *UpgradeReconciler) pullFirst(ctx context.Context, c *v1alpha1.Cluster, 
 		if err := r.Client.Patch(ctx, n, patch); err != nil {
 			return why, fmt.Errorf("order %s to pull images: %w", n.Name, err)
 		}
+		deliver(ctx, r.Orders, n, nodeorders.PullImages, string(raw))
 		log.Info("ordered a node to pull the images of its next Kubernetes version", "id", id)
 		return why, nil
 	}
@@ -672,6 +676,13 @@ func (r *UpgradeReconciler) order(ctx context.Context, c *v1alpha1.Cluster, s no
 	n.Annotations[v1alpha1.AnnotationUpgrade] = string(raw)
 	if err := r.Client.Patch(ctx, n, patch); err != nil {
 		return "", fmt.Errorf("order %s to take the release: %w", n.Name, err)
+	}
+	// The upgrade first: the agent does nothing with one that reinstalls
+	// until it's back on the release.
+	deliver(ctx, r.Orders, n, nodeorders.Upgrade, string(raw))
+	if m == v1alpha1.UpgradeReinstall {
+		order := nodeorders.RebootOrder(n.Annotations[v1alpha1.AnnotationReboot], true)
+		deliver(ctx, r.Orders, n, nodeorders.Reboot, order)
 	}
 	logf.FromContext(ctx).Info("ordered a node to take the release", "node", n.Name, "id", id, "method", m)
 	return id, nil

@@ -529,7 +529,11 @@ reason.
   `/var/local`.
 - **A node that was installed before this, or not from the network,** may have
   no boot entry for the installer. It just reboots, and is then set aside.
-- **A node that's off or can't reach the API server** never gets the order.
+- **A node that can't read its `Node`** gets the order through its agent's
+  API instead, if the operator can reach it on port 7445: the operator hands
+  every order to the agent as well as writing it on the `Node` ([How a node
+  gets its orders](node-trust.md#how-a-node-gets-its-orders)).
+- **A node that's off, or that neither way reaches,** never gets the order.
   Without a [BMC](#power), it's set aside.
 - **A cluster's first node has no `Machine`,** because it was there before the
   cluster. The boot server wrote one to `--secrets`, as

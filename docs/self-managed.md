@@ -1816,8 +1816,9 @@ agent, and the reverse. The agent gets its certificate at join time.
 
 ### The node agent's API
 
-Status: built, for break-glass access. Every node's agent serves it on port
-7445, over TLS, whether or not kubelet and the API server work. The protocol is
+Status: built, for break-glass access, and for crucible-operator's orders.
+Every node's agent serves it on port 7445, over TLS, whether or not kubelet
+and the API server work. The protocol is
 [`node/crates/agent/proto`](../node/crates/agent/proto/crucible/node/v1/agent.proto):
 
 | Call | What it does |
@@ -1835,6 +1836,7 @@ Status: built, for break-glass access. Every node's agent serves it on port
 | `ListDirectory` | What a directory holds: each entry's name, type, size, mode, modification time and a link's target. |
 | `SupportBundle` | A tar.gz of the `Status` answer, every service's log, the kernel's, and a fixed list of files from `/proc`, `/sys`, `/etc` and the agent's state. Its `MANIFEST` lists what it has and what was missing. |
 | `PacketCapture` | An interface's packets, as a pcap file, for up to 10 minutes and 100,000 packets. It takes a classic BPF program as a filter. |
+| `Order` | An order of crucible-operator's, which it also writes on the node's `Node`: a reboot, removing an etcd member, a snapshot, renewing certificates, an upgrade or pulling images. The node follows it once, whichever way it comes first ([How a node gets its orders](node-trust.md#how-a-node-gets-its-orders)). |
 
 A call is added, never changed, so a newer `crucible node` works with older
 agents for the calls they have.
@@ -1857,12 +1859,19 @@ its API works without Kubernetes. They're good for a year, and renewed with
 four months left.
 
 **Who may call it.** Only a client certificate from the machine CA that isn't
-revoked, in one of two groups (O):
+revoked, in one of three groups (O):
 
 - `crucible:node-admins` may make every call.
 - `crucible:node-viewers` may make only the calls that read and hold no
   secret: `Status`, `Logs`, `EtcdMembers`, `SupportBundle` and `Revocations`. Logs can still say
   more than a status does, so give a viewer's certificate with that in mind.
+- `crucible:node-operators`, crucible-operator's, may call only `Order`.
+  Viewers may not. The operator gets its certificate, for a week, with a
+  CertificateSigningRequest that a control-plane node's agent signs, as it
+  signs the workers' agents': only from crucible-operator's service account,
+  `crucible-system:crucible-controller-manager`, or an admin of the cluster,
+  and only named `CN=crucible-operator,O=crucible:node-operators`, for client
+  auth. `IssueCertificate` doesn't issue this role.
 
 Agents' own certificates are for serving only, so a node can't call another's.
 The node that makes the cluster sends back an admin's certificate for the
@@ -1878,9 +1887,10 @@ crucible node --ca hub.node-ca.crt --cert hub.node-admin.crt --key admin.key \
 ```
 
 The key is made where the command runs, if there's no such file, and never
-leaves it. Calls that change something (a reboot, a certificate, a revocation),
-take a snapshot, read a file, make a support bundle or capture packets are
-written to the node's kernel log with who asked.
+leaves it. Calls that change something (a reboot, a certificate, a revocation,
+an order), take a snapshot, read a file, make a support bundle or capture
+packets are written to the node's kernel log with who asked: an order says it
+came "through the agent's API", from whom.
 
 **Revoking a certificate.** `crucible node revoke` takes certificates' files or
 their serial numbers, in hex, as `certificate` prints them. It revokes them on
@@ -1945,11 +1955,17 @@ would capture itself. With one, that's up to the filter: add `and not port
 7445`. A capture stops after its duration, its packet count or 256 MiB, or
 when the caller goes; `-o -` writes it to stdout as it comes.
 
-Not yet: crucible-operator doesn't call the agents, which still take its
-orders as annotations on their Nodes. A node could ask for a
-certificate for another node's address through its Node's addresses, which its
-kubelet reports: a call to that address would then reach it, but not with the
-caller's client certificate, which TLS never sends on.
+**crucible-operator's orders** go to the agents through `Order` as well as on
+their Nodes, at each node's `InternalIP`, so port 7445 has to be open from
+the operator's pod to every node. Without that, or without a machine CA,
+nothing breaks: the agents read their Nodes, as they did before there was a
+call for it.
+
+Not yet: a node could ask for a certificate for another node's address
+through its Node's addresses, which its kubelet reports: a call to that
+address would then reach it, but not with the caller's client certificate,
+which TLS never sends on. The operator names the node in TLS, not only its
+address, so its orders reach only the node they're for.
 
 ## Devices and storage
 

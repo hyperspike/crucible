@@ -15,8 +15,8 @@ import (
 const Port = "7445"
 
 // Credentials are the machine CA, which the agents' certificates come from,
-// and a client certificate from it, in the group crucible:node-admins, with
-// its key. All three are in PEM.
+// and a client certificate from it, in one of the API's groups, with its key.
+// All three are in PEM.
 type Credentials struct {
 	CA, Certificate, Key []byte
 }
@@ -32,6 +32,12 @@ func Dial(address string, creds Credentials) (*grpc.ClientConn, error) {
 	if host == "" {
 		return nil, fmt.Errorf("%q names no node", address)
 	}
+	return DialNamed(net.JoinHostPort(host, port), host, creds)
+}
+
+// DialNamed connects to the agent at address, host:port, whose certificate
+// has to be for name: the node's, when address is one of its addresses.
+func DialNamed(address, name string, creds Credentials) (*grpc.ClientConn, error) {
 	roots := x509.NewCertPool()
 	if !roots.AppendCertsFromPEM(creds.CA) {
 		return nil, errors.New("the machine CA isn't a certificate in PEM")
@@ -41,7 +47,7 @@ func Dial(address string, creds Credentials) (*grpc.ClientConn, error) {
 		return nil, fmt.Errorf("the client certificate and key: %w", err)
 	}
 	config := &tls.Config{
-		RootCAs: roots, Certificates: []tls.Certificate{pair}, ServerName: host, MinVersion: tls.VersionTLS13,
+		RootCAs: roots, Certificates: []tls.Certificate{pair}, ServerName: name, MinVersion: tls.VersionTLS13,
 	}
-	return grpc.NewClient(net.JoinHostPort(host, port), grpc.WithTransportCredentials(credentials.NewTLS(config)))
+	return grpc.NewClient(address, grpc.WithTransportCredentials(credentials.NewTLS(config)))
 }

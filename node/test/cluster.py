@@ -991,6 +991,10 @@ def repairs(program, cluster, checks, nodes, step):
         eventually("the node is told to reboot",
                    lambda: worker.vm.wait(r"crucible-agent: rebooting: the operator ordered it", timeout=1), rest)
         worker.vm.wait_down()
+        # Its kubelet is frozen, but its agent answers: the order comes
+        # through its API too, at once, as well as on its Node.
+        assert "an order to reboot, through the agent's API, from CN=crucible-operator" in worker.vm.output(), \
+            "the operator didn't order the reboot through the agent's API"
         worker.vm.stop()
         forget(cluster, rest, "freeze-worker")
         worker.start()
@@ -1298,9 +1302,14 @@ def renewals(program, cluster, checks, nodes, step):
             served = cluster.tls.wrap_socket(s, server_hostname=n.address).getpeercert()
         after = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.strptime(served["notAfter"], "%b %d %H:%M:%S %Y %Z"))
         assert after > before[n.name]["time"], f"{n.name}'s API server serves a certificate until {after}"
-    status = cluster.get(f"/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters/{CLUSTER_NAME}")["status"]
-    valid = next(c for c in status["conditions"] if c["type"] == "CertificatesValid")
-    assert valid["status"] == "True", valid
+    # The last API server may still be restarting with its new certificate,
+    # so an answer can take more than one try.
+    def valid():
+        path = f"/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters/{CLUSTER_NAME}"
+        status = cluster.get(path)["status"]
+        condition = next(c for c in status["conditions"] if c["type"] == "CertificatesValid")
+        assert condition["status"] == "True", condition
+    eventually("the Cluster says its certificates are valid", valid, nodes)
     eventually("kube-system is ready", checks.system, nodes)
     step("each API server serves its renewed certificate, and the Cluster says they're valid")
 
@@ -1587,7 +1596,8 @@ def upgrades(program, cluster, checks, nodes, step):
         eventually("nodes are Ready", checks.nodes, nodes)
         eventually("kube-system is ready", checks.system, nodes)
         said = "".join(n.vm.output() for n in nodes if n not in one_slot)
-        for line in ("kubeadm from slot b is done", "kexec into slot b"):
+        for line in ("kubeadm from slot b is done", "kexec into slot b",
+                     "an order to upgrade, through the agent's API, from CN=crucible-operator"):
             assert said.count(line) >= len(NODES) - len(ONE_SLOT), f"not every node with two slots said {line!r}"
         step("every node with two slots took the new release in slot B with kexec, one at a time, the "
              "control-plane nodes with its images pulled before they were cordoned, and the cluster took writes")

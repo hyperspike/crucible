@@ -12,6 +12,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/nodeorders"
 	"hyperspike.io/crucible/pkg/provider"
 	"hyperspike.io/crucible/pkg/seed"
 )
@@ -156,6 +157,10 @@ type Options struct {
 	// LoadBalancer gives Services of self-managed Clusters with a
 	// loadBalancer their addresses.
 	LoadBalancer bool
+	// NodeOrders hands the orders written on self-managed nodes' Nodes to
+	// their agents too, through the agents' API. It does nothing on a
+	// cluster without self-managed nodes.
+	NodeOrders bool
 	// KeyServers names the Secret with the site's key servers and the
 	// cluster's withdraw key. Without it retired machines aren't withdrawn
 	// from the key servers.
@@ -186,8 +191,16 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 	if err := withPoll(IdentityReconciler(c, p), poll).SetupWithManager(mgr); err != nil {
 		return err
 	}
+	var orders NodeOrders
+	if opts.NodeOrders {
+		d := &nodeorders.Deliverer{Client: c, Reader: mgr.GetAPIReader()}
+		if err := mgr.Add(d); err != nil {
+			return err
+		}
+		orders = d
+	}
 	if opts.Repair.Mode != RepairOff && opts.Repair.Mode != "" {
-		r := &RepairReconciler{Client: c, Reader: mgr.GetAPIReader(), Options: opts.Repair}
+		r := &RepairReconciler{Client: c, Reader: mgr.GetAPIReader(), Options: opts.Repair, Orders: orders}
 		if err := r.SetupWithManager(mgr); err != nil {
 			return err
 		}
@@ -201,17 +214,17 @@ func Setup(mgr ctrl.Manager, opts Options) error {
 		}
 	}
 	if opts.Backup {
-		if err := (&BackupReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		if err := (&BackupReconciler{Client: c, Reader: mgr.GetAPIReader(), Orders: orders}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}
 	if opts.Certificates {
-		if err := (&CertificatesReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		if err := (&CertificatesReconciler{Client: c, Reader: mgr.GetAPIReader(), Orders: orders}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}
 	if opts.Upgrades {
-		if err := (&UpgradeReconciler{Client: c, Reader: mgr.GetAPIReader()}).SetupWithManager(mgr); err != nil {
+		if err := (&UpgradeReconciler{Client: c, Reader: mgr.GetAPIReader(), Orders: orders}).SetupWithManager(mgr); err != nil {
 			return err
 		}
 	}

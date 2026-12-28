@@ -112,6 +112,9 @@ func main() {
 	networkDevices := flag.Bool("network-devices", true,
 		"On a bare metal cluster, keep the DHCP and DNS entries of the cluster's nodes on the site's routers, "+
 			"as its NetworkDevices say.")
+	nodeOrders := flag.Bool("node-orders-api", true,
+		"Hand the orders written on self-managed nodes' Nodes to their agents too, through the agents' API, "+
+			"with a certificate from a CertificateSigningRequest. Harmless on a cluster without self-managed nodes.")
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
 
@@ -235,6 +238,7 @@ func main() {
 		Upgrades:       *nodeUpgrades,
 		Storage:        *storage,
 		LoadBalancer:   *loadBalancer,
+		NodeOrders:     *nodeOrders,
 	}
 	if err := controller.Setup(mgr, setupOpts); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

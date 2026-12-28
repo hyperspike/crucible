@@ -2,11 +2,16 @@
 //! gets its orders").
 //!
 //! They're annotations of its own Node, which is all that kubelet's certificate
-//! lets a node read. So nothing on the node listens, and a node that's cut off
-//! gets none.
+//! lets a node read, and the operator also hands each one to the agent's API
+//! (api, Order) as it writes it. The annotation is the record, and what a
+//! node that wasn't reached finds; the call is what's quick, and what reaches
+//! a node that can't read its Node. Both go through `Follower::follow`, which
+//! follows an order once, whichever comes first.
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -74,6 +79,237 @@ struct Metadata {
     annotations: BTreeMap<String, String>,
 }
 
+/// An order of the operator's, from the Node or through the agent's API.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Order {
+    /// For the boot with this ID only.
+    Reboot { boot: String, start: Start },
+    /// The name of a retired control-plane node, whose etcd member to remove.
+    RemoveMember(String),
+    /// A snapshot to take.
+    Backup(backup::Order),
+    /// A release to move to.
+    Upgrade(upgrade::Order),
+    /// The images of a Kubernetes version to pull before that.
+    Pull(images::Order),
+    /// The certificates to renew.
+    Renew(certs::Order),
+}
+
+/// What to start with a reboot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Start {
+    Node,
+    Installer,
+}
+
+/// Where an order came from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Via {
+    /// The node's Node.
+    Node,
+    /// The agent's API, from this caller.
+    Api(String),
+}
+
+impl Order {
+    /// One that came through the agent's API: its kind, and the JSON
+    /// proto/crucible/node/v1/agent.proto describes. Its deadline isn't
+    /// checked: the operator calls as it writes the order, so it's fresh, and
+    /// this node's clock may be wrong. The boot of a reboot is.
+    pub fn parse(kind: &str, json: &str) -> std::result::Result<Self, String> {
+        fn read<T: serde::de::DeserializeOwned>(kind: &str, json: &str) -> std::result::Result<T, String> {
+            serde_json::from_str(json).map_err(|e| format!("that isn't an order to {kind}: {e}"))
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Reboot {
+            boot: String,
+            #[serde(default)]
+            to: String,
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Remove {
+            name: String,
+        }
+        Ok(match kind {
+            "reboot" => {
+                let Reboot { boot, to } = read(kind, json)?;
+                let start = match to.as_str() {
+                    "" => Start::Node,
+                    "installer" => Start::Installer,
+                    _ => return Err(format!("a reboot is into the node or the installer, not {to:?}")),
+                };
+                if boot.is_empty() {
+                    return Err("a reboot is for one boot, and this names none".into());
+                }
+                Order::Reboot { boot, start }
+            }
+            "remove-etcd-member" => {
+                let Remove { name } = read(kind, json)?;
+                if name.is_empty() {
+                    return Err("it names no member".into());
+                }
+                Order::RemoveMember(name)
+            }
+            "backup" => Order::Backup(read(kind, json)?),
+            "renew-certificates" => Order::Renew(read(kind, json)?),
+            "upgrade" => Order::Upgrade(read(kind, json)?),
+            "pull-images" => Order::Pull(read(kind, json)?),
+            _ => return Err(format!("{kind:?} isn't an order")),
+        })
+    }
+
+    fn control_plane_only(&self) -> bool {
+        matches!(self, Order::RemoveMember(_) | Order::Backup(_) | Order::Pull(_) | Order::Renew(_))
+    }
+}
+
+/// Follows orders, whichever way they come.
+pub struct Follower {
+    /// Of the Node, which answers go on.
+    path: String,
+    node: String,
+    machine: String,
+    boot: String,
+    control_plane: bool,
+    booted: Option<&'static upgrade::Booted>,
+    backup: backup::Setup,
+    upgrades: upgrade::Setup,
+    /// Whether kubelet said the node was Ready when it last looked.
+    ready: AtomicBool,
+}
+
+/// The one the agent's API hands orders to, once the orders' loop has
+/// started.
+static FOLLOWER: OnceLock<Follower> = OnceLock::new();
+/// A reboot is under way: one is enough, by whichever way it was ordered.
+static REBOOTING: AtomicBool = AtomicBool::new(false);
+/// A removal of an etcd member is under way.
+static REMOVING: Mutex<()> = Mutex::new(());
+
+/// Follows an order that came through the agent's API from `by`. It's taken
+/// when this returns, and done later.
+pub fn deliver(order: Order, by: &str) -> std::result::Result<(), String> {
+    let follower = FOLLOWER.get().ok_or("this node doesn't follow orders yet")?;
+    follower.follow(order, Via::Api(by.into()))
+}
+
+impl Follower {
+    /// Follows an order, unless it's under way or done: each kind of order
+    /// remembers the ID of the last it took, and the answer on the Node says
+    /// it's done. An order this node can't follow is refused.
+    pub fn follow(&'static self, order: Order, via: Via) -> std::result::Result<(), String> {
+        if order.control_plane_only() && !self.control_plane {
+            return Err(format!("{} isn't a control-plane node", self.node));
+        }
+        let path = self.path.clone();
+        match order {
+            Order::Reboot { boot, start } => {
+                if boot != self.boot {
+                    return Err(format!("that reboot was for boot {boot}: this node has rebooted since"));
+                }
+                if REBOOTING.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let mut why = String::from("the operator ordered it");
+                if start == Start::Installer {
+                    why += ", into the installer";
+                }
+                if let Via::Api(by) = &via {
+                    why += &format!(", through the agent's API, by {by}");
+                }
+                // After the answer has gone.
+                let spawned = thread::Builder::new().name("reboot".into()).spawn(move || {
+                    thread::sleep(Duration::from_secs(1));
+                    if start == Start::Installer {
+                        // The installer asks the site's server what to do,
+                        // and changes nothing unless that says so. Without
+                        // it, a reboot may still help.
+                        if let Err(e) = installer_next() {
+                            log(&format!("can't start the installer next: {e}"));
+                        }
+                    }
+                    reboot(&why)
+                });
+                if let Err(e) = spawned {
+                    REBOOTING.store(false, Ordering::SeqCst);
+                    return Err(format!("can't reboot: {e}"));
+                }
+            }
+            Order::RemoveMember(name) => {
+                let node = self.node.clone();
+                let run = move || {
+                    // The other way it came, under way.
+                    let Ok(_removing) = REMOVING.try_lock() else { return Ok(()) };
+                    remove(&path, &name, &node).map_err(|e| format!("can't remove the etcd member of {name}: {e}"))
+                };
+                match via {
+                    Via::Node => return run(),
+                    // It may take etcd a while, longer than the operator waits.
+                    Via::Api(_) => {
+                        thread::Builder::new()
+                            .name("remove-member".into())
+                            .spawn(move || {
+                                if let Err(e) = run() {
+                                    log(&e);
+                                }
+                            })
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            Order::Backup(order) => {
+                backup::start(order, self.backup.clone(), self.node.clone(), self.machine.clone(), move |done| {
+                    let answer = serde_json::to_string(&done).map(Some);
+                    if let Err(e) =
+                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(BACKED_UP, a)])))
+                    {
+                        log(&format!("can't say how snapshot {} went: {e}", done.id));
+                    }
+                });
+            }
+            Order::Upgrade(order) => {
+                let booted = self.booted.ok_or("this node can't tell which release it runs")?;
+                let ready = self.ready.load(Ordering::SeqCst);
+                upgrade::follow(order, booted, self.upgrades.clone(), ready, move |done| {
+                    let answer = serde_json::to_string(&done).map(Some);
+                    if let Err(e) =
+                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(UPGRADED, a)])))
+                    {
+                        log(&format!("can't say how upgrade {} went: {e}", done.id));
+                    }
+                });
+            }
+            Order::Pull(order) => {
+                images::start(order, move |done| {
+                    let answer = serde_json::to_string(&done).map(Some);
+                    if let Err(e) =
+                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(PULLED_IMAGES, a)])))
+                    {
+                        log(&format!("can't say how pulling images went ({}): {e}", done.id));
+                    }
+                });
+            }
+            Order::Renew(order) => self.renew(order, true),
+        }
+        Ok(())
+    }
+
+    /// Renews the certificates. An order without `quorum` is the node's own,
+    /// when nothing can order it.
+    fn renew(&self, order: certs::Order, quorum: bool) {
+        let path = self.path.clone();
+        certs::start(order, quorum, move |done| {
+            let answer = serde_json::to_string(&done).map(Some);
+            if let Err(e) = answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(RENEWED, a)]))) {
+                log(&format!("can't say how renewing the certificates went ({}): {e}", done.id));
+            }
+        });
+    }
+}
+
 /// Looks for orders until the agent exits. `wipe` is what the machine config
 /// says. The operator only needs it to know what's worth trying: the installer
 /// looks in the config itself. Only a control-plane node removes etcd members
@@ -90,7 +326,6 @@ pub fn start(
     upgrades: upgrade::Setup,
 ) -> Result<()> {
     let path = format!("/api/v1/nodes/{node}");
-    let node = node.to_string();
     let machine = crucible_trust::machine_id(&mut Tpm::open()?)?;
     let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?.trim().to_string();
     let facts = [
@@ -111,6 +346,21 @@ pub fn start(
     if control_plane && let Err(e) = certs::put_back(std::path::Path::new("/etc/kubernetes")) {
         log(&format!("can't put back what a renewal of the certificates took away: {e}"));
     }
+    let follower = Follower {
+        path: path.clone(),
+        node: node.to_string(),
+        machine,
+        boot: boot.clone(),
+        control_plane,
+        booted,
+        backup,
+        upgrades,
+        ready: AtomicBool::new(false),
+    };
+    if FOLLOWER.set(follower).is_err() {
+        return Err("the orders' loop has started already".into());
+    }
+    let follower = FOLLOWER.get().ok_or("the orders' loop has no follower")?;
     thread::Builder::new().name("orders".into()).spawn(move || {
         let mut problem = String::new();
         let mut report = |result: Result<()>, what: &str| match result {
@@ -121,7 +371,6 @@ pub fn start(
             }
             Err(_) => {}
         };
-        let mut ready = false;
         loop {
             // Read each time: kubelet rotates its own, and a renewal changes
             // the rest.
@@ -146,86 +395,38 @@ pub fn start(
                 };
                 // Taken off rather than left stale.
                 facts.push((RELEASE, release));
-                report(booted.commit(ready), "can't commit the slot this node runs");
+                report(booted.commit(follower.ready.load(Ordering::SeqCst)), "can't commit the slot this node runs");
             }
-            let orders = look(&path, &facts, &boot);
-            if let Ok(o) = &orders {
-                ready = o.ready;
-            }
-            if let (Ok(Orders { upgrade: Some(order), .. }), Some(booted)) = (&orders, booted) {
-                let path = path.clone();
-                upgrade::follow(order.clone(), booted, upgrades.clone(), ready, move |done| {
-                    let answer = serde_json::to_string(&done).map(Some);
-                    if let Err(e) =
-                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(UPGRADED, a)])))
-                    {
-                        log(&format!("can't say how upgrade {} went: {e}", done.id));
-                    }
-                });
-            }
-            if let Ok(Orders { pull: Some(order), .. }) = &orders
-                && control_plane
-            {
-                let path = path.clone();
-                images::start(order.clone(), move |done| {
-                    let answer = serde_json::to_string(&done).map(Some);
-                    if let Err(e) =
-                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(PULLED_IMAGES, a)])))
-                    {
-                        log(&format!("can't say how pulling images went ({}): {e}", done.id));
-                    }
-                });
-            }
-            if let Ok(Orders { remove_member: Some(name), .. }) = &orders
-                && control_plane
-            {
-                report(remove(&path, name, &node), &format!("can't remove the etcd member of {name}"));
-            }
-            if let Ok(Orders { backup: Some(order), .. }) = &orders
-                && control_plane
-            {
-                let path = path.clone();
-                backup::start(order.clone(), backup.clone(), node.clone(), machine.clone(), move |done| {
-                    let answer = serde_json::to_string(&done).map(Some);
-                    if let Err(e) =
-                        answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(BACKED_UP, a)])))
-                    {
-                        log(&format!("can't say how snapshot {} went: {e}", done.id));
-                    }
-                });
-            }
-            let ordered = orders.as_ref().ok().and_then(|o| o.renew.clone());
-            if control_plane {
-                let quorum = ordered.is_some();
-                // With no order, and so little time left that no API server
-                // may be left to give one.
-                let order =
-                    ordered.or_else(|| expiry.as_ref().and_then(|e| certs::own_order(e, std::time::SystemTime::now())));
-                if let Some(order) = order {
-                    let path = path.clone();
-                    certs::start(order, quorum, move |done| {
-                        let answer = serde_json::to_string(&done).map(Some);
-                        if let Err(e) =
-                            answer.map_err(Into::into).and_then(|a| annotate(&path, BTreeMap::from([(RENEWED, a)])))
-                        {
-                            log(&format!("can't say how renewing the certificates went ({}): {e}", done.id));
-                        }
-                    });
+            let orders = match look(&path, &facts, &boot) {
+                Ok(orders) => {
+                    follower.ready.store(orders.ready, Ordering::SeqCst);
+                    orders
+                }
+                Err(e) => {
+                    report(Err(e), "can't look for orders");
+                    Orders::default()
+                }
+            };
+            let renewing = orders.list.iter().any(|o| matches!(o, Order::Renew(_)));
+            for order in orders.list {
+                // Those that aren't for this node are left alone, as they
+                // always were: the operator sees no answer.
+                if order.control_plane_only() && !control_plane
+                    || matches!(order, Order::Upgrade(_)) && booted.is_none()
+                {
+                    continue;
+                }
+                if let Err(e) = follower.follow(order, Via::Node) {
+                    report(Err(e.into()), "an order of the operator's");
                 }
             }
-            match orders.map(|o| o.start) {
-                Ok(Some(Start::Node)) => reboot("the operator ordered it"),
-                Ok(Some(Start::Installer)) => {
-                    // The installer asks the site's server what to do, and
-                    // changes nothing unless that says so. Without it, a
-                    // reboot may still help.
-                    if let Err(e) = installer_next() {
-                        log(&format!("can't start the installer next: {e}"));
-                    }
-                    reboot("the operator ordered it, into the installer");
-                }
-                Ok(None) => {}
-                Err(e) => report(Err(e), "can't look for orders"),
+            // With no order, and so little time left that no API server may
+            // be left to give one.
+            if control_plane
+                && !renewing
+                && let Some(order) = expiry.as_ref().and_then(|e| certs::own_order(e, std::time::SystemTime::now()))
+            {
+                follower.renew(order, false);
             }
             thread::sleep(LOOK_EVERY);
         }
@@ -233,28 +434,13 @@ pub fn start(
     Ok(())
 }
 
-/// What the operator ordered.
+/// What the operator ordered, on the Node.
+#[derive(Default)]
 struct Orders {
-    start: Option<Start>,
-    /// The name of a retired control-plane node, whose etcd member to remove.
-    remove_member: Option<String>,
-    /// A snapshot to take.
-    backup: Option<backup::Order>,
-    /// A release to move to.
-    upgrade: Option<upgrade::Order>,
-    /// The images of a Kubernetes version to pull before that.
-    pull: Option<images::Order>,
+    /// In the order they're followed: a reboot last, since it ends the rest.
+    list: Vec<Order>,
     /// Whether kubelet says the node is Ready.
     ready: bool,
-    /// The certificates to renew.
-    renew: Option<certs::Order>,
-}
-
-/// What to start with a reboot.
-#[derive(Debug, PartialEq)]
-enum Start {
-    Node,
-    Installer,
 }
 
 fn installer_next() -> Result<()> {
@@ -278,15 +464,15 @@ fn look(path: &str, facts: &[(&str, Option<String>)], boot: &str) -> Result<Orde
     }
     let ready = node.status.conditions.iter().any(|c| c.kind == "Ready" && c.status == "True");
     adopt_revocations(&found);
-    Ok(Orders {
-        start: order(&found, boot, now),
-        remove_member: removal(&found, now),
-        backup: snapshot(&found, now),
-        upgrade: upgrading(&found, now),
-        pull: pulling(&found, now),
-        ready,
-        renew: renewal(&found, now),
-    })
+    let list = [
+        upgrading(&found, now).map(Order::Upgrade),
+        pulling(&found, now).map(Order::Pull),
+        removal(&found, now).map(Order::RemoveMember),
+        snapshot(&found, now).map(Order::Backup),
+        renewal(&found, now).map(Order::Renew),
+        order(&found, boot, now).map(|start| Order::Reboot { boot: boot.to_string(), start }),
+    ];
+    Ok(Orders { list: list.into_iter().flatten().collect(), ready })
 }
 
 /// The machine CA's revocation list on the Node, which control-plane nodes put
@@ -389,6 +575,75 @@ fn order(annotations: &BTreeMap<String, String>, boot: &str, now: u64) -> Option
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_orders_from_the_api_as_from_the_node() {
+        assert_eq!(
+            Order::parse("reboot", r#"{"boot":"this"}"#),
+            Ok(Order::Reboot { boot: "this".into(), start: Start::Node })
+        );
+        assert_eq!(
+            Order::parse("reboot", r#"{"boot":"this","to":"installer"}"#),
+            Ok(Order::Reboot { boot: "this".into(), start: Start::Installer })
+        );
+        assert_eq!(Order::parse("remove-etcd-member", r#"{"name":"cp3"}"#), Ok(Order::RemoveMember("cp3".into())));
+        let renew = Order::parse("renew-certificates", r#"{"id":"r1","before":1001}"#).unwrap();
+        assert!(matches!(renew, Order::Renew(o) if o.id == "r1"));
+        let pull = Order::parse("pull-images", r#"{"id":"p1","before":1001,"kubernetes":"1.37.4"}"#).unwrap();
+        assert!(matches!(pull, Order::Pull(o) if o.id == "p1"));
+        // The annotation's own JSON, as the operator writes it.
+        let backup = r#"{"id":"b1","cluster":"hub","before":1001,"targets":[]}"#;
+        assert!(matches!(Order::parse("backup", backup), Ok(Order::Backup(o)) if o.id == "b1"));
+        for (kind, json) in [
+            ("reboot", r#"{"boot":""}"#),
+            ("reboot", r#"{"boot":"this","to":"disk"}"#),
+            ("reboot", r#"{"boot":"this","slot":"b"}"#),
+            ("remove-etcd-member", r#"{"name":""}"#),
+            ("upgrade", r#"{"id":"u1"}"#),
+            ("wipe", "{}"),
+        ] {
+            assert!(Order::parse(kind, json).is_err(), "{kind} {json}");
+        }
+    }
+
+    fn follower(control_plane: bool) -> &'static Follower {
+        Box::leak(Box::new(Follower {
+            path: "/api/v1/nodes/w1".into(),
+            node: "w1".into(),
+            machine: "m".into(),
+            boot: "this".into(),
+            control_plane,
+            booted: None,
+            backup: backup::Setup::default(),
+            upgrades: upgrade::Setup::default(),
+            ready: AtomicBool::new(false),
+        }))
+    }
+
+    #[test]
+    fn refuses_what_this_node_cant_follow() {
+        let worker = follower(false);
+        let via = Via::Api("CN=crucible-operator,O=crucible:node-operators, from 10.10.0.1".into());
+        // A reboot ordered before the last one: following it would reboot
+        // the node again.
+        let last = worker.follow(Order::Reboot { boot: "last".into(), start: Start::Node }, via.clone());
+        assert!(last.unwrap_err().contains("has rebooted since"));
+        assert!(!REBOOTING.load(Ordering::SeqCst));
+        for order in [
+            Order::RemoveMember("cp3".into()),
+            Order::Renew(certs::Order { id: "r1".into(), before: u64::MAX }),
+            Order::Pull(images::Order { id: "p1".into(), before: u64::MAX, kubernetes: "1.37.4".into() }),
+        ] {
+            assert!(worker.follow(order, via.clone()).unwrap_err().contains("isn't a control-plane node"));
+        }
+        let hash = "ab".repeat(32);
+        let upgrade: upgrade::Order = serde_json::from_str(&format!(
+            r#"{{"id":"u1","before":1,"method":"Kexec","kubernetes":"1.37.4",
+                "release":{{"blocks":1,"root":"{hash}","kernel":"{hash}"}}}}"#
+        ))
+        .unwrap();
+        assert!(worker.follow(Order::Upgrade(upgrade), via).unwrap_err().contains("which release"));
+    }
 
     #[test]
     fn an_order_is_good_once_and_not_for_long() {

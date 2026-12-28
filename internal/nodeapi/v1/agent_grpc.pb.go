@@ -3,8 +3,9 @@
 // It's served by every node's crucible-agent, over TLS on port 7445, with a
 // server certificate from the cluster's machine CA. Callers need a client
 // certificate from the machine CA that isn't revoked, in the group (O)
-// crucible:node-admins, which may make every call, or crucible:node-viewers,
-// which may make those marked "Viewers too".
+// crucible:node-admins, which may make every call, crucible:node-viewers,
+// which may make those marked "Viewers too", or crucible:node-operators,
+// crucible-operator's, which may make only Order.
 //
 // It works whether or not kubelet and the API server do, which is when it's
 // needed most. A new field or call is added; one is never changed or reused.
@@ -43,6 +44,7 @@ const (
 	Agent_ListDirectory_FullMethodName      = "/crucible.node.v1.Agent/ListDirectory"
 	Agent_SupportBundle_FullMethodName      = "/crucible.node.v1.Agent/SupportBundle"
 	Agent_PacketCapture_FullMethodName      = "/crucible.node.v1.Agent/PacketCapture"
+	Agent_Order_FullMethodName              = "/crucible.node.v1.Agent/Order"
 )
 
 // AgentClient is the client API for Agent service.
@@ -94,6 +96,12 @@ type AgentClient interface {
 	// MiB long or the caller goes. The interface isn't made promiscuous. Every capture is
 	// written to the node's kernel log.
 	PacketCapture(ctx context.Context, in *PacketCaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PacketCaptureChunk], error)
+	// Operators too; not viewers. An order of crucible-operator's, which it
+	// also writes on the node's Node: the agent follows it as it would the
+	// annotation, and once, whichever comes first. It returns once the order
+	// is taken, not when it's done: the answer goes on the Node, as for one
+	// from there.
+	Order(ctx context.Context, in *OrderRequest, opts ...grpc.CallOption) (*OrderResponse, error)
 }
 
 type agentClient struct {
@@ -279,6 +287,16 @@ func (c *agentClient) PacketCapture(ctx context.Context, in *PacketCaptureReques
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Agent_PacketCaptureClient = grpc.ServerStreamingClient[PacketCaptureChunk]
 
+func (c *agentClient) Order(ctx context.Context, in *OrderRequest, opts ...grpc.CallOption) (*OrderResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(OrderResponse)
+	err := c.cc.Invoke(ctx, Agent_Order_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServer is the server API for Agent service.
 // All implementations must embed UnimplementedAgentServer
 // for forward compatibility.
@@ -328,6 +346,12 @@ type AgentServer interface {
 	// MiB long or the caller goes. The interface isn't made promiscuous. Every capture is
 	// written to the node's kernel log.
 	PacketCapture(*PacketCaptureRequest, grpc.ServerStreamingServer[PacketCaptureChunk]) error
+	// Operators too; not viewers. An order of crucible-operator's, which it
+	// also writes on the node's Node: the agent follows it as it would the
+	// annotation, and once, whichever comes first. It returns once the order
+	// is taken, not when it's done: the answer goes on the Node, as for one
+	// from there.
+	Order(context.Context, *OrderRequest) (*OrderResponse, error)
 	mustEmbedUnimplementedAgentServer()
 }
 
@@ -376,6 +400,9 @@ func (UnimplementedAgentServer) SupportBundle(*SupportBundleRequest, grpc.Server
 }
 func (UnimplementedAgentServer) PacketCapture(*PacketCaptureRequest, grpc.ServerStreamingServer[PacketCaptureChunk]) error {
 	return status.Error(codes.Unimplemented, "method PacketCapture not implemented")
+}
+func (UnimplementedAgentServer) Order(context.Context, *OrderRequest) (*OrderResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method Order not implemented")
 }
 func (UnimplementedAgentServer) mustEmbedUnimplementedAgentServer() {}
 func (UnimplementedAgentServer) testEmbeddedByValue()               {}
@@ -597,6 +624,24 @@ func _Agent_PacketCapture_Handler(srv interface{}, stream grpc.ServerStream) err
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type Agent_PacketCaptureServer = grpc.ServerStreamingServer[PacketCaptureChunk]
 
+func _Agent_Order_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OrderRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).Order(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_Order_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).Order(ctx, req.(*OrderRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // Agent_ServiceDesc is the grpc.ServiceDesc for Agent service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -635,6 +680,10 @@ var Agent_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "ListDirectory",
 			Handler:    _Agent_ListDirectory_Handler,
+		},
+		{
+			MethodName: "Order",
+			Handler:    _Agent_Order_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

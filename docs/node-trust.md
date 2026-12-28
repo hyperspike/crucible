@@ -409,17 +409,29 @@ minutes for the node to be Ready.
 
 ### How a node gets its orders
 
-Nothing on a node listens for them:
+The operator writes every order on the node's `Node`, as an annotation, and
+then hands the same order to the node's agent, through [its
+API](self-managed.md#the-node-agents-api). Built.
 
 - **A running node's agent** reads its own `Node` every 30 seconds, through its
   [API server proxy](self-managed.md#more-control-plane-nodes) and with
-  kubelet's certificate. Built. The agent says there which machine and which
-  boot this is, and the operator puts the order to reboot beside it. An order
-  names the boot it's for and runs out after 15 minutes by the API server's
-  clock. So it's followed once, and not by a node whose cable was cut until
-  later. For a reinstall, it also says to start the installer. It's on the
-  `Node` and not the `Machine` because a node can't read another's `Node`, with
-  no permissions to keep up.
+  kubelet's certificate. The agent says there which machine and which boot
+  this is, and the operator puts the order to reboot beside it. An order names
+  the boot it's for and runs out after 15 minutes by the API server's clock. So
+  it's followed once, and not by a node whose cable was cut until later. For a
+  reinstall, it also says to start the installer. It's on the `Node` and not
+  the `Machine` because a node can't read another's `Node`, with no permissions
+  to keep up.
+- **The same order, through the agent's API.** Right after the annotation is
+  written, the operator calls the agent's `Order` with it, at the node's
+  `InternalIP`, and waits five seconds at most. It does that in the background
+  and only logs a failure: the annotation is still there, so a node that
+  wasn't reached follows the order within 30 seconds anyway. That's worth
+  doing for two reasons. An order takes effect in about a second, not up to
+  30. And a node that can't read its `Node`, because its kubelet's certificate
+  is broken or its API server proxy is cut off from the API servers, can still
+  be rebooted by repair through its agent, where otherwise its power would have
+  to be cut through the BMC.
 - **The installer** asks the site's server, which
   [signs its answer](node-attestation.md#announcing-a-machine). It knows the
   server's key from the machine config, which it fetches and checks against the
@@ -428,9 +440,52 @@ Nothing on a node listens for them:
   same goes for a wipe. For a reinstall, the installer leaves a note for the
   node, which resets `/var` at its next boot, before it reads anything on it.
   Whoever could forge that note could erase the disk.
-- **A node that does neither** needs its power cut. With a
+- **A node that does none of that** needs its power cut. With a
   [BMC](resources.md#power), the operator does that over Redfish, and sets a
   one-time network boot for step 2. Built.
+
+**Why the annotations stay.** They're the record the controllers decide from:
+what was ordered, when it runs out, and the agent's answer, which goes back as
+an annotation however the order came. A call can be lost and leaves nothing
+behind; the annotation survives the operator's restart, and reaches a node
+that was down or cut off when the order was given. And they need nothing
+beyond kubelet's own certificate, where the API needs a certificate for the
+operator and port 7445 open from it to every node.
+
+**An order is followed once**, whichever way it comes first. The agent follows
+both through the same code, and each kind remembers the last order it took:
+
+- A **reboot** is for one boot ID, and refused for any other, so one that comes
+  late, by either way, can't reboot the node again. A reboot under way takes
+  no second.
+- A **snapshot**, a **renewal of certificates**, an **upgrade** and **pulling
+  images** have IDs. The agent takes each ID once while it runs, and its answer
+  on the `Node` says it's done after that. An upgrade also keeps its state on
+  `/var`, across the reboot into the new release.
+- **Removing an etcd member** is done once at a time, and removes only a member
+  that's there, so doing it again changes nothing.
+
+**Deadlines.** An order from the `Node` runs out by the API server's clock, as
+it always did, and the agent checks that. An order through the API isn't
+checked against the node's clock, which may be wrong: the operator calls as it
+writes the order, and only then, so the call is itself fresh. The boot ID is
+what keeps a reboot from being followed twice.
+
+**The operator's certificate** comes from the machine CA, in a third group,
+`crucible:node-operators`, which may call `Order` and nothing else. The
+operator makes a key in memory and asks for it with a
+CertificateSigningRequest for the signer `crucible.hyperspike.io/agent`, the
+one the workers' agents use, and a control-plane node's agent signs it. It
+signs only a request from crucible-operator's service account,
+`system:serviceaccount:crucible-system:crucible-controller-manager`, or from
+an admin of the cluster (`kubeadm:cluster-admins` or `system:masters`, as an
+operator run from outside the cluster is), for a client certificate named
+exactly `CN=crucible-operator,O=crucible:node-operators`, for a week at most.
+The operator renews it at half that. Whoever can run a pod as that service
+account can reboot nodes with it, which is no more than they can do already by
+annotating `Node`s. A cluster without self-managed nodes has no `Node` with
+`crucible.hyperspike.io/machine` on it, so the operator asks for nothing and
+calls nothing there. `--node-orders-api=false` turns it off.
 
 ### Replacing a control-plane node
 
@@ -466,9 +521,10 @@ address. It gets the cluster's keys from a control-plane node as the others did.
 watchdog still resets one that hangs, and the operator sets aside one that stays
 away. So a BMC is worth having, but isn't required.
 
-The agent's gRPC API was meant for this. Repair doesn't need it: the API is
-for a person, when Kubernetes doesn't work ([The node agent's
-API](self-managed.md#the-node-agents-api)).
+The agent's gRPC API helps: a node whose kubelet is broken, but whose agent
+answers, gets its order to reboot through it ([How a node gets its
+orders](#how-a-node-gets-its-orders)). Repair doesn't depend on it, though: the
+annotation and the BMC do what they did without it.
 
 ### What keeps repair from doing harm
 

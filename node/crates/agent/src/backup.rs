@@ -373,6 +373,35 @@ fn pem_certificates(bundle: &str) -> Result<Vec<Certificate<'static>>> {
 mod tests {
     use super::*;
 
+    /// As for images: the orders' loop and the agent's API both start a
+    /// snapshot here.
+    #[test]
+    fn a_snapshot_ordered_twice_is_taken_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        let answers = Arc::new(AtomicUsize::new(0));
+        let given = |id: &str| {
+            let answers = answers.clone();
+            let order =
+                Order { id: id.into(), cluster: "c".into(), time: String::new(), before: u64::MAX, targets: vec![] };
+            // No recovery key: it fails at once, before etcd.
+            start(order, Setup::default(), "cp1".into(), "m".into(), move |_| {
+                answers.fetch_add(1, Ordering::SeqCst);
+            });
+        };
+        given("b1");
+        given("b1");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while answers.load(Ordering::SeqCst) == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        given("b1");
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(answers.load(Ordering::SeqCst), 1, "it was taken more than once");
+    }
+
     fn message(blob: &[u8], remaining: usize) -> String {
         json!({"result": {"remaining_bytes": remaining.to_string(), "blob": STANDARD.encode(blob)}}).to_string()
     }

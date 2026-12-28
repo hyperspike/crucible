@@ -103,7 +103,39 @@ fn pulled(output: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+
+    /// The orders' loop and the agent's API both start an order here, so
+    /// one that comes both ways is followed once.
+    #[test]
+    fn an_order_given_twice_is_followed_once() {
+        let answers = Arc::new(AtomicUsize::new(0));
+        let given = |id: &str| {
+            let answers = answers.clone();
+            // Not a version: it fails at once, without kubeadm.
+            let order = Order { id: id.into(), before: u64::MAX, kubernetes: "next".into() };
+            start(order, move |_| {
+                answers.fetch_add(1, Ordering::SeqCst);
+            });
+        };
+        given("p1");
+        given("p1");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while answers.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        given("p1");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(answers.load(Ordering::SeqCst), 1, "it was followed more than once");
+        given("p2");
+        while answers.load(Ordering::SeqCst) == 1 && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(answers.load(Ordering::SeqCst), 2, "another order wasn't followed");
+    }
 
     #[test]
     fn reads_an_order_and_writes_an_answer_as_the_operator_does() {

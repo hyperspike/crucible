@@ -3,8 +3,9 @@
 // It's served by every node's crucible-agent, over TLS on port 7445, with a
 // server certificate from the cluster's machine CA. Callers need a client
 // certificate from the machine CA that isn't revoked, in the group (O)
-// crucible:node-admins, which may make every call, or crucible:node-viewers,
-// which may make those marked "Viewers too".
+// crucible:node-admins, which may make every call, crucible:node-viewers,
+// which may make those marked "Viewers too", or crucible:node-operators,
+// crucible-operator's, which may make only Order.
 //
 // It works whether or not kubelet and the API server do, which is when it's
 // needed most. A new field or call is added; one is never changed or reused.
@@ -61,6 +62,12 @@ service Agent {
   // MiB long or the caller goes. The interface isn't made promiscuous. Every capture is
   // written to the node's kernel log.
   rpc PacketCapture(PacketCaptureRequest) returns (stream PacketCaptureChunk);
+  // Operators too; not viewers. An order of crucible-operator's, which it
+  // also writes on the node's Node: the agent follows it as it would the
+  // annotation, and once, whichever comes first. It returns once the order
+  // is taken, not when it's done: the answer goes on the Node, as for one
+  // from there.
+  rpc Order(OrderRequest) returns (OrderResponse);
 }
 
 message StatusRequest {}
@@ -273,3 +280,17 @@ message BpfInstruction {
 message PacketCaptureChunk {
   bytes data = 1;
 }
+
+message OrderRequest {
+  // "reboot", "remove-etcd-member", "backup", "renew-certificates",
+  // "upgrade" or "pull-images".
+  string kind = 1;
+  // The order, in JSON. For "reboot", {"boot": "<boot ID>", "to":
+  // "installer"}, with "to" left out to start the node itself: it's refused
+  // unless the boot ID is the node's current one. For "remove-etcd-member",
+  // {"name": "<node>"}. For the others, what the order's annotation holds:
+  // crucible.hyperspike.io/backup, renew-certificates, upgrade or pull-images.
+  string order = 2;
+}
+
+message OrderResponse {}

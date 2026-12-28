@@ -26,6 +26,7 @@ import (
 
 	"hyperspike.io/crucible/api/v1alpha1"
 	"hyperspike.io/crucible/internal/backup"
+	"hyperspike.io/crucible/internal/nodeorders"
 )
 
 const (
@@ -72,6 +73,8 @@ type BackupReconciler struct {
 	// Reader doesn't cache, as the operator can't list Secrets.
 	Reader client.Reader
 	Now    func() time.Time
+	// Orders hands the orders to the nodes' agents too.
+	Orders NodeOrders
 }
 
 func (r *BackupReconciler) now() time.Time {
@@ -316,6 +319,7 @@ func (r *BackupReconciler) order(ctx context.Context, c *v1alpha1.Cluster, now t
 	if err := r.Client.Patch(ctx, n, patch); err != nil {
 		return err
 	}
+	deliver(ctx, r.Orders, n, nodeorders.Backup, string(raw))
 	st := c.Status.Backup
 	st.Ordered = &v1alpha1.EtcdSnapshotOrder{
 		ID: id, Time: metav1.Time{Time: now}, Node: n.Name, Before: metav1.Time{Time: before},

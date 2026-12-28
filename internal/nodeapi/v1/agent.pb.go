@@ -3,8 +3,9 @@
 // It's served by every node's crucible-agent, over TLS on port 7445, with a
 // server certificate from the cluster's machine CA. Callers need a client
 // certificate from the machine CA that isn't revoked, in the group (O)
-// crucible:node-admins, which may make every call, or crucible:node-viewers,
-// which may make those marked "Viewers too".
+// crucible:node-admins, which may make every call, crucible:node-viewers,
+// which may make those marked "Viewers too", or crucible:node-operators,
+// crucible-operator's, which may make only Order.
 //
 // It works whether or not kubelet and the API server do, which is when it's
 // needed most. A new field or call is added; one is never changed or reused.
@@ -1742,6 +1743,101 @@ func (x *PacketCaptureChunk) GetData() []byte {
 	return nil
 }
 
+type OrderRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// "reboot", "remove-etcd-member", "backup", "renew-certificates",
+	// "upgrade" or "pull-images".
+	Kind string `protobuf:"bytes,1,opt,name=kind,proto3" json:"kind,omitempty"`
+	// The order, in JSON. For "reboot", {"boot": "<boot ID>", "to":
+	// "installer"}, with "to" left out to start the node itself: it's refused
+	// unless the boot ID is the node's current one. For "remove-etcd-member",
+	// {"name": "<node>"}. For the others, what the order's annotation holds:
+	// crucible.hyperspike.io/backup, renew-certificates, upgrade or pull-images.
+	Order         string `protobuf:"bytes,2,opt,name=order,proto3" json:"order,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OrderRequest) Reset() {
+	*x = OrderRequest{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[30]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OrderRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OrderRequest) ProtoMessage() {}
+
+func (x *OrderRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[30]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OrderRequest.ProtoReflect.Descriptor instead.
+func (*OrderRequest) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{30}
+}
+
+func (x *OrderRequest) GetKind() string {
+	if x != nil {
+		return x.Kind
+	}
+	return ""
+}
+
+func (x *OrderRequest) GetOrder() string {
+	if x != nil {
+		return x.Order
+	}
+	return ""
+}
+
+type OrderResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *OrderResponse) Reset() {
+	*x = OrderResponse{}
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[31]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *OrderResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*OrderResponse) ProtoMessage() {}
+
+func (x *OrderResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_crucible_node_v1_agent_proto_msgTypes[31]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use OrderResponse.ProtoReflect.Descriptor instead.
+func (*OrderResponse) Descriptor() ([]byte, []int) {
+	return file_crucible_node_v1_agent_proto_rawDescGZIP(), []int{31}
+}
+
 var File_crucible_node_v1_agent_proto protoreflect.FileDescriptor
 
 const file_crucible_node_v1_agent_proto_rawDesc = "" +
@@ -1845,13 +1941,17 @@ const file_crucible_node_v1_agent_proto_rawDesc = "" +
 	"\x02jf\x18\x03 \x01(\rR\x02jf\x12\f\n" +
 	"\x01k\x18\x04 \x01(\rR\x01k\"(\n" +
 	"\x12PacketCaptureChunk\x12\x12\n" +
-	"\x04data\x18\x01 \x01(\fR\x04data*~\n" +
+	"\x04data\x18\x01 \x01(\fR\x04data\"8\n" +
+	"\fOrderRequest\x12\x12\n" +
+	"\x04kind\x18\x01 \x01(\tR\x04kind\x12\x14\n" +
+	"\x05order\x18\x02 \x01(\tR\x05order\"\x0f\n" +
+	"\rOrderResponse*~\n" +
 	"\bFileType\x12\x19\n" +
 	"\x15FILE_TYPE_UNSPECIFIED\x10\x00\x12\x12\n" +
 	"\x0eFILE_TYPE_FILE\x10\x01\x12\x17\n" +
 	"\x13FILE_TYPE_DIRECTORY\x10\x02\x12\x15\n" +
 	"\x11FILE_TYPE_SYMLINK\x10\x03\x12\x13\n" +
-	"\x0fFILE_TYPE_OTHER\x10\x042\x9e\t\n" +
+	"\x0fFILE_TYPE_OTHER\x10\x042\xe8\t\n" +
 	"\x05Agent\x12K\n" +
 	"\x06Status\x12\x1f.crucible.node.v1.StatusRequest\x1a .crucible.node.v1.StatusResponse\x12C\n" +
 	"\x04Logs\x12\x1d.crucible.node.v1.LogsRequest\x1a\x1a.crucible.node.v1.LogChunk0\x01\x12K\n" +
@@ -1865,7 +1965,8 @@ const file_crucible_node_v1_agent_proto_rawDesc = "" +
 	"\bReadFile\x12!.crucible.node.v1.ReadFileRequest\x1a\x1b.crucible.node.v1.FileChunk0\x01\x12`\n" +
 	"\rListDirectory\x12&.crucible.node.v1.ListDirectoryRequest\x1a'.crucible.node.v1.ListDirectoryResponse\x12_\n" +
 	"\rSupportBundle\x12&.crucible.node.v1.SupportBundleRequest\x1a$.crucible.node.v1.SupportBundleChunk0\x01\x12_\n" +
-	"\rPacketCapture\x12&.crucible.node.v1.PacketCaptureRequest\x1a$.crucible.node.v1.PacketCaptureChunk0\x01B4Z2hyperspike.io/crucible/internal/nodeapi/v1;nodeapib\x06proto3"
+	"\rPacketCapture\x12&.crucible.node.v1.PacketCaptureRequest\x1a$.crucible.node.v1.PacketCaptureChunk0\x01\x12H\n" +
+	"\x05Order\x12\x1e.crucible.node.v1.OrderRequest\x1a\x1f.crucible.node.v1.OrderResponseB4Z2hyperspike.io/crucible/internal/nodeapi/v1;nodeapib\x06proto3"
 
 var (
 	file_crucible_node_v1_agent_proto_rawDescOnce sync.Once
@@ -1880,7 +1981,7 @@ func file_crucible_node_v1_agent_proto_rawDescGZIP() []byte {
 }
 
 var file_crucible_node_v1_agent_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_crucible_node_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 30)
+var file_crucible_node_v1_agent_proto_msgTypes = make([]protoimpl.MessageInfo, 32)
 var file_crucible_node_v1_agent_proto_goTypes = []any{
 	(FileType)(0),                     // 0: crucible.node.v1.FileType
 	(*StatusRequest)(nil),             // 1: crucible.node.v1.StatusRequest
@@ -1913,6 +2014,8 @@ var file_crucible_node_v1_agent_proto_goTypes = []any{
 	(*PacketCaptureRequest)(nil),      // 28: crucible.node.v1.PacketCaptureRequest
 	(*BpfInstruction)(nil),            // 29: crucible.node.v1.BpfInstruction
 	(*PacketCaptureChunk)(nil),        // 30: crucible.node.v1.PacketCaptureChunk
+	(*OrderRequest)(nil),              // 31: crucible.node.v1.OrderRequest
+	(*OrderResponse)(nil),             // 32: crucible.node.v1.OrderResponse
 }
 var file_crucible_node_v1_agent_proto_depIdxs = []int32{
 	3,  // 0: crucible.node.v1.StatusResponse.release:type_name -> crucible.node.v1.Release
@@ -1934,21 +2037,23 @@ var file_crucible_node_v1_agent_proto_depIdxs = []int32{
 	23, // 16: crucible.node.v1.Agent.ListDirectory:input_type -> crucible.node.v1.ListDirectoryRequest
 	26, // 17: crucible.node.v1.Agent.SupportBundle:input_type -> crucible.node.v1.SupportBundleRequest
 	28, // 18: crucible.node.v1.Agent.PacketCapture:input_type -> crucible.node.v1.PacketCaptureRequest
-	2,  // 19: crucible.node.v1.Agent.Status:output_type -> crucible.node.v1.StatusResponse
-	6,  // 20: crucible.node.v1.Agent.Logs:output_type -> crucible.node.v1.LogChunk
-	8,  // 21: crucible.node.v1.Agent.Reboot:output_type -> crucible.node.v1.RebootResponse
-	10, // 22: crucible.node.v1.Agent.EtcdMembers:output_type -> crucible.node.v1.EtcdMembersResponse
-	13, // 23: crucible.node.v1.Agent.EtcdSnapshot:output_type -> crucible.node.v1.EtcdSnapshotChunk
-	15, // 24: crucible.node.v1.Agent.IssueCertificate:output_type -> crucible.node.v1.IssueCertificateResponse
-	17, // 25: crucible.node.v1.Agent.RevokeCertificates:output_type -> crucible.node.v1.RevocationList
-	19, // 26: crucible.node.v1.Agent.PutRevocations:output_type -> crucible.node.v1.PutRevocationsResponse
-	17, // 27: crucible.node.v1.Agent.Revocations:output_type -> crucible.node.v1.RevocationList
-	22, // 28: crucible.node.v1.Agent.ReadFile:output_type -> crucible.node.v1.FileChunk
-	24, // 29: crucible.node.v1.Agent.ListDirectory:output_type -> crucible.node.v1.ListDirectoryResponse
-	27, // 30: crucible.node.v1.Agent.SupportBundle:output_type -> crucible.node.v1.SupportBundleChunk
-	30, // 31: crucible.node.v1.Agent.PacketCapture:output_type -> crucible.node.v1.PacketCaptureChunk
-	19, // [19:32] is the sub-list for method output_type
-	6,  // [6:19] is the sub-list for method input_type
+	31, // 19: crucible.node.v1.Agent.Order:input_type -> crucible.node.v1.OrderRequest
+	2,  // 20: crucible.node.v1.Agent.Status:output_type -> crucible.node.v1.StatusResponse
+	6,  // 21: crucible.node.v1.Agent.Logs:output_type -> crucible.node.v1.LogChunk
+	8,  // 22: crucible.node.v1.Agent.Reboot:output_type -> crucible.node.v1.RebootResponse
+	10, // 23: crucible.node.v1.Agent.EtcdMembers:output_type -> crucible.node.v1.EtcdMembersResponse
+	13, // 24: crucible.node.v1.Agent.EtcdSnapshot:output_type -> crucible.node.v1.EtcdSnapshotChunk
+	15, // 25: crucible.node.v1.Agent.IssueCertificate:output_type -> crucible.node.v1.IssueCertificateResponse
+	17, // 26: crucible.node.v1.Agent.RevokeCertificates:output_type -> crucible.node.v1.RevocationList
+	19, // 27: crucible.node.v1.Agent.PutRevocations:output_type -> crucible.node.v1.PutRevocationsResponse
+	17, // 28: crucible.node.v1.Agent.Revocations:output_type -> crucible.node.v1.RevocationList
+	22, // 29: crucible.node.v1.Agent.ReadFile:output_type -> crucible.node.v1.FileChunk
+	24, // 30: crucible.node.v1.Agent.ListDirectory:output_type -> crucible.node.v1.ListDirectoryResponse
+	27, // 31: crucible.node.v1.Agent.SupportBundle:output_type -> crucible.node.v1.SupportBundleChunk
+	30, // 32: crucible.node.v1.Agent.PacketCapture:output_type -> crucible.node.v1.PacketCaptureChunk
+	32, // 33: crucible.node.v1.Agent.Order:output_type -> crucible.node.v1.OrderResponse
+	20, // [20:34] is the sub-list for method output_type
+	6,  // [6:20] is the sub-list for method input_type
 	6,  // [6:6] is the sub-list for extension type_name
 	6,  // [6:6] is the sub-list for extension extendee
 	0,  // [0:6] is the sub-list for field type_name
@@ -1965,7 +2070,7 @@ func file_crucible_node_v1_agent_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_crucible_node_v1_agent_proto_rawDesc), len(file_crucible_node_v1_agent_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   30,
+			NumMessages:   32,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
