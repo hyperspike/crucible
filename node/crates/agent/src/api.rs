@@ -5,8 +5,9 @@
 //! server's certificate and the CA its callers' are checked against are on
 //! /var (see identity). Only a client certificate from the machine CA that
 //! isn't revoked (see revocation), in the group NODE_ADMINS, may make every
-//! call; one in NODE_VIEWERS, those that only read and hold no secret. Nodes'
-//! own certificates are for serving, so a node can't call another's.
+//! call; one in NODE_VIEWERS, those that only read and hold no secret; one in
+//! NODE_OPERATORS, crucible-operator's, only Order. Nodes' own certificates
+//! are for serving, so a node can't call another's.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufReader, ErrorKind, Read, Write};
@@ -33,7 +34,7 @@ use crate::ca::Ca;
 use crate::debug::{self, Bundle, Capture};
 use crate::identity::{self, Identity};
 use crate::revocation::{self, Store};
-use crate::{Result, ca, etcd, log, upgrade};
+use crate::{Result, ca, etcd, log, orders, upgrade};
 
 pub mod pb {
     #![allow(clippy::all)]
@@ -70,6 +71,8 @@ pub trait Host: Send + Sync + 'static {
     fn support_bundle(&self, out: &mut dyn Write) -> std::result::Result<(), Status>;
     /// A pcap file, until the capture's limits or `out` is closed.
     fn packet_capture(&self, capture: &Capture, out: &Sink) -> std::result::Result<debug::Captured, Status>;
+    /// Follows an order of the operator's, as orders does one from the Node.
+    fn order(&self, order: orders::Order, by: &str) -> std::result::Result<(), Status>;
 }
 
 /// Where a stream's pieces go, from a thread that may block.
@@ -206,6 +209,8 @@ struct Api {
 enum Need {
     /// It only reads, and nothing it reads is secret.
     View,
+    /// It's an order of the operator's, which it also writes on the Node.
+    Order,
     Admin,
 }
 
@@ -234,12 +239,14 @@ impl Api {
         // Each attribute on its own: a name can have a comma in it.
         let groups: Vec<String> = tbs.subject().iter().map(ToString::to_string).collect();
         let is = |group: &str| groups.iter().any(|g| *g == format!("O={group}"));
-        let may = is(ca::NODE_ADMINS) || (need == Need::View && is(ca::NODE_VIEWERS));
+        let may = is(ca::NODE_ADMINS)
+            || (need == Need::View && is(ca::NODE_VIEWERS))
+            || (need == Need::Order && is(ca::NODE_OPERATORS));
         if !may {
-            let wanted = if need == Need::View {
-                format!("{} or {}", ca::NODE_ADMINS, ca::NODE_VIEWERS)
-            } else {
-                ca::NODE_ADMINS.to_string()
+            let wanted = match need {
+                Need::View => format!("{} or {}", ca::NODE_ADMINS, ca::NODE_VIEWERS),
+                Need::Order => format!("{} or {}", ca::NODE_ADMINS, ca::NODE_OPERATORS),
+                Need::Admin => ca::NODE_ADMINS.to_string(),
             };
             return Err(Status::permission_denied(format!("{subject} isn't one of {wanted}")));
         }
@@ -516,6 +523,20 @@ impl Agent for Api {
             |data| pb::PacketCaptureChunk { data },
         )))
     }
+
+    async fn order(
+        &self,
+        request: Request<pb::OrderRequest>,
+    ) -> std::result::Result<Response<pb::OrderResponse>, Status> {
+        let by = self.authorize(&request, Need::Order)?.by;
+        let pb::OrderRequest { kind, order } = request.into_inner();
+        let order = orders::Order::parse(&kind, &order).map_err(Status::invalid_argument)?;
+        // Which way an order came, for whoever reads the kernel's log.
+        log(&format!("an order to {kind}, through the agent's API, from {by}"));
+        let host = self.host.clone();
+        blocking(move || host.order(order, &by)).await?;
+        Ok(Response::new(pb::OrderResponse {}))
+    }
 }
 
 /// What crucible-init's services may be called: its requests are words.
@@ -703,6 +724,13 @@ impl Host for NodeHost {
     fn packet_capture(&self, capture: &Capture, out: &Sink) -> std::result::Result<debug::Captured, Status> {
         debug::capture(capture, &mut { out }, &|| out.closed())
     }
+
+    fn order(&self, order: orders::Order, by: &str) -> std::result::Result<(), Status> {
+        orders::deliver(order, by).map_err(|e| {
+            log(&format!("refusing an order through the agent's API, from {by}: {e}"));
+            Status::failed_precondition(e)
+        })
+    }
 }
 
 /// A service's log, from crucible-init's ring buffer.
@@ -817,6 +845,7 @@ mod tests {
 
     struct Fake {
         rebooted: Mutex<Vec<String>>,
+        ordered: Mutex<Vec<(orders::Order, String)>>,
         ca: Ca,
         read: Mutex<Vec<String>>,
         captured: Mutex<Vec<Capture>>,
@@ -884,6 +913,14 @@ mod tests {
             out.send(pcap);
             Ok(debug::Captured { packets: 1, dropped: 0 })
         }
+
+        fn order(&self, order: orders::Order, by: &str) -> std::result::Result<(), Status> {
+            if matches!(&order, orders::Order::Reboot { boot, .. } if boot != "this") {
+                return Err(Status::failed_precondition("that reboot was for another boot"));
+            }
+            self.ordered.lock().unwrap().push((order, by.into()));
+            Ok(())
+        }
     }
 
     async fn collect<T>(
@@ -949,6 +986,7 @@ mod tests {
         let incoming = TcpIncoming::bind(SocketAddr::from(([127, 0, 0, 1], port))).unwrap();
         let fake = Arc::new(Fake {
             rebooted: Mutex::default(),
+            ordered: Mutex::default(),
             ca: Ca { certificate: ca.certificate.clone(), key: ca.key.clone() },
             read: Mutex::default(),
             captured: Mutex::default(),
@@ -1081,6 +1119,57 @@ mod tests {
         assert_eq!(fake.rebooted.lock().unwrap().len(), 1);
         let mut bundle = viewer.support_bundle(pb::SupportBundleRequest {}).await.unwrap().into_inner();
         while bundle.message().await.unwrap().is_some() {}
+        let order = || pb::OrderRequest { kind: "reboot".into(), order: r#"{"boot":"this"}"#.into() };
+        assert_eq!(viewer.order(order()).await.unwrap_err().code(), tonic::Code::PermissionDenied);
+
+        // The operator gives orders, and does nothing else.
+        let mut operator = client(&ca, port, identity::OPERATOR_NAME).await;
+        operator.order(order()).await.unwrap();
+        let installer = pb::OrderRequest { kind: "reboot".into(), order: r#"{"boot":"this","to":"installer"}"#.into() };
+        operator.order(installer).await.unwrap();
+        let backup = r#"{"id":"b1","cluster":"hub","before":1,"targets":[]}"#;
+        operator.order(pb::OrderRequest { kind: "backup".into(), order: backup.into() }).await.unwrap();
+        {
+            let ordered = fake.ordered.lock().unwrap();
+            let kinds: Vec<_> = ordered.iter().map(|(o, _)| o.clone()).collect();
+            assert!(matches!(&kinds[..], [
+                orders::Order::Reboot { start: orders::Start::Node, .. },
+                orders::Order::Reboot { start: orders::Start::Installer, .. },
+                orders::Order::Backup(b),
+            ] if b.id == "b1"));
+            assert!(ordered[0].1.starts_with("CN=crucible-operator,O=crucible:node-operators, from 127.0.0.1"));
+        }
+        for (kind, order, code) in [
+            ("reboot", r#"{"boot":"last"}"#, tonic::Code::FailedPrecondition),
+            ("reboot", r#"{"boot":"this","to":"elsewhere"}"#, tonic::Code::InvalidArgument),
+            ("reboot", r#"{"boot":""}"#, tonic::Code::InvalidArgument),
+            ("wipe", "{}", tonic::Code::InvalidArgument),
+            ("upgrade", "{", tonic::Code::InvalidArgument),
+        ] {
+            let refused = operator.order(pb::OrderRequest { kind: kind.into(), order: order.into() }).await;
+            assert_eq!(refused.unwrap_err().code(), code, "{kind} {order}");
+        }
+        assert_eq!(fake.ordered.lock().unwrap().len(), 3);
+        for denied in [
+            operator.status(pb::StatusRequest {}).await.map(|_| ()),
+            operator.logs(pb::LogsRequest { service: "kubelet".into(), follow: false }).await.map(|_| ()),
+            operator.reboot(pb::RebootRequest { slot: String::new() }).await.map(|_| ()),
+            operator.etcd_members(pb::EtcdMembersRequest {}).await.map(|_| ()),
+            operator.etcd_snapshot(pb::EtcdSnapshotRequest {}).await.map(|_| ()),
+            operator.issue_certificate(ask("viewer", 0)).await.map(|_| ()),
+            operator.revocations(pb::RevocationsRequest {}).await.map(|_| ()),
+            operator
+                .revoke_certificates(pb::RevokeCertificatesRequest { serial_numbers: vec![vec![1]] })
+                .await
+                .map(|_| ()),
+            operator.put_revocations(pb::PutRevocationsRequest { crl: vec![] }).await.map(|_| ()),
+        ] {
+            assert_eq!(denied.unwrap_err().code(), tonic::Code::PermissionDenied);
+        }
+        assert_eq!(fake.rebooted.lock().unwrap().len(), 1);
+        // An admin may give orders too.
+        admin.order(order()).await.unwrap();
+        assert_eq!(fake.ordered.lock().unwrap().len(), 4);
 
         // Revoked, it can't call at all; nor can an admin revoke their own.
         let own = admin.status(pb::StatusRequest {}).await.map(|_| ());

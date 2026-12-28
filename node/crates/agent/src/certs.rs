@@ -69,7 +69,7 @@ pub struct Expiry {
 }
 
 /// An order to renew: crucible.hyperspike.io/renew-certificates.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct Order {
     pub id: String,
     /// When it runs out, in Unix time.

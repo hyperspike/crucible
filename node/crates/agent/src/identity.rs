@@ -8,6 +8,12 @@
 //! the node already trusts, and brings the machine CA with it: the CA that a
 //! node trusts its callers by comes from nobody else.
 //!
+//! The same signer gives crucible-operator a client certificate, in
+//! NODE_OPERATORS, for a week, so that it can hand nodes their orders through
+//! the API as well as on their Nodes (docs/node-trust.md, "How a node gets
+//! its orders"). Only its service account, or an admin of the cluster, may
+//! ask for one.
+//!
 //! Both are kept on the encrypted /var, so that a node serves its API whether
 //! or not the API server answers, once it has had a certificate.
 
@@ -52,6 +58,23 @@ const PATIENCE: Duration = Duration::from_secs(10 * 60);
 const HOUR: Duration = Duration::from_secs(60 * 60);
 /// What a request has to ask for, and nothing else.
 const USAGES: [&str; 2] = ["digital signature", "server auth"];
+/// crucible-operator's service account, as config/default names it, which is
+/// what the seed and the Helm chart install (the chart's check in the
+/// Makefile holds it to the name). Whoever can run a pod as it can already
+/// reboot nodes, by annotating their Nodes.
+const OPERATOR_ACCOUNT: &str = "system:serviceaccount:crucible-system:crucible-controller-manager";
+/// Groups that can do all the operator does and more, whose members may ask
+/// as well: an operator run from outside the cluster, with an admin's
+/// kubeconfig, as node/test/cluster.py runs it.
+const ADMIN_GROUPS: [&str; 2] = ["kubeadm:cluster-admins", "system:masters"];
+/// The one name the operator's certificate may have.
+pub const OPERATOR_NAME: &str = "CN=crucible-operator,O=crucible:node-operators";
+const OPERATOR_USAGES: [&str; 2] = ["client auth", "digital signature"];
+/// It's renewed at half that. A short life, because nothing revokes it when
+/// the operator's pod goes: it's on no disk, so it only goes stale.
+const OPERATOR_LIFE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// The shortest a CertificateSigningRequest may ask for.
+const LEAST_LIFE: Duration = Duration::from_secs(10 * 60);
 
 /// In PEM.
 pub struct Identity {
@@ -256,7 +279,7 @@ fn sign_pending(own: &str) -> Result<()> {
         if refused(csr).is_some() || csr["status"]["certificate"].as_str().is_some_and(|c| !c.is_empty()) {
             continue;
         }
-        let (node, public) = match check(csr) {
+        let asked = match check(csr) {
             Ok(found) => found,
             Err(why) => {
                 log(&format!("refusing certificate request {name}: {why}"));
@@ -264,17 +287,28 @@ fn sign_pending(own: &str) -> Result<()> {
                 continue;
             }
         };
-        // Until kubelet has reported them.
-        let addresses = addresses(&api, &node)?;
-        if addresses.is_empty() {
-            continue;
-        }
-        let issued = machine_ca.server(&public, &node, &addresses, SystemTime::now(), LIFE)?;
-        let mut approved = decide(&api, csr, "Approved", "the node's kubelet asked for its agent")?;
+        let (issued, why, done) = match asked {
+            Asked::Agent { node, public } => {
+                // Until kubelet has reported them.
+                let addresses = addresses(&api, &node)?;
+                if addresses.is_empty() {
+                    continue;
+                }
+                let issued = machine_ca.server(&public, &node, &addresses, SystemTime::now(), LIFE)?;
+                let done = format!("signed the agent's certificate for {node}, for {addresses:?}");
+                (issued, "the node's kubelet asked for its agent", done)
+            }
+            Asked::Operator { public, life, by } => {
+                let issued = machine_ca.client(&public, OPERATOR_NAME, SystemTime::now(), life)?;
+                let done = format!("signed crucible-operator's certificate for {by}, for {}h", life.as_secs() / 3600);
+                (issued, "crucible-operator asked for its orders to nodes", done)
+            }
+        };
+        let mut approved = decide(&api, csr, "Approved", why)?;
         approved["status"]["certificate"] = json!(STANDARD.encode(format!("{issued}{}", machine_ca.certificate)));
         let url = api_proxy::url(&format!("{CSRS}/{name}/status"));
         match api.put(url).header("Content-Type", "application/json").send(serde_json::to_vec(&approved)?) {
-            Ok(_) => log(&format!("signed the agent's certificate for {node}, for {addresses:?}")),
+            Ok(_) => log(&done),
             // Another control-plane node got to it first.
             Err(ureq::Error::StatusCode(409)) => {}
             Err(e) => return Err(e.into()),
@@ -283,9 +317,69 @@ fn sign_pending(own: &str) -> Result<()> {
     Ok(())
 }
 
+/// What a request asks for.
+#[derive(Debug, PartialEq)]
+enum Asked {
+    /// A node's agent's server certificate.
+    Agent { node: String, public: p256::PublicKey },
+    /// crucible-operator's client certificate, asked for by `by`.
+    Operator { public: p256::PublicKey, life: Duration, by: String },
+}
+
+/// What a request is for, if it may have it: a node's kubelet asks for its
+/// agent's, and crucible-operator for its own.
+fn check(csr: &Value) -> Result<Asked> {
+    let user = csr["spec"]["username"].as_str().unwrap_or_default();
+    if user.starts_with("system:node:") {
+        let (node, public) = check_agent(csr)?;
+        return Ok(Asked::Agent { node, public });
+    }
+    check_operator(csr)
+}
+
+/// The operator's: from its service account or an admin of the cluster, for
+/// a client certificate with OPERATOR_NAME and nothing else, signed by its
+/// key. It lasts OPERATOR_LIFE, or less if it asks.
+fn check_operator(csr: &Value) -> Result<Asked> {
+    let spec = &csr["spec"];
+    let user = spec["username"].as_str().unwrap_or_default();
+    let admin = spec["groups"].as_array().is_some_and(|g| g.iter().any(|g| ADMIN_GROUPS.iter().any(|a| g == a)));
+    if user != OPERATOR_ACCOUNT && !admin {
+        return Err(format!("it isn't from a node's kubelet, nor from {OPERATOR_ACCOUNT}").into());
+    }
+    let mut usages: Vec<&str> = spec["usages"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    usages.sort_unstable();
+    if usages != OPERATOR_USAGES {
+        return Err(format!("it asks for {usages:?}, not {OPERATOR_USAGES:?}").into());
+    }
+    let public = signed_request(spec, OPERATOR_NAME)?;
+    let life = match spec["expirationSeconds"].as_u64() {
+        Some(asked) => Duration::from_secs(asked).clamp(LEAST_LIFE, OPERATOR_LIFE),
+        None => OPERATOR_LIFE,
+    };
+    Ok(Asked::Operator { public, life, by: user.to_string() })
+}
+
+/// The key of a request in the spec of a CertificateSigningRequest, which has
+/// to name `subject` and nothing else, and be signed by that key.
+fn signed_request(spec: &Value, subject: &str) -> Result<p256::PublicKey> {
+    let pem = STANDARD.decode(spec["request"].as_str().unwrap_or_default())?;
+    let request = CertReq::from_pem(&pem).map_err(|_| "its request isn't a CSR in PEM")?;
+    if request.info.subject.to_string() != subject {
+        return Err(format!("it names {}, not {subject}", request.info.subject).into());
+    }
+    let public = p256::PublicKey::from_public_key_der(&request.info.public_key.to_der()?)
+        .map_err(|_| "its key isn't a P-256 key")?;
+    let signature = DerSignature::from_bytes(request.signature.raw_bytes())?;
+    VerifyingKey::from(public)
+        .verify(&request.info.to_der()?, &signature)
+        .map_err(|_| "it isn't signed by the key it's for")?;
+    Ok(public)
+}
+
 /// The node a request is for, and its key: it has to come from that node's
 /// kubelet, name the node and nothing else, and be signed by its key.
-fn check(csr: &Value) -> Result<(String, p256::PublicKey)> {
+fn check_agent(csr: &Value) -> Result<(String, p256::PublicKey)> {
     let spec = &csr["spec"];
     let user = spec["username"].as_str().unwrap_or_default();
     let node = user.strip_prefix("system:node:").filter(|n| !n.is_empty()).ok_or("it isn't from a node's kubelet")?;
@@ -297,17 +391,7 @@ fn check(csr: &Value) -> Result<(String, p256::PublicKey)> {
     if usages != USAGES {
         return Err(format!("it asks for {usages:?}, not {USAGES:?}").into());
     }
-    let pem = STANDARD.decode(spec["request"].as_str().unwrap_or_default())?;
-    let request = CertReq::from_pem(&pem).map_err(|_| "its request isn't a CSR in PEM")?;
-    if request.info.subject.to_string() != format!("CN={node}") {
-        return Err(format!("it names {}, not CN={node}", request.info.subject).into());
-    }
-    let public = p256::PublicKey::from_public_key_der(&request.info.public_key.to_der()?)
-        .map_err(|_| "its key isn't a P-256 key")?;
-    let signature = DerSignature::from_bytes(request.signature.raw_bytes())?;
-    VerifyingKey::from(public)
-        .verify(&request.info.to_der()?, &signature)
-        .map_err(|_| "it isn't signed by the key it's for")?;
+    let public = signed_request(spec, &format!("CN={node}"))?;
     Ok((node.to_string(), public))
 }
 
@@ -367,9 +451,8 @@ mod tests {
     #[test]
     fn signs_only_what_a_nodes_kubelet_asks_for_itself() {
         let key = SigningKey::generate();
-        let (node, public) = check(&csr("w1", "system:node:w1", &key)).unwrap();
-        assert_eq!(node, "w1");
-        assert_eq!(public, (*key.verifying_key()).into());
+        let asked = check(&csr("w1", "system:node:w1", &key)).unwrap();
+        assert_eq!(asked, Asked::Agent { node: "w1".into(), public: (*key.verifying_key()).into() });
 
         // Another node's, or not a node's at all.
         assert!(check(&csr("w2", "system:node:w1", &key)).is_err());
@@ -391,6 +474,74 @@ mod tests {
         mine.signature = theirs.signature;
         swapped["spec"]["request"] = json!(STANDARD.encode(mine.to_pem(LineEnding::LF).unwrap()));
         assert!(check(&swapped).unwrap_err().to_string().contains("isn't signed"));
+        // A kubelet's can't be the operator's.
+        let mut posing = operator_csr(OPERATOR_NAME, "system:node:w1", &key);
+        posing["spec"]["groups"] = json!(["system:nodes", "system:authenticated"]);
+        assert!(check(&posing).unwrap_err().to_string().contains("asks for"));
+        posing["spec"]["usages"] = json!(["digital signature", "server auth"]);
+        assert!(check(&posing).unwrap_err().to_string().contains("names CN=crucible-operator"));
+    }
+
+    fn operator_csr(subject: &str, user: &str, key: &SigningKey) -> Value {
+        let request = RequestBuilder::new(subject.parse().unwrap()).unwrap().build::<_, DerSignature>(key).unwrap();
+        json!({"metadata": {"name": "o"}, "spec": {
+            "username": user,
+            "groups": ["system:serviceaccounts", "system:serviceaccounts:crucible-system", "system:authenticated"],
+            "usages": ["client auth", "digital signature"],
+            "expirationSeconds": 7 * 24 * 3600,
+            "request": STANDARD.encode(request.to_pem(LineEnding::LF).unwrap()),
+        }})
+    }
+
+    #[test]
+    fn signs_the_operators_and_nobody_elses() {
+        let key = SigningKey::generate();
+        let public: p256::PublicKey = (*key.verifying_key()).into();
+        let asked = check(&operator_csr(OPERATOR_NAME, OPERATOR_ACCOUNT, &key)).unwrap();
+        assert_eq!(asked, Asked::Operator { public, life: OPERATOR_LIFE, by: OPERATOR_ACCOUNT.into() });
+
+        // Another service account, even in the operator's namespace.
+        let other = "system:serviceaccount:crucible-system:default";
+        assert!(check(&operator_csr(OPERATOR_NAME, other, &key)).is_err());
+        assert!(check(&operator_csr(OPERATOR_NAME, "alice", &key)).is_err());
+        // An admin of the cluster, as an operator run from outside it is.
+        let mut admin = operator_csr(OPERATOR_NAME, "crucible-admin", &key);
+        admin["spec"]["groups"] = json!(["kubeadm:cluster-admins", "system:authenticated"]);
+        assert!(matches!(check(&admin).unwrap(), Asked::Operator { .. }));
+        // Another subject: an admin's role, or a group more.
+        for subject in [
+            "CN=crucible-node-admin,O=crucible:node-admins",
+            "CN=crucible-operator,O=crucible:node-admins",
+            "CN=crucible-operator,O=crucible:node-operators,O=crucible:node-admins",
+            "CN=crucible-operator",
+        ] {
+            assert!(check(&operator_csr(subject, OPERATOR_ACCOUNT, &key)).is_err(), "{subject}");
+        }
+        // Serving, or more than a client's.
+        for usages in [
+            json!(["digital signature", "server auth"]),
+            json!(["digital signature", "client auth", "server auth"]),
+            json!(["client auth"]),
+        ] {
+            let mut more = operator_csr(OPERATOR_NAME, OPERATOR_ACCOUNT, &key);
+            more["spec"]["usages"] = usages.clone();
+            assert!(check(&more).is_err(), "{usages}");
+        }
+        // Longer than a week is a week; shorter is fine.
+        let mut long = operator_csr(OPERATOR_NAME, OPERATOR_ACCOUNT, &key);
+        long["spec"]["expirationSeconds"] = json!(365 * 24 * 3600);
+        assert!(matches!(check(&long).unwrap(), Asked::Operator { life, .. } if life == OPERATOR_LIFE));
+        long["spec"]["expirationSeconds"] = json!(3600);
+        assert!(matches!(check(&long).unwrap(), Asked::Operator { life, .. } if life == HOUR));
+
+        // What's signed is a client's certificate, in the operators' group.
+        let ca = Ca::make_machine(SystemTime::now()).unwrap();
+        let pem = ca.client(&public, OPERATOR_NAME, SystemTime::now(), OPERATOR_LIFE).unwrap();
+        let issued = Certificate::from_pem(&pem).unwrap();
+        assert_eq!(issued.tbs_certificate().subject().to_string(), OPERATOR_NAME);
+        let usage: x509_cert::ext::pkix::ExtendedKeyUsage =
+            issued.tbs_certificate().get_extension().unwrap().unwrap().1;
+        assert_eq!(usage.0, [x509_cert::der::oid::db::rfc5280::ID_KP_CLIENT_AUTH]);
     }
 
     #[test]

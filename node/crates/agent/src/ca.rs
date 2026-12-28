@@ -64,6 +64,10 @@ pub const NODE_ADMINS: &str = "crucible:node-admins";
 /// Who may call only what reads, and holds no secret: a node's status, its
 /// logs, and etcd's members.
 pub const NODE_VIEWERS: &str = "crucible:node-viewers";
+/// crucible-operator, which may only hand nodes the orders it also writes on
+/// their Nodes. It gets its certificate through a CertificateSigningRequest
+/// (identity, `check`), not IssueCertificate.
+pub const NODE_OPERATORS: &str = "crucible:node-operators";
 /// The longest a certificate `crucible node certificate` asks for may last.
 /// Only the first admin's lasts as long as the CA.
 pub const MOST_LIFE: Duration = Duration::from_secs(366 * 24 * 60 * 60);
