@@ -1302,9 +1302,14 @@ def renewals(program, cluster, checks, nodes, step):
             served = cluster.tls.wrap_socket(s, server_hostname=n.address).getpeercert()
         after = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.strptime(served["notAfter"], "%b %d %H:%M:%S %Y %Z"))
         assert after > before[n.name]["time"], f"{n.name}'s API server serves a certificate until {after}"
-    status = cluster.get(f"/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters/{CLUSTER_NAME}")["status"]
-    valid = next(c for c in status["conditions"] if c["type"] == "CertificatesValid")
-    assert valid["status"] == "True", valid
+    # The last API server may still be restarting with its new certificate,
+    # so an answer can take more than one try.
+    def valid():
+        path = f"/apis/crucible.hyperspike.io/v1alpha1/namespaces/default/clusters/{CLUSTER_NAME}"
+        status = cluster.get(path)["status"]
+        condition = next(c for c in status["conditions"] if c["type"] == "CertificatesValid")
+        assert condition["status"] == "True", condition
+    eventually("the Cluster says its certificates are valid", valid, nodes)
     eventually("kube-system is ready", checks.system, nodes)
     step("each API server serves its renewed certificate, and the Cluster says they're valid")
 
