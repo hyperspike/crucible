@@ -2,9 +2,11 @@ package controller
 
 import (
 	"cmp"
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -25,6 +27,25 @@ var repairNow = time.Unix(1_800_000_000, 0)
 
 // IDs of boots.
 const thisBoot, nextBoot = "boot-1", "boot-2"
+
+// handed records the orders handed to agents, as nodeorders.Deliverer would
+// hand them.
+type handed struct {
+	mu    sync.Mutex
+	given []string
+}
+
+func (h *handed) Deliver(_ context.Context, n *corev1.Node, kind, order string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.given = append(h.given, n.Name+" "+kind+" "+order)
+}
+
+func (h *handed) orders() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]string(nil), h.given...)
+}
 
 // site is a cluster of bare metal nodes, n1 and so on, each on a machine.
 type site struct {
@@ -500,9 +521,10 @@ var _ = Describe("repair", func() {
 		down := node("down", corev1.ConditionUnknown,
 			map[string]string{v1alpha1.AnnotationMachine: id, v1alpha1.AnnotationBoot: thisBoot})
 
+		agents := &handed{}
 		r := &RepairReconciler{
 			Client: k8sClient, Reader: k8sClient, Options: RepairOptions{Mode: RepairAutomatic},
-			now: func() time.Time { return clock },
+			now: func() time.Time { return clock }, Orders: agents,
 		}
 		look := func() string {
 			_, err := r.Reconcile(ctx, ctrl.Request{})
@@ -515,6 +537,7 @@ var _ = Describe("repair", func() {
 		}
 		Expect(look()).To(Equal(reasonPatience))
 		Expect(down.Annotations).NotTo(HaveKey(v1alpha1.AnnotationReboot))
+		Expect(agents.orders()).To(BeEmpty())
 
 		clock = clock.Add(DefaultRepairPatience)
 		Expect(look()).To(Equal(reasonRebooting))
@@ -523,11 +546,15 @@ var _ = Describe("repair", func() {
 		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootBefore, before))
 
 		Expect(down.Annotations).NotTo(HaveKey(v1alpha1.AnnotationRebootTo))
+		// Written first, then handed to the agent, which a node whose
+		// kubelet is broken can still be reached through.
+		Expect(agents.orders()).To(Equal([]string{`down reboot {"boot":"boot-1"}`}))
 
 		version := down.ResourceVersion
 		clock = clock.Add(time.Minute)
 		Expect(look()).To(Equal(reasonRebooting))
 		Expect(down.ResourceVersion).To(Equal(version), "no second order")
+		Expect(agents.orders()).To(HaveLen(1), "no second order to the agent")
 
 		// It rebooted, and that didn't help.
 		down.Annotations[v1alpha1.AnnotationBoot] = nextBoot
@@ -537,6 +564,8 @@ var _ = Describe("repair", func() {
 		Expect(m.Status.Repair.Step).To(Equal(v1alpha1.RepairReinstall))
 		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationReboot, nextBoot))
 		Expect(down.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRebootTo, v1alpha1.RebootToInstaller))
+		Expect(agents.orders()).To(HaveExactElements(HaveSuffix(`{"boot":"boot-1"}`),
+			Equal(`down reboot {"boot":"boot-2","to":"installer"}`)))
 
 		version = down.ResourceVersion
 		clock = clock.Add(DefaultRepairWait)
@@ -570,9 +599,10 @@ var _ = Describe("repair", func() {
 		m.Spec.Retired = true
 		Expect(k8sClient.Update(ctx, m)).To(Succeed())
 
+		agents := &handed{}
 		r := &RepairReconciler{
 			Client: k8sClient, Reader: k8sClient, Options: RepairOptions{Mode: RepairObserve},
-			now: func() time.Time { return clock },
+			now: func() time.Time { return clock }, Orders: agents,
 		}
 		look := func() string {
 			_, err := r.Reconcile(ctx, ctrl.Request{})
@@ -585,6 +615,7 @@ var _ = Describe("repair", func() {
 		Expect(remover.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRemoveMember, "cp-c"))
 		before := strconv.FormatInt(clock.Add(DefaultRepairWait).Unix(), 10)
 		Expect(remover.Annotations).To(HaveKeyWithValue(v1alpha1.AnnotationRemoveMemberBefore, before))
+		Expect(agents.orders()).To(Equal([]string{`cp-a remove-etcd-member {"name":"cp-c"}`}))
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lost), lost)).To(Succeed(), "its member is still there")
 
 		// What the agent says once it has removed it.

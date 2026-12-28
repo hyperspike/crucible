@@ -357,7 +357,8 @@ var _ = Describe("upgrades", func() {
 		}
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 
-		r := &UpgradeReconciler{Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }}
+		agents := &handed{}
+		r := &UpgradeReconciler{Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }, Orders: agents}
 		look := func() {
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
 			Expect(err).NotTo(HaveOccurred())
@@ -419,6 +420,9 @@ var _ = Describe("upgrades", func() {
 		look()
 		Expect(nodes[cp1Name].Annotations).To(HaveKey(v1alpha1.AnnotationPullImages))
 		Expect(condition().Message).To(ContainSubstring("pull the images"))
+		Expect(agents.orders()).To(Equal([]string{
+			"upgrade-cp1 pull-images " + nodes[cp1Name].Annotations[v1alpha1.AnnotationPullImages],
+		}))
 		look()
 		Expect(nodes[cp1Name].Spec.Unschedulable).To(BeFalse(), "it hasn't answered")
 		Expect(ordered()).To(BeEmpty())
@@ -441,6 +445,8 @@ var _ = Describe("upgrades", func() {
 		Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(0))).To(Succeed())
 		look()
 		Expect(ordered()).To(Equal([]string{cp1Name}))
+		Expect(agents.orders()).To(HaveLen(2), "the order to pull images is handed over once")
+		Expect(agents.orders()[1]).To(Equal("upgrade-cp1 upgrade " + nodes[cp1Name].Annotations[v1alpha1.AnnotationUpgrade]))
 		o := order(cp1Name)
 		Expect(o.Method).To(Equal(v1alpha1.UpgradeKexec))
 		Expect(o.Kubeadm).To(Equal(kubeadmApply), "the first control-plane node takes the new version")
@@ -479,6 +485,9 @@ var _ = Describe("upgrades", func() {
 		Expect(w1Machine.Spec.Release).To(Equal(rel.Kernel), "an A/B node's Machine names the release too")
 		Expect(w1Machine.Spec.Reinstall).To(BeEmpty())
 		Expect(nodes["w2"].Annotations[v1alpha1.AnnotationReboot]).To(Equal("boot-w2"))
+		Expect(agents.orders()).To(ContainElements(
+			"upgrade-w2 upgrade "+nodes["w2"].Annotations[v1alpha1.AnnotationUpgrade],
+			`upgrade-w2 reboot {"boot":"boot-w2","to":"installer"}`))
 		// Its order is for the agent once it's back: the installer runs no
 		// kubeadm.
 		Expect(order("w2").Method).To(Equal(v1alpha1.UpgradeReinstall))

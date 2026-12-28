@@ -20,6 +20,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/nodeorders"
 )
 
 const (
@@ -55,6 +56,8 @@ type CertificatesReconciler struct {
 	// Reader doesn't cache, as for backups.
 	Reader client.Reader
 	Now    func() time.Time
+	// Orders hands the orders to the nodes' agents too.
+	Orders NodeOrders
 }
 
 func (r *CertificatesReconciler) now() time.Time {
@@ -310,6 +313,7 @@ func (r *CertificatesReconciler) order(ctx context.Context, st *v1alpha1.Certifi
 	if err := r.Client.Patch(ctx, n, patch); err != nil {
 		return err
 	}
+	deliver(ctx, r.Orders, n, nodeorders.RenewCertificates, string(raw))
 	st.Ordered = &v1alpha1.CertificateRenewalOrdered{ID: id, Node: n.Name, Before: metav1.NewTime(before)}
 	st.LastOrdered = &metav1.Time{Time: now}
 	logf.FromContext(ctx).Info("ordered a renewal of certificates", "node", n.Name, "id", id)

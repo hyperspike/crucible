@@ -69,6 +69,15 @@ rules:
   - get
   - patch
 - apiGroups:
+  - certificates.k8s.io
+  resources:
+  - certificatesigningrequests
+  verbs:
+  - create
+  - get
+  - list
+  - watch
+- apiGroups:
   - cilium.io
   resources:
   - ciliumbgpadvertisements

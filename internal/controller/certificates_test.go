@@ -148,7 +148,10 @@ var _ = Describe("certificate renewal", func() {
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		Expect(c.Spec.SelfManaged.Certificates.RenewBeforeOrDefault()).To(Equal(30 * day))
 
-		r := &CertificatesReconciler{Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }}
+		agents := &handed{}
+		r := &CertificatesReconciler{
+			Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }, Orders: agents,
+		}
 		look := func() {
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
 			Expect(err).NotTo(HaveOccurred())
@@ -196,6 +199,9 @@ var _ = Describe("certificate renewal", func() {
 		name, order := ordered()
 		Expect(name).To(Equal("renew-cp3"))
 		Expect(order.ID).To(Equal(c.Status.Certificates.Ordered.ID))
+		Expect(agents.orders()).To(Equal([]string{
+			"renew-cp3 renew-certificates " + nodes["renew-cp3"].Annotations[v1alpha1.AnnotationRenewCertificates],
+		}))
 		Expect(order.Before).To(Equal(clock.Add(renewLasts).Unix()))
 		Expect(c.Status.Certificates.Expires.Node).To(Equal("renew-worker"))
 		Expect(condition().Reason).To(Equal(reasonExpiresSoon))

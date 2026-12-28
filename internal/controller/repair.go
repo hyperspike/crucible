@@ -24,6 +24,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	"hyperspike.io/crucible/api/v1alpha1"
+	"hyperspike.io/crucible/internal/nodeorders"
 )
 
 // +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch;patch;delete
@@ -127,6 +128,9 @@ type RepairReconciler struct {
 	// nothing is decided on an old picture.
 	Reader  client.Reader
 	Options RepairOptions
+	// Orders hands the orders to the nodes' agents too, which reaches a node
+	// that can't read its Node.
+	Orders NodeOrders
 
 	mu sync.Mutex
 	// since is when the API server was last found to be there.
@@ -212,6 +216,7 @@ func (r *RepairReconciler) retire(ctx context.Context, now time.Time, v *verdict
 		if err := r.Client.Patch(ctx, n, client.MergeFrom(before)); err != nil {
 			return fmt.Errorf("order %s to remove the etcd member of %s: %w", n.Name, v.node, err)
 		}
+		deliver(ctx, r.Orders, n, nodeorders.RemoveEtcdMember, nodeorders.RemoveEtcdMemberOrder(v.node))
 		logf.FromContext(ctx).Info("ordered the etcd member of a retired node removed", "node", v.node, "by", n.Name)
 	}
 	if n := v.remove; n != nil {
@@ -280,6 +285,8 @@ func (r *RepairReconciler) carryOut(ctx context.Context, now time.Time, v verdic
 		if err := r.Client.Patch(ctx, v.reboot, client.MergeFrom(before)); err != nil {
 			return fmt.Errorf("order a reboot of %s: %w", v.reboot.Name, err)
 		}
+		order := nodeorders.RebootOrder(v.reboot.Annotations[v1alpha1.AnnotationReboot], toInstaller(v.repair.Step))
+		deliver(ctx, r.Orders, v.reboot, nodeorders.Reboot, order)
 	}
 	if err := r.retire(ctx, now, &v); err != nil {
 		return err

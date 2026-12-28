@@ -159,7 +159,8 @@ var _ = Describe("etcd backup", func() {
 		Expect(k8sClient.Create(ctx, c)).To(Succeed())
 		Expect(c.Spec.SelfManaged.Backup.EveryOrDefault()).To(Equal(time.Hour), "the default")
 
-		r := &BackupReconciler{Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }}
+		agents := &handed{}
+		r := &BackupReconciler{Client: k8sClient, Reader: k8sClient, Now: func() time.Time { return clock }, Orders: agents}
 		look := func() (ctrl.Result, *metav1.Condition) {
 			result, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(c)})
 			Expect(err).NotTo(HaveOccurred())
@@ -186,6 +187,8 @@ var _ = Describe("etcd backup", func() {
 		var order v1alpha1.BackupOrder
 		Expect(json.Unmarshal([]byte(cp.Annotations[v1alpha1.AnnotationBackup]), &order)).To(Succeed())
 		Expect(order.ID).To(Equal(ordered.ID))
+		Expect(agents.orders()).To(Equal([]string{"backup-c-cp backup " + cp.Annotations[v1alpha1.AnnotationBackup]}),
+			"the agent is handed what the annotation says")
 		Expect(order.Cluster).To(Equal("backed-up"))
 		Expect(order.Before).To(Equal(clock.Add(backupLasts).Unix()))
 		Expect(order.Targets).To(HaveLen(1))
