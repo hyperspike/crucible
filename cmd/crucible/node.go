@@ -8,9 +8,12 @@ import (
 	"io"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
+
+	"google.golang.org/grpc"
 
 	nodeapi "hyperspike.io/crucible/internal/nodeapi/v1"
 )
@@ -34,8 +37,15 @@ Commands:
                               and give the list to the others
   revocations                 each node's revocation list
 
-Admins may make every call. Viewers may make status, services, logs, etcd members and
+Admins may make every call. Viewers may make status, services, logs, etcd members, support and
 revocations.
+  cat <path>                  one node's file, to stdout; --offset and --limit for one over 64 MiB
+  ls <path>                   what one node's directory holds
+  support -o <file>           one node's support bundle, a tar.gz of its status, logs and
+                              diagnostic files, with no keys in it
+  capture -i <interface> -o <file|->
+                              one node's packets, as a pcap file; -o - writes it to stdout,
+                              for wireshark -k -i -
 
 Flags:
 `
@@ -122,6 +132,14 @@ func (f *nodeFlags) run(ctx context.Context, args []string, out io.Writer) error
 		return f.revoke(ctx, rest[1:], out)
 	case "revocations":
 		return f.revocations(ctx, out)
+	case "cat":
+		return f.cat(ctx, rest[1:], out)
+	case "ls":
+		return f.ls(ctx, rest[1:], out)
+	case "support":
+		return f.support(ctx, rest[1:], out)
+	case "capture":
+		return f.capture(ctx, rest[1:], out)
 	}
 	fs.Usage()
 	return fmt.Errorf("unknown command %q", rest[0])
@@ -334,27 +352,36 @@ func (f *nodeFlags) etcdSnapshot(ctx context.Context, args []string, out io.Writ
 	if err != nil {
 		return err
 	}
-	partial := *path + ".partial"
-	file, err := os.OpenFile(partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600) //nolint:gosec // the person's own
+	size, err := whole(*path, func(to io.Writer) (int64, error) {
+		return receive(stream, (*nodeapi.EtcdSnapshotChunk).GetData, to)
+	})
 	if err != nil {
-		return err
-	}
-	size, err := receive(stream, file)
-	if cerr := file.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		_ = os.Remove(partial)
 		return fmt.Errorf("the snapshot didn't all come: %w", err)
-	}
-	if err := os.Rename(partial, *path); err != nil {
-		return err
 	}
 	_, _ = fmt.Fprintf(out, "wrote a snapshot of etcd, %d bytes, to %s\n", size, *path)
 	return nil
 }
 
-func receive(stream nodeapi.Agent_EtcdSnapshotClient, to io.Writer) (int64, error) {
+// whole writes a file through path.partial, and keeps it only if write
+// succeeds, so that a file that's there is all of it.
+func whole(path string, write func(io.Writer) (int64, error)) (int64, error) {
+	partial := path + ".partial"
+	file, err := os.OpenFile(partial, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600) //nolint:gosec // the person's own
+	if err != nil {
+		return 0, err
+	}
+	size, err := write(file)
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(partial)
+		return size, err
+	}
+	return size, os.Rename(partial, path)
+}
+
+func receive[T any](stream grpc.ServerStreamingClient[T], data func(*T) []byte, to io.Writer) (int64, error) {
 	var size int64
 	for {
 		piece, err := stream.Recv()
@@ -364,10 +391,259 @@ func receive(stream nodeapi.Agent_EtcdSnapshotClient, to io.Writer) (int64, erro
 		if err != nil {
 			return size, err
 		}
-		n, err := to.Write(piece.GetData())
+		n, err := to.Write(data(piece))
 		size += int64(n)
 		if err != nil {
 			return size, err
 		}
 	}
+}
+
+func (f *nodeFlags) cat(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("node cat", flag.ContinueOnError)
+	offset := fs.Uint64("offset", 0, "where to start, in bytes")
+	limit := fs.Uint64("limit", 0, "how much to read at most, up to 64 MiB; 0 for up to 64 MiB")
+	if len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		return errors.New("usage: crucible node cat <path> [--offset N] [--limit N]")
+	}
+	path := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return err
+	}
+	agent, done, err := f.one("cat")
+	if err != nil {
+		return err
+	}
+	defer done()
+	stream, err := agent.ReadFile(ctx, &nodeapi.ReadFileRequest{Path: path, Offset: *offset, Limit: *limit})
+	if err != nil {
+		return err
+	}
+	_, err = receive(stream, (*nodeapi.FileChunk).GetData, out)
+	return err
+}
+
+func (f *nodeFlags) ls(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) != 1 {
+		return errors.New("usage: crucible node ls <path>")
+	}
+	agent, done, err := f.one("ls")
+	if err != nil {
+		return err
+	}
+	defer done()
+	ctx, cancel := context.WithTimeout(ctx, f.timeout)
+	defer cancel()
+	answer, err := agent.ListDirectory(ctx, &nodeapi.ListDirectoryRequest{Path: args[0]})
+	if err != nil {
+		return err
+	}
+	w := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "MODE\tSIZE\tMODIFIED\tNAME")
+	for _, e := range answer.GetEntries() {
+		name := e.GetName()
+		if e.GetType() == nodeapi.FileType_FILE_TYPE_SYMLINK {
+			name += " -> " + e.GetTarget()
+		}
+		modified := time.Unix(e.GetModifiedSeconds(), 0).UTC().Format(time.DateTime)
+		_, _ = fmt.Fprintf(w, "%s\t%d\t%s\t%s\n", fileMode(e), e.GetSize(), modified, name)
+	}
+	if err := w.Flush(); err != nil {
+		return err
+	}
+	if answer.GetTruncated() {
+		_, _ = fmt.Fprintf(out, "(and more: the agent lists %d at most)\n", len(answer.GetEntries()))
+	}
+	return nil
+}
+
+// fileMode is an entry's mode as ls -l writes it.
+func fileMode(e *nodeapi.DirectoryEntry) string {
+	mode := os.FileMode(e.GetMode() & 0o777)
+	if e.GetMode()&0o4000 != 0 {
+		mode |= os.ModeSetuid
+	}
+	if e.GetMode()&0o2000 != 0 {
+		mode |= os.ModeSetgid
+	}
+	if e.GetMode()&0o1000 != 0 {
+		mode |= os.ModeSticky
+	}
+	switch e.GetType() {
+	case nodeapi.FileType_FILE_TYPE_DIRECTORY:
+		mode |= os.ModeDir
+	case nodeapi.FileType_FILE_TYPE_SYMLINK:
+		mode |= os.ModeSymlink
+	case nodeapi.FileType_FILE_TYPE_OTHER, nodeapi.FileType_FILE_TYPE_UNSPECIFIED:
+		mode |= os.ModeIrregular
+	case nodeapi.FileType_FILE_TYPE_FILE:
+	}
+	return mode.String()
+}
+
+func (f *nodeFlags) support(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("node support", flag.ContinueOnError)
+	path := fs.String("o", "", "the file to write it to, a tar.gz; it's kept only if all of it came")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *path == "" {
+		return errors.New("usage: crucible node support -o <file>")
+	}
+	agent, done, err := f.one("support")
+	if err != nil {
+		return err
+	}
+	defer done()
+	stream, err := agent.SupportBundle(ctx, &nodeapi.SupportBundleRequest{})
+	if err != nil {
+		return err
+	}
+	size, err := whole(*path, func(to io.Writer) (int64, error) {
+		return receive(stream, (*nodeapi.SupportBundleChunk).GetData, to)
+	})
+	if err != nil {
+		return fmt.Errorf("the support bundle didn't all come: %w", err)
+	}
+	_, _ = fmt.Fprintf(out, "wrote %s's support bundle, %d bytes, to %s\n", f.nodes[0], size, *path)
+	return nil
+}
+
+// The agent's limits on a capture.
+const (
+	maxCapture  = 10 * time.Minute
+	maxPackets  = 100_000
+	maxSnaplen  = 65_535
+	maxBPFInsns = 4096
+)
+
+func (f *nodeFlags) capture(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("node capture", flag.ContinueOnError)
+	fs.SetOutput(out)
+	iface := fs.String("i", "", "the interface, as ip link names it")
+	duration := fs.Duration("duration", 30*time.Second, "how long to capture for, at most 10m")
+	count := fs.Uint("count", 0, "stop after this many packets; 0 for the agent's default, 10000, and at most 100000")
+	snaplen := fs.Uint("snaplen", 0, "how much of each packet to keep; 0 for all of it")
+	bpf := fs.String("bpf", "", "a file (or - for stdin) with a filter, as tcpdump -ddd '<filter>' prints it. "+
+		"Without one the agent leaves out TCP port 7445, its own API's traffic; with one, add "+
+		"'and not port 7445' to the filter, or a capture on the interface the call comes in on captures itself")
+	path := fs.String("o", "", "the file to write it to, or - for stdout")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *iface == "" || *path == "" {
+		return errors.New("usage: crucible node capture -i <interface> [--duration 30s] [--count N] " +
+			"[--snaplen N] [--bpf <file|->] -o <file|->")
+	}
+	if *duration < time.Second || *duration > maxCapture {
+		return fmt.Errorf("a capture takes 1s to %s, not %s", maxCapture, *duration)
+	}
+	if *count > maxPackets || *snaplen > maxSnaplen {
+		return fmt.Errorf("a capture takes at most %d packets of at most %d bytes", maxPackets, maxSnaplen)
+	}
+	request := &nodeapi.PacketCaptureRequest{
+		Interface:       *iface,
+		DurationSeconds: uint32((*duration + time.Second - 1) / time.Second), //nolint:gosec // at most 600
+		MaxPackets:      uint32(*count),                                      //nolint:gosec // checked above
+		Snaplen:         uint32(*snaplen),                                    //nolint:gosec // checked above
+	}
+	if *bpf != "" {
+		program, err := readBPF(*bpf)
+		if err != nil {
+			return err
+		}
+		request.Bpf = program
+	}
+	agent, done, err := f.one("capture")
+	if err != nil {
+		return err
+	}
+	defer done()
+	stream, err := agent.PacketCapture(ctx, request)
+	if err != nil {
+		return err
+	}
+	if *path == "-" {
+		_, err := receive(stream, (*nodeapi.PacketCaptureChunk).GetData, out)
+		return err
+	}
+	// A capture that's cut short still has the packets before.
+	file, err := os.OpenFile(*path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600) //nolint:gosec // the person's own
+	if err != nil {
+		return err
+	}
+	size, err := receive(stream, (*nodeapi.PacketCaptureChunk).GetData, file)
+	if cerr := file.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		return err
+	}
+	_, _ = fmt.Fprintf(out, "wrote a capture of %s on %s, %d bytes, to %s\n", *iface, f.nodes[0], size, *path)
+	return nil
+}
+
+func readBPF(path string) ([]*nodeapi.BpfInstruction, error) {
+	var in io.Reader = os.Stdin
+	if path != "-" {
+		file, err := os.Open(path) //nolint:gosec // the person's own
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = file.Close() }()
+		in = file
+	}
+	text, err := io.ReadAll(in)
+	if err != nil {
+		return nil, err
+	}
+	program, err := parseBPF(string(text))
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return program, nil
+}
+
+// parseBPF reads a classic BPF program as tcpdump -ddd prints it: the count
+// of instructions, then "code jt jf k" for each, in decimal, a line each.
+// Commas may stand for newlines, as in iptables' --bytecode.
+func parseBPF(text string) ([]*nodeapi.BpfInstruction, error) {
+	var lines []string
+	for line := range strings.FieldsFuncSeq(text, func(r rune) bool { return r == '\n' || r == ',' }) {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) == 0 {
+		return nil, errors.New("no BPF program: make one with tcpdump -ddd '<filter>'")
+	}
+	count, err := strconv.Atoi(lines[0])
+	if err != nil || count < 1 || count > maxBPFInsns {
+		return nil, fmt.Errorf("%q isn't a count of instructions, 1 to %d, as tcpdump -ddd starts with", lines[0],
+			maxBPFInsns)
+	}
+	if count != len(lines)-1 {
+		return nil, fmt.Errorf("it says it has %d instructions, and has %d", count, len(lines)-1)
+	}
+	program := make([]*nodeapi.BpfInstruction, 0, count)
+	for at, line := range lines[1:] {
+		fields := strings.Fields(line)
+		if len(fields) != 4 {
+			return nil, fmt.Errorf("instruction %d, %q, isn't code jt jf k", at, line)
+		}
+		var values [4]uint64
+		for i, bits := range [4]int{16, 8, 8, 32} {
+			if values[i], err = strconv.ParseUint(fields[i], 10, bits); err != nil {
+				return nil, fmt.Errorf("instruction %d, %q: %w", at, line, err)
+			}
+		}
+		// Each was parsed to fit its bits.
+		program = append(program, &nodeapi.BpfInstruction{
+			Code: uint32(values[0]), //nolint:gosec // 16 bits
+			Jt:   uint32(values[1]), //nolint:gosec // 8 bits
+			Jf:   uint32(values[2]), //nolint:gosec // 8 bits
+			K:    uint32(values[3]), //nolint:gosec // 32 bits
+		})
+	}
+	return program, nil
 }

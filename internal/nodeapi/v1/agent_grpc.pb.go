@@ -39,6 +39,10 @@ const (
 	Agent_RevokeCertificates_FullMethodName = "/crucible.node.v1.Agent/RevokeCertificates"
 	Agent_PutRevocations_FullMethodName     = "/crucible.node.v1.Agent/PutRevocations"
 	Agent_Revocations_FullMethodName        = "/crucible.node.v1.Agent/Revocations"
+	Agent_ReadFile_FullMethodName           = "/crucible.node.v1.Agent/ReadFile"
+	Agent_ListDirectory_FullMethodName      = "/crucible.node.v1.Agent/ListDirectory"
+	Agent_SupportBundle_FullMethodName      = "/crucible.node.v1.Agent/SupportBundle"
+	Agent_PacketCapture_FullMethodName      = "/crucible.node.v1.Agent/PacketCapture"
 )
 
 // AgentClient is the client API for Agent service.
@@ -73,6 +77,23 @@ type AgentClient interface {
 	PutRevocations(ctx context.Context, in *PutRevocationsRequest, opts ...grpc.CallOption) (*PutRevocationsResponse, error)
 	// Viewers too. The node's revocation list.
 	Revocations(ctx context.Context, in *RevocationsRequest, opts ...grpc.CallOption) (*RevocationList, error)
+	// A regular file, in pieces, read only. Devices, FIFOs and sockets are
+	// refused: opening or reading one can block or do something. Files of /proc
+	// and /sys say they're empty, so a file is read to its end, not to its
+	// size. Files hold keys: every read is written to the node's kernel log.
+	ReadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[FileChunk], error)
+	// What a directory holds, by name, without following symbolic links.
+	ListDirectory(ctx context.Context, in *ListDirectoryRequest, opts ...grpc.CallOption) (*ListDirectoryResponse, error)
+	// Viewers too. A tar.gz of what a bug report needs: the Status answer, every service's
+	// log and the kernel's, and a fixed list of files of /proc, /sys, /etc and
+	// the agent's state. Nothing in it holds a key. Its MANIFEST says what it
+	// has, and what was missing.
+	SupportBundle(ctx context.Context, in *SupportBundleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SupportBundleChunk], error)
+	// The packets an interface sends and receives, as a pcap file (microsecond
+	// timestamps), until the duration is up, max_packets have come, it's 256
+	// MiB long or the caller goes. The interface isn't made promiscuous. Every capture is
+	// written to the node's kernel log.
+	PacketCapture(ctx context.Context, in *PacketCaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PacketCaptureChunk], error)
 }
 
 type agentClient struct {
@@ -191,6 +212,73 @@ func (c *agentClient) Revocations(ctx context.Context, in *RevocationsRequest, o
 	return out, nil
 }
 
+func (c *agentClient) ReadFile(ctx context.Context, in *ReadFileRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[FileChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Agent_ServiceDesc.Streams[2], Agent_ReadFile_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[ReadFileRequest, FileChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Agent_ReadFileClient = grpc.ServerStreamingClient[FileChunk]
+
+func (c *agentClient) ListDirectory(ctx context.Context, in *ListDirectoryRequest, opts ...grpc.CallOption) (*ListDirectoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ListDirectoryResponse)
+	err := c.cc.Invoke(ctx, Agent_ListDirectory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *agentClient) SupportBundle(ctx context.Context, in *SupportBundleRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[SupportBundleChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Agent_ServiceDesc.Streams[3], Agent_SupportBundle_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[SupportBundleRequest, SupportBundleChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Agent_SupportBundleClient = grpc.ServerStreamingClient[SupportBundleChunk]
+
+func (c *agentClient) PacketCapture(ctx context.Context, in *PacketCaptureRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[PacketCaptureChunk], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &Agent_ServiceDesc.Streams[4], Agent_PacketCapture_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[PacketCaptureRequest, PacketCaptureChunk]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Agent_PacketCaptureClient = grpc.ServerStreamingClient[PacketCaptureChunk]
+
 // AgentServer is the server API for Agent service.
 // All implementations must embed UnimplementedAgentServer
 // for forward compatibility.
@@ -223,6 +311,23 @@ type AgentServer interface {
 	PutRevocations(context.Context, *PutRevocationsRequest) (*PutRevocationsResponse, error)
 	// Viewers too. The node's revocation list.
 	Revocations(context.Context, *RevocationsRequest) (*RevocationList, error)
+	// A regular file, in pieces, read only. Devices, FIFOs and sockets are
+	// refused: opening or reading one can block or do something. Files of /proc
+	// and /sys say they're empty, so a file is read to its end, not to its
+	// size. Files hold keys: every read is written to the node's kernel log.
+	ReadFile(*ReadFileRequest, grpc.ServerStreamingServer[FileChunk]) error
+	// What a directory holds, by name, without following symbolic links.
+	ListDirectory(context.Context, *ListDirectoryRequest) (*ListDirectoryResponse, error)
+	// Viewers too. A tar.gz of what a bug report needs: the Status answer, every service's
+	// log and the kernel's, and a fixed list of files of /proc, /sys, /etc and
+	// the agent's state. Nothing in it holds a key. Its MANIFEST says what it
+	// has, and what was missing.
+	SupportBundle(*SupportBundleRequest, grpc.ServerStreamingServer[SupportBundleChunk]) error
+	// The packets an interface sends and receives, as a pcap file (microsecond
+	// timestamps), until the duration is up, max_packets have come, it's 256
+	// MiB long or the caller goes. The interface isn't made promiscuous. Every capture is
+	// written to the node's kernel log.
+	PacketCapture(*PacketCaptureRequest, grpc.ServerStreamingServer[PacketCaptureChunk]) error
 	mustEmbedUnimplementedAgentServer()
 }
 
@@ -259,6 +364,18 @@ func (UnimplementedAgentServer) PutRevocations(context.Context, *PutRevocationsR
 }
 func (UnimplementedAgentServer) Revocations(context.Context, *RevocationsRequest) (*RevocationList, error) {
 	return nil, status.Error(codes.Unimplemented, "method Revocations not implemented")
+}
+func (UnimplementedAgentServer) ReadFile(*ReadFileRequest, grpc.ServerStreamingServer[FileChunk]) error {
+	return status.Error(codes.Unimplemented, "method ReadFile not implemented")
+}
+func (UnimplementedAgentServer) ListDirectory(context.Context, *ListDirectoryRequest) (*ListDirectoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ListDirectory not implemented")
+}
+func (UnimplementedAgentServer) SupportBundle(*SupportBundleRequest, grpc.ServerStreamingServer[SupportBundleChunk]) error {
+	return status.Error(codes.Unimplemented, "method SupportBundle not implemented")
+}
+func (UnimplementedAgentServer) PacketCapture(*PacketCaptureRequest, grpc.ServerStreamingServer[PacketCaptureChunk]) error {
+	return status.Error(codes.Unimplemented, "method PacketCapture not implemented")
 }
 func (UnimplementedAgentServer) mustEmbedUnimplementedAgentServer() {}
 func (UnimplementedAgentServer) testEmbeddedByValue()               {}
@@ -429,6 +546,57 @@ func _Agent_Revocations_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _Agent_ReadFile_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(ReadFileRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AgentServer).ReadFile(m, &grpc.GenericServerStream[ReadFileRequest, FileChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Agent_ReadFileServer = grpc.ServerStreamingServer[FileChunk]
+
+func _Agent_ListDirectory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ListDirectoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServer).ListDirectory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Agent_ListDirectory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServer).ListDirectory(ctx, req.(*ListDirectoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Agent_SupportBundle_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(SupportBundleRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AgentServer).SupportBundle(m, &grpc.GenericServerStream[SupportBundleRequest, SupportBundleChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Agent_SupportBundleServer = grpc.ServerStreamingServer[SupportBundleChunk]
+
+func _Agent_PacketCapture_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(PacketCaptureRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(AgentServer).PacketCapture(m, &grpc.GenericServerStream[PacketCaptureRequest, PacketCaptureChunk]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type Agent_PacketCaptureServer = grpc.ServerStreamingServer[PacketCaptureChunk]
+
 // Agent_ServiceDesc is the grpc.ServiceDesc for Agent service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -464,6 +632,10 @@ var Agent_ServiceDesc = grpc.ServiceDesc{
 			MethodName: "Revocations",
 			Handler:    _Agent_Revocations_Handler,
 		},
+		{
+			MethodName: "ListDirectory",
+			Handler:    _Agent_ListDirectory_Handler,
+		},
 	},
 	Streams: []grpc.StreamDesc{
 		{
@@ -474,6 +646,21 @@ var Agent_ServiceDesc = grpc.ServiceDesc{
 		{
 			StreamName:    "EtcdSnapshot",
 			Handler:       _Agent_EtcdSnapshot_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "ReadFile",
+			Handler:       _Agent_ReadFile_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "SupportBundle",
+			Handler:       _Agent_SupportBundle_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "PacketCapture",
+			Handler:       _Agent_PacketCapture_Handler,
 			ServerStreams: true,
 		},
 	},

@@ -1321,7 +1321,7 @@ operator must, or the cluster fails in a way nothing above prevents.
 - **Debugging without SSH.** Through the agent: service and kernel logs,
   read-only file access, a support bundle, and packet capture. Talos's
   `talosctl` is the model. `kubectl debug node` covers the cases where
-  kubelet works.
+  kubelet works. Built: see [The node agent's API](#the-node-agents-api).
 - **Logs off the node.** The agent forwards `crucible-init`'s ring buffer
   and the kernel log over OTLP or syslog, so a node's logs outlive the
   node.
@@ -1831,6 +1831,10 @@ Status: built, for break-glass access. Every node's agent serves it on port
 | `RevokeCertificates` | Control-plane nodes only: revokes certificates by serial number, with a new revocation list. |
 | `PutRevocations` | Gives a node a revocation list, which it keeps if it's newer than its own. |
 | `Revocations` | The node's revocation list. |
+| `ReadFile` | A regular file, streamed, read only. Devices, FIFOs and sockets are refused, as opening or reading one can block or do something. At most 64 MiB a call; an offset reads the rest. |
+| `ListDirectory` | What a directory holds: each entry's name, type, size, mode, modification time and a link's target. |
+| `SupportBundle` | A tar.gz of the `Status` answer, every service's log, the kernel's, and a fixed list of files from `/proc`, `/sys`, `/etc` and the agent's state. Its `MANIFEST` lists what it has and what was missing. |
+| `PacketCapture` | An interface's packets, as a pcap file, for up to 10 minutes and 100,000 packets. It takes a classic BPF program as a filter. |
 
 A call is added, never changed, so a newer `crucible node` works with older
 agents for the calls they have.
@@ -1857,7 +1861,7 @@ revoked, in one of two groups (O):
 
 - `crucible:node-admins` may make every call.
 - `crucible:node-viewers` may make only the calls that read and hold no
-  secret: `Status`, `Logs`, `EtcdMembers` and `Revocations`. Logs can still say
+  secret: `Status`, `Logs`, `EtcdMembers`, `SupportBundle` and `Revocations`. Logs can still say
   more than a status does, so give a viewer's certificate with that in mind.
 
 Agents' own certificates are for serving only, so a node can't call another's.
@@ -1874,8 +1878,9 @@ crucible node --ca hub.node-ca.crt --cert hub.node-admin.crt --key admin.key \
 ```
 
 The key is made where the command runs, if there's no such file, and never
-leaves it. Calls that change something (a reboot, a certificate, a revocation)
-or take a snapshot are written to the node's kernel log with who asked.
+leaves it. Calls that change something (a reboot, a certificate, a revocation),
+take a snapshot, read a file, make a support bundle or capture packets are
+written to the node's kernel log with who asked.
 
 **Revoking a certificate.** `crucible node revoke` takes certificates' files or
 their serial numbers, in hex, as `certificate` prints them. It revokes them on
@@ -1911,7 +1916,34 @@ crucible node ... --nodes 10.10.0.21 logs kubelet -f
 crucible node ... --nodes 10.10.0.11 etcd members
 crucible node ... --nodes 10.10.0.11 etcd snapshot -o etcd.db
 crucible node ... --nodes 10.10.0.21 reboot --slot a
+crucible node ... --nodes 10.10.0.21 ls /var/lib/kubelet
+crucible node ... --nodes 10.10.0.21 cat /var/lib/kubelet/config.yaml
+crucible node ... --nodes 10.10.0.21 support -o w1.tar.gz
+crucible node ... --nodes 10.10.0.21 capture -i node0 --duration 1m -o w1.pcap
+tcpdump -ddd 'tcp port 6443 and not port 7445' > api.bpf
+crucible node ... --nodes 10.10.0.21 capture -i node0 --bpf api.bpf -o - | wireshark -k -i -
 ```
+
+**Files.** `cat` and `ls` see the whole node, as root does, keys
+included. Files of `/proc` and `/sys` say they're empty, so a file is read to
+its end. `cat` stops at 64 MiB; `--offset` and `--limit` read a larger file
+in parts.
+
+**The support bundle** has no keys, by construction: it's a fixed list, and
+leaves out `/etc/kubernetes` (its PKI and kubeconfigs), the agent's and machine
+CA's keys, the machine config (it can hold a join token and the backup
+servers' keys), the boot key's and a restore's state, and kubeadm's config. Its
+logs are the ones `logs` shows. A file that's missing is noted in its
+`MANIFEST`, not an error.
+
+**Captures** come from an `AF_PACKET` socket on the interface, which isn't
+made promiscuous, so it sees what the node sends and receives. There's no
+libpcap on the node, so a filter is BPF bytecode: `--bpf` takes what `tcpdump
+-ddd '<filter>'` prints, made where tcpdump is. Without a filter the agent
+leaves out TCP port 7445, its own API's traffic, or a capture through the API
+would capture itself. With one, that's up to the filter: add `and not port
+7445`. A capture stops after its duration, its packet count or 256 MiB, or
+when the caller goes; `-o -` writes it to stdout as it comes.
 
 Not yet: crucible-operator doesn't call the agents, which still take its
 orders as annotations on their Nodes. A node could ask for a

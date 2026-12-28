@@ -19,6 +19,7 @@ crucible-net.workspace = true
 crucible-recovery.workspace = true
 crucible-tpm.workspace = true
 crucible-trust.workspace = true
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 httpdate = "1"
@@ -26,6 +27,7 @@ nix = { version = "0.32", features = ["fs", "hostname", "mount", "net", "socket"
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "getrandom", "pem", "pkcs8", "std"] }
 prost = "0.14"
 sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time"] }
 tokio-stream = { version = "0.1", default-features = false }
 tonic = { version = "0.14", default-features = false, features = ["codegen", "router", "server", "channel", "tls-aws-lc"] }

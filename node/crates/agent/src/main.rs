@@ -10,6 +10,7 @@ mod backup;
 mod boot_key;
 mod ca;
 mod certs;
+mod debug;
 mod etcd;
 mod handover;
 mod host;

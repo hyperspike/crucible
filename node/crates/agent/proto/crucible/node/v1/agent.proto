@@ -44,6 +44,23 @@ service Agent {
   rpc PutRevocations(PutRevocationsRequest) returns (PutRevocationsResponse);
   // Viewers too. The node's revocation list.
   rpc Revocations(RevocationsRequest) returns (RevocationList);
+  // A regular file, in pieces, read only. Devices, FIFOs and sockets are
+  // refused: opening or reading one can block or do something. Files of /proc
+  // and /sys say they're empty, so a file is read to its end, not to its
+  // size. Files hold keys: every read is written to the node's kernel log.
+  rpc ReadFile(ReadFileRequest) returns (stream FileChunk);
+  // What a directory holds, by name, without following symbolic links.
+  rpc ListDirectory(ListDirectoryRequest) returns (ListDirectoryResponse);
+  // Viewers too. A tar.gz of what a bug report needs: the Status answer, every service's
+  // log and the kernel's, and a fixed list of files of /proc, /sys, /etc and
+  // the agent's state. Nothing in it holds a key. Its MANIFEST says what it
+  // has, and what was missing.
+  rpc SupportBundle(SupportBundleRequest) returns (stream SupportBundleChunk);
+  // The packets an interface sends and receives, as a pcap file (microsecond
+  // timestamps), until the duration is up, max_packets have come, it's 256
+  // MiB long or the caller goes. The interface isn't made promiscuous. Every capture is
+  // written to the node's kernel log.
+  rpc PacketCapture(PacketCaptureRequest) returns (stream PacketCaptureChunk);
 }
 
 message StatusRequest {}
@@ -173,3 +190,86 @@ message PutRevocationsResponse {
 }
 
 message RevocationsRequest {}
+message ReadFileRequest {
+  // Absolute, without "." or "..".
+  string path = 1;
+  // Where to start, in bytes.
+  uint64 offset = 2;
+  // How much to send at most, up to 64 MiB; 0 for up to 64 MiB. A file
+  // that has more than 64 MiB from offset, with no limit, ends in an error
+  // OutOfRange after 64 MiB: the rest needs another offset.
+  uint64 limit = 3;
+}
+
+message FileChunk {
+  bytes data = 1;
+}
+
+message ListDirectoryRequest {
+  // Absolute, without "." or "..".
+  string path = 1;
+}
+
+message ListDirectoryResponse {
+  // Sorted by name, at most 10000.
+  repeated DirectoryEntry entries = 1;
+  // There were more than 10000.
+  bool truncated = 2;
+}
+
+enum FileType {
+  FILE_TYPE_UNSPECIFIED = 0;
+  FILE_TYPE_FILE = 1;
+  FILE_TYPE_DIRECTORY = 2;
+  FILE_TYPE_SYMLINK = 3;
+  // A device, FIFO or socket.
+  FILE_TYPE_OTHER = 4;
+}
+
+message DirectoryEntry {
+  // Bytes that aren't UTF-8 are replaced with U+FFFD.
+  string name = 1;
+  FileType type = 2;
+  uint64 size = 3;
+  // The permission bits, setuid, setgid and sticky: st_mode & 07777.
+  uint32 mode = 4;
+  // The last modification, in seconds since the epoch.
+  int64 modified_seconds = 5;
+  // Where a symbolic link points.
+  string target = 6;
+}
+
+message SupportBundleRequest {}
+
+message SupportBundleChunk {
+  bytes data = 1;
+}
+
+message PacketCaptureRequest {
+  // As ip link names it.
+  string interface = 1;
+  // Required: 1 to 600.
+  uint32 duration_seconds = 2;
+  // 0 for 10000; at most 100000.
+  uint32 max_packets = 3;
+  // How much of each packet to keep: 0 for all of it, 65535; at most 65535.
+  uint32 snaplen = 4;
+  // A classic BPF program, as tcpdump -ddd prints it, attached to the socket.
+  // Without one, the agent leaves out TCP port 7445, its own API's traffic,
+  // or a capture through the API would capture itself. With one, that's up
+  // to the program.
+  repeated BpfInstruction bpf = 5;
+}
+
+message BpfInstruction {
+  // 16 bits.
+  uint32 code = 1;
+  // 8 bits each.
+  uint32 jt = 2;
+  uint32 jf = 3;
+  uint32 k = 4;
+}
+
+message PacketCaptureChunk {
+  bytes data = 1;
+}
