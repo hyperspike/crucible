@@ -74,6 +74,10 @@ another cluster's cloud resources.
 - `internal/nodeapi/` — the Go side of the node agent's gRPC API, generated
   from `node/crates/agent/proto` by `make proto`; commit both. `crucible node`
   (`cmd/crucible/node.go`) is its client.
+- `internal/nodeorders/` — crucible-operator's other client of it: hands the
+  orders the controllers write on Nodes to the agents too (`Order`), with a
+  certificate from a CertificateSigningRequest the control-plane agents sign.
+  Best effort; the annotations stay the record.
 - `node/` — the OS of self-managed nodes, in Rust (see
   `docs/self-managed.md`): `crates/init` is PID 1, `crates/agent` the node
   agent, `crates/init-api` the socket between them, `crates/var` what opens

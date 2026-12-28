@@ -991,6 +991,10 @@ def repairs(program, cluster, checks, nodes, step):
         eventually("the node is told to reboot",
                    lambda: worker.vm.wait(r"crucible-agent: rebooting: the operator ordered it", timeout=1), rest)
         worker.vm.wait_down()
+        # Its kubelet is frozen, but its agent answers: the order comes
+        # through its API too, at once, as well as on its Node.
+        assert "an order to reboot, through the agent's API, from CN=crucible-operator" in worker.vm.output(), \
+            "the operator didn't order the reboot through the agent's API"
         worker.vm.stop()
         forget(cluster, rest, "freeze-worker")
         worker.start()
@@ -1587,7 +1591,8 @@ def upgrades(program, cluster, checks, nodes, step):
         eventually("nodes are Ready", checks.nodes, nodes)
         eventually("kube-system is ready", checks.system, nodes)
         said = "".join(n.vm.output() for n in nodes if n not in one_slot)
-        for line in ("kubeadm from slot b is done", "kexec into slot b"):
+        for line in ("kubeadm from slot b is done", "kexec into slot b",
+                     "an order to upgrade, through the agent's API, from CN=crucible-operator"):
             assert said.count(line) >= len(NODES) - len(ONE_SLOT), f"not every node with two slots said {line!r}"
         step("every node with two slots took the new release in slot B with kexec, one at a time, the "
              "control-plane nodes with its images pulled before they were cordoned, and the cluster took writes")
